@@ -24,7 +24,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Elasticsearch {@link SearchPlugin} that offloads HNSW vector search to an external
- * Redis (RediSearch) cluster via coordinator-side async rewrite and Option 2 Murmur3
+ * Redis (RediSearch) cluster via coordinator-side async rewrite and Murmur3
  * shard partitioning with per-slice {@code writeVLong} delta encoding.
  */
 public class RedisKnnPlugin extends Plugin implements SearchPlugin, ReloadablePlugin {

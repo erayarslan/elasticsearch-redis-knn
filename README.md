@@ -12,7 +12,7 @@ An Elasticsearch `SearchPlugin` that offloads HNSW vector search to an external 
   - **Redis Cluster:** Auto-discovers all shards (masters + replicas) via `CLUSTER SLOTS`, scatters `FT.SEARCH` across every shard in parallel, issues `READONLY` automatically on replica channels, and merges the global top-`k` inside the plugin.
   - **Redis Sentinel:** Resolves master(s) and healthy replicas via `SENTINEL GET-MASTER-ADDR-BY-NAME` and `SENTINEL REPLICAS` (single master or multi-shard `sentinel.masters`) with separate optional Sentinel keystore auth and automatic failover refresh.
   - **Static Multi-Master & Standalone:** Direct scatter-gather across a fixed list of Redis nodes or a single Redis host.
-- **Option 2 Coordinator Partitioning + `writeVLong` Delta Encoding:** On the coordinator node, vector hits are bucketed by Elasticsearch's exact Murmur3 routing formula (`IndexRouting`) into contiguous per-shard slices and serialized over Elasticsearch binary transport using per-slice `writeVLong` delta encoding.
+- **Coordinator Shard Partitioning + `writeVLong` Delta Encoding:** On the coordinator node, vector hits are bucketed by Elasticsearch's exact Murmur3 routing formula (`IndexRouting`) into contiguous per-shard slices and serialized over Elasticsearch binary transport using per-slice `writeVLong` delta encoding.
 - **Native Lucene BKD Scorer (`RedisSliceQuery`):** On each data shard, only that shard's slice is intersected against the `long` `id_field` BKD tree (`PointValues.intersect`) with binary-search `CELL_OUTSIDE_QUERY` subtree pruning. `Weight.isCacheable` always returns `false` so dynamic per-query vector hits never pollute `IndicesQueryCache`.
 - **Exact Elasticsearch KNN Score Equivalence:** Converts RediSearch `__vec_dist` values into the exact same finite, non-negative scores produced by Elasticsearch / Lucene `VectorSimilarityFunction` (`cosine`, `l2_norm`, `max_inner_product`, `dot_product`).
 - **Graceful Degradation (`fallback_on_error`):** When Redis is unhealthy or times out, Elasticsearch searches continue executing lexical queries normally and surface a `"phase_failures"` entry (`"phase": "redis_knn"`) in the HTTP `200 OK` response so callers know vector search degraded.
@@ -43,8 +43,8 @@ sequenceDiagram
     Loop->>Coord: HitGatherer global top-k merge + ES score conversion
 
     alt Redis healthy or partial results allowed
-        Note over Coord: Option 2 ShardPartitioner (Murmur3 routing)
-        Note over Coord: Bucket hits by ES shard and sort each slice asc by ext_id
+        Note over Coord: ShardPartitioner buckets hits by Murmur3 shard routing
+        Note over Coord: Sort each shard slice asc by ext_id
         Note over Coord: Rewrite Pass 2 produces RedisScoreQueryBuilder with writeVLong deltas
     else Redis error and fallback_on_error is true
         Note over Coord: Attach SearchPhaseFailure with phase redis_knn
@@ -70,7 +70,7 @@ sequenceDiagram
     Coord-->>Client: HTTP 200 OK (merged hits, aggs, optional phase_failures)
 ```
 
-### How Option 2 Partitioning & Safety Fallback Work
+### How Shard Partitioning & Safety Fallback Work
 
 ```mermaid
 flowchart TD
@@ -334,7 +334,7 @@ PUT /catalog/_doc/1001
 
 ### Step 3: Pure Vector Search (`redis_knn`)
 
-Specify `target_index` (a concrete index name or a single-target alias) to activate Option 2 Murmur3 shard partitioning so each Elasticsearch shard only scans its own subset of vector hits:
+Specify `target_index` (a concrete index name or a single-target alias) to enable Murmur3 shard partitioning so each Elasticsearch shard only scans its own subset of vector hits:
 
 ```http
 POST /catalog/_search
@@ -424,7 +424,7 @@ POST /catalog/_search
 | `vector` | `float[]` | Yes | — | Query embedding (non-empty array of finite floats, encoded as little-endian IEEE-754 `FLOAT32`). |
 | `id_field` | String | Yes | — | Elasticsearch `long` field holding the non-negative document ID (`ext_id >= 0`), also returned from Redis. |
 | `k` | Integer | No | `1000` | Top-`k` neighbors to retrieve (`1 <= k <= 10000`). |
-| `target_index` | String | No | *(none)* | Concrete ES index or single-target alias for Option 2 Murmur3 shard bucketing. If omitted, resolves to multiple indices, or uses custom routing partitioning, falls back cleanly to unpartitioned global broadcast. |
+| `target_index` | String | No | *(none)* | Concrete ES index or single-target alias for Murmur3 shard partitioning. If omitted, resolves to multiple indices, or uses custom routing partitioning, falls back cleanly to unpartitioned global broadcast. |
 | `redis_filter` | String | No | `"*"` | Coarse RediSearch pre-filter inserted into `(<redis_filter>)=>[KNN ...]`. |
 | `distance_metric` | String | No | `"cosine"` | Distance-to-score conversion mode (`cosine`, `l2` / `l2_norm` / `euclidean`, `ip` / `max_inner_product`, `dot_product`). |
 | `fallback_on_error` | Boolean | No | *(cluster setting)* | Per-query override of `redis_knn.fallback_on_error`. |

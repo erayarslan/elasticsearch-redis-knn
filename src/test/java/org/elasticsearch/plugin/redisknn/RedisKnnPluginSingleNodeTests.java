@@ -34,7 +34,7 @@ import static org.hamcrest.Matchers.greaterThan;
 
 /**
  * End-to-end single-node integration test verifying {@link RedisKnnPlugin} with a real
- * multi-shard Elasticsearch index, Option 2 Murmur3 partitioning, alias targeting,
+ * multi-shard Elasticsearch index, Murmur3 shard partitioning, alias targeting,
  * hybrid lexical + vector search, shard-level aggregations, rescore phase, and graceful
  * degradation when Redis is unavailable.
  */
@@ -110,7 +110,7 @@ public class RedisKnnPluginSingleNodeTests extends ESSingleNodeTestCase {
         indexDoc("1005", 1005L, "winter jacket insulated", "apparel", 180.0);
         client().admin().indices().prepareRefresh("catalog").get();
 
-        // 1. Pure redis_knn search using single-target alias (Option 2 Murmur3 shard bucketing)
+        // 1. Pure redis_knn search using single-target alias (Murmur3 shard partitioning)
         String pureKnnJson = """
             {
               "query": {

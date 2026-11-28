@@ -23,7 +23,8 @@ import java.util.Arrays;
 import java.util.List;
 
 /**
- * Implements Option 2 (Coordinator Broadcast + Murmur3 Routing Partition Offset).
+ * Partitions Redis KNN hits on the coordinator node using Elasticsearch's Murmur3
+ * shard routing formula so each shard receives contiguous prefix-offset slices.
  * <p>
  * Resolves {@code target_index} in {@link ClusterState} (accepting a concrete index or single-target alias),
  * partitions Redis KNN hits into contiguous shard buckets matching Elasticsearch's {@link IndexRouting},

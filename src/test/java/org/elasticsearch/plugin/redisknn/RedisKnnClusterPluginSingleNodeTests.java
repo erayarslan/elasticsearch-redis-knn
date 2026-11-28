@@ -38,7 +38,7 @@ import static org.hamcrest.Matchers.equalTo;
  * open-source Redis Cluster with {@code redis_knn.cluster.enabled=true} and
  * {@code redis_knn.cluster.read_from=replica_preferred}:
  * {@code CLUSTER SLOTS} discovery -&gt; {@code READONLY} handshake -&gt; parallel NIO scatter to 8 Redis
- * replicas -&gt; global top-k gather -&gt; Option 2 Murmur3 ES shard partitioning -&gt; Lucene BKD
+ * replicas -&gt; global top-k gather -&gt; Murmur3 ES shard partitioning -&gt; Lucene BKD
  * {@link RedisSliceQuery} alongside aggregations.
  */
 public class RedisKnnClusterPluginSingleNodeTests extends ESSingleNodeTestCase {

@@ -9,7 +9,7 @@ This directory contains a self-contained, reproducible local performance benchma
 2. **Elasticsearch + `redis_knn` Plugin + 1-Node Standalone Redis HNSW (`redis_knn`):**
    - Elasticsearch index with **no `dense_vector`** (only `ext_id: long` + lexical/filter fields)
    - Paired with a 1-node standalone open-source Redis 8.4.0 (`redis:8.4.0`) container running RediSearch HNSW (`TYPE FLOAT32`, `DISTANCE_METRIC COSINE`)
-   - Queried through `redis_knn` → `RedisEventLoop` (striped multiplexed/auto-pipelined NIO) → Option 2 Murmur3 partitioning → `RedisSliceQuery` (Lucene BKD `PointValues.intersect`)
+   - Queried through `redis_knn` → `RedisEventLoop` (striped multiplexed/auto-pipelined NIO) → Murmur3 shard partitioning → `RedisSliceQuery` (Lucene BKD `PointValues.intersect`)
 
 ---
 
@@ -54,7 +54,7 @@ This script:
 ### Common Customizations
 
 ```bash
-# Larger 100k dataset, 768d embeddings, 4 ES shards (exercises Option 2 Murmur3 partitioning), concurrency 1/4/8/16
+# Larger 100k dataset, 768d embeddings, 4 ES shards (exercises Murmur3 shard partitioning), concurrency 1/4/8/16
 ./plugins/redis-knn/benchmark/run-benchmark.sh \
   --docs=100000 \
   --dims=768 \

@@ -25,7 +25,7 @@ import java.util.function.Supplier;
 
 /**
  * Node-level lifecycle component coordinating async Redis KNN scatter-gather queries
- * (Redis Cluster, Redis Sentinel, static multi-node, or standalone) and Option 2 Murmur3
+ * (Redis Cluster, Redis Sentinel, static multi-node, or standalone) and Murmur3
  * shard partitioning using {@link ClusterService}.
  */
 public class RedisKnnService extends AbstractLifecycleComponent {
@@ -117,7 +117,7 @@ public class RedisKnnService extends AbstractLifecycleComponent {
     /**
      * Asynchronously queries Redis (or scatters across all discovered Redis Cluster / Sentinel
      * shards and gathers the global top-k) and partitions results into a {@link RedisScoreQueryBuilder}
-     * using Option 2 Murmur3 shard offsets when applicable.
+     * using Murmur3 shard offsets when applicable.
      */
     public void searchAndPartition(
         String index,
