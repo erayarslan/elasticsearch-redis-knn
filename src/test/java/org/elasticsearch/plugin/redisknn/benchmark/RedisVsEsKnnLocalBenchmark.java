@@ -163,6 +163,8 @@ public final class RedisVsEsKnnLocalBenchmark {
         int esProcessors,
         String externalEsUrl,
         boolean skipIndex,
+        double minRecall,
+        double maxScoreDelta,
         Path outputJson
     ) {
         static Config parse(String[] args) {
@@ -185,6 +187,8 @@ public final class RedisVsEsKnnLocalBenchmark {
             int esProcessors = 4;
             String externalEsUrl = null;
             boolean skipIndex = false;
+            double minRecall = 0.70;
+            double maxScoreDelta = 1e-4;
             Path outputJson = null;
 
             for (int i = 0; i < args.length; i++) {
@@ -230,6 +234,8 @@ public final class RedisVsEsKnnLocalBenchmark {
                     case "--channels-per-node" -> channelsPerNode = Integer.parseInt(val);
                     case "--es-processors" -> esProcessors = Integer.parseInt(val);
                     case "--es-url" -> externalEsUrl = val.endsWith("/") ? val.substring(0, val.length() - 1) : val;
+                    case "--min-recall" -> minRecall = Double.parseDouble(val);
+                    case "--max-score-delta" -> maxScoreDelta = Double.parseDouble(val);
                     case "--output-json" -> outputJson = PathUtils.get(val);
                     default -> throw new IllegalArgumentException("Unknown argument: " + key);
                 }
@@ -254,6 +260,8 @@ public final class RedisVsEsKnnLocalBenchmark {
                 esProcessors,
                 externalEsUrl,
                 skipIndex,
+                minRecall,
+                maxScoreDelta,
                 outputJson
             );
         }
@@ -361,6 +369,7 @@ public final class RedisVsEsKnnLocalBenchmark {
             // 5. Verify exact brute-force ground-truth Recall@10 and ES-vs-Redis score equivalence
             RecallReport recall = verifyRecallAndScoreParity(http, esBaseUrl, cfg, data);
             printRecallSummary(recall, cfg.recallSample());
+            enforceCorrectnessGate(cfg, recall);
 
             // 6. Pre-build identical HTTP JSON payloads for all 4 benchmark scenarios
             int highK = Math.min(100, cfg.docs());
@@ -968,6 +977,33 @@ public final class RedisVsEsKnnLocalBenchmark {
         return new RecallReport(esRecallSum / sample, redisRecallSum / sample, maxScoreDelta, overlapCount);
     }
 
+    private static void enforceCorrectnessGate(Config cfg, RecallReport recall) {
+        if (recall.overlappingPairs() <= 0) {
+            throw new IllegalStateException("Correctness gate failed: zero overlapping hits between es_knn and redis_knn");
+        }
+        if (recall.maxScoreDelta() > cfg.maxScoreDelta()) {
+            throw new IllegalStateException(
+                String.format(
+                    Locale.ROOT,
+                    "Correctness gate failed: max |score_es - score_redis| = %.2e exceeds threshold %.2e",
+                    recall.maxScoreDelta(),
+                    cfg.maxScoreDelta()
+                )
+            );
+        }
+        if (recall.esRecallAt10() < cfg.minRecall() || recall.redisRecallAt10() < cfg.minRecall()) {
+            throw new IllegalStateException(
+                String.format(
+                    Locale.ROOT,
+                    "Correctness gate failed: Recall@10 below threshold %.2f (es=%.4f, redis=%.4f)",
+                    cfg.minRecall(),
+                    recall.esRecallAt10(),
+                    recall.redisRecallAt10()
+                )
+            );
+        }
+    }
+
     private static Set<Integer> bruteForceTopK(float[][] docs, float[] query, int k) {
         // Min-heap of [docId, dotProduct] (vectors are unit-normalized, so dot == cosine similarity)
         PriorityQueue<double[]> heap = new PriorityQueue<>(k + 1, Comparator.comparingDouble(a -> a[1]));
@@ -1177,7 +1213,10 @@ public final class RedisVsEsKnnLocalBenchmark {
                 f.get();
             }
         } finally {
-            pool.shutdownNow();
+            pool.shutdown();
+            if (pool.awaitTermination(5, TimeUnit.SECONDS) == false) {
+                pool.shutdownNow();
+            }
         }
         return latencies;
     }

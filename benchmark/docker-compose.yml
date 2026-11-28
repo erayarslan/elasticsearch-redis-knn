@@ -12,8 +12,10 @@ services:
       - "${REDIS_BENCH_CPUS:-4}"
       - --search-workers
       - "${REDIS_BENCH_CPUS:-4}"
+      # Using 'g' (e.g. 4g) is valid for both Docker mem_limit (4 GiB) and Redis --maxmemory (4 GB),
+      # leaving ~280 MiB of container headroom for Redis process overhead.
       - --maxmemory
-      - "${REDIS_BENCH_MEMORY:-4gb}"
+      - "${REDIS_BENCH_MEMORY:-4g}"
       - --maxmemory-policy
       - "noeviction"
     ports:

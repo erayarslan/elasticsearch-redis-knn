@@ -26,8 +26,8 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BiFunction;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertResponse;
 import static org.hamcrest.Matchers.closeTo;
@@ -60,27 +60,24 @@ public class RedisKnnClusterPluginSingleNodeTests extends ESSingleNodeTestCase {
         masterFtSearchCount = new AtomicInteger();
         replicaFtSearchCount = new AtomicInteger();
 
-        // 8 OSS Redis shards (1 master + 1 replica each) with strict ACL AUTH on every node.
+        // 8 OSS Redis shards (1 master + 1 replica each) with strict per-connection ACL AUTH on every node.
         // Distances: shard 0 -> 0.80, ..., shard 7 -> 0.10 (best cosine score 0.95)
         for (int s = 0; s < NUM_REDIS_SHARDS; s++) {
             final long extId = 2000L + s;
             final float dist = (NUM_REDIS_SHARDS - s) * 0.1f;
-            final AtomicBoolean masterAuthed = new AtomicBoolean(false);
-            final AtomicBoolean replicaAuthed = new AtomicBoolean(false);
-            final AtomicBoolean readOnlyEnabled = new AtomicBoolean(false);
 
-            MockRedisServer master = new MockRedisServer(args -> {
+            MockRedisServer master = new MockRedisServer((ctx, args) -> {
                 String cmd = new String(args.get(0), StandardCharsets.US_ASCII);
                 if ("AUTH".equals(cmd)) {
                     if (args.size() == 3
                         && REDIS_USER.equals(new String(args.get(1), StandardCharsets.UTF_8))
                         && REDIS_PASS.equals(new String(args.get(2), StandardCharsets.UTF_8))) {
-                        masterAuthed.set(true);
+                        ctx.authenticated = true;
                         return MockRedisServer.simpleOk();
                     }
                     return MockRedisServer.errorReply("WRONGPASS invalid credentials");
                 }
-                if (masterAuthed.get() == false) {
+                if (ctx.authenticated == false) {
                     return MockRedisServer.errorReply("NOAUTH Authentication required.");
                 }
                 if ("CLUSTER".equals(cmd)) {
@@ -89,30 +86,7 @@ public class RedisKnnClusterPluginSingleNodeTests extends ESSingleNodeTestCase {
                 masterFtSearchCount.incrementAndGet();
                 return MockRedisServer.encodeFtSearchReply("ext_id", new long[] { extId }, new float[] { dist });
             });
-            MockRedisServer replica = new MockRedisServer(args -> {
-                String cmd = new String(args.get(0), StandardCharsets.US_ASCII);
-                if ("AUTH".equals(cmd)) {
-                    if (args.size() == 3
-                        && REDIS_USER.equals(new String(args.get(1), StandardCharsets.UTF_8))
-                        && REDIS_PASS.equals(new String(args.get(2), StandardCharsets.UTF_8))) {
-                        replicaAuthed.set(true);
-                        return MockRedisServer.simpleOk();
-                    }
-                    return MockRedisServer.errorReply("WRONGPASS invalid credentials");
-                }
-                if (replicaAuthed.get() == false) {
-                    return MockRedisServer.errorReply("NOAUTH Authentication required.");
-                }
-                if ("READONLY".equals(cmd)) {
-                    readOnlyEnabled.set(true);
-                    return MockRedisServer.simpleOk();
-                }
-                if (readOnlyEnabled.get() == false) {
-                    return MockRedisServer.errorReply("MOVED 0 127.0.0.1:6379");
-                }
-                replicaFtSearchCount.incrementAndGet();
-                return MockRedisServer.encodeFtSearchReply("ext_id", new long[] { extId }, new float[] { dist });
-            });
+            MockRedisServer replica = new MockRedisServer(createReplicaHandler(s));
 
             redisMasters.add(master);
             redisReplicas.add(replica);
@@ -120,6 +94,35 @@ public class RedisKnnClusterPluginSingleNodeTests extends ESSingleNodeTestCase {
                 new ClusterShard(new RedisEndpoint("127.0.0.1", master.port()), List.of(new RedisEndpoint("127.0.0.1", replica.port())))
             );
         }
+    }
+
+    private static BiFunction<MockRedisServer.ConnectionContext, List<byte[]>, byte[]> createReplicaHandler(int shardIdx) {
+        final long extId = 2000L + shardIdx;
+        final float dist = (NUM_REDIS_SHARDS - shardIdx) * 0.1f;
+        return (ctx, args) -> {
+            String cmd = new String(args.get(0), StandardCharsets.US_ASCII);
+            if ("AUTH".equals(cmd)) {
+                if (args.size() == 3
+                    && REDIS_USER.equals(new String(args.get(1), StandardCharsets.UTF_8))
+                    && REDIS_PASS.equals(new String(args.get(2), StandardCharsets.UTF_8))) {
+                    ctx.authenticated = true;
+                    return MockRedisServer.simpleOk();
+                }
+                return MockRedisServer.errorReply("WRONGPASS invalid credentials");
+            }
+            if (ctx.authenticated == false) {
+                return MockRedisServer.errorReply("NOAUTH Authentication required.");
+            }
+            if ("READONLY".equals(cmd)) {
+                ctx.readOnly = true;
+                return MockRedisServer.simpleOk();
+            }
+            if (ctx.readOnly == false) {
+                return MockRedisServer.errorReply("MOVED 0 127.0.0.1:6379");
+            }
+            replicaFtSearchCount.incrementAndGet();
+            return MockRedisServer.encodeFtSearchReply("ext_id", new long[] { extId }, new float[] { dist });
+        };
     }
 
     @AfterClass
@@ -241,8 +244,7 @@ public class RedisKnnClusterPluginSingleNodeTests extends ESSingleNodeTestCase {
                 assertFalse("Must not leak internal IP in partial phase_failure: " + reason, reason.contains("10.99.0.7"));
             });
         } finally {
-            redisReplicas.get(7)
-                .setHandler(args -> MockRedisServer.encodeFtSearchReply("ext_id", new long[] { 2007L }, new float[] { 0.10f }));
+            redisReplicas.get(7).setConnectionHandler(createReplicaHandler(7));
         }
     }
 

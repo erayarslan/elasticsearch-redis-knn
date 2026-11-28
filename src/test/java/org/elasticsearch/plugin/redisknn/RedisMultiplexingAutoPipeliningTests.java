@@ -113,7 +113,7 @@ public class RedisMultiplexingAutoPipeliningTests extends ESTestCase {
                 lessThanOrEqualTo(channelsPerNode)
             );
         } finally {
-            executor.shutdownNow();
+            terminate(executor);
         }
     }
 
@@ -217,17 +217,20 @@ public class RedisMultiplexingAutoPipeliningTests extends ESTestCase {
             }
         } finally {
             closeAll(masters);
-            executor.shutdownNow();
+            terminate(executor);
         }
     }
 
     public void testFifoTombstoneTimeoutIsolationKeepsPipelineAligned() throws Exception {
         ExecutorService executor = Executors.newFixedThreadPool(2);
+        CountDownLatch slowReqArrived = new CountDownLatch(1);
+        CountDownLatch releaseSlowReq = new CountDownLatch(1);
         try (MockRedisServer server = new MockRedisServer(args -> {
             String idx = new String(args.get(1), StandardCharsets.UTF_8);
             if ("slow_req".equals(idx)) {
+                slowReqArrived.countDown();
                 try {
-                    Thread.sleep(160);
+                    releaseSlowReq.await(5, TimeUnit.SECONDS);
                 } catch (InterruptedException ignored) {
                     Thread.currentThread().interrupt();
                 }
@@ -272,7 +275,7 @@ public class RedisMultiplexingAutoPipeliningTests extends ESTestCase {
             assertTrue(warmLatch.await(3, TimeUnit.SECONDS));
             assertThat(warmHits.get().ids()[0], equalTo(333L));
 
-            // Send slow_req (70ms timeout, server takes 160ms -> times out as tombstone!)
+            // Send slow_req (70ms timeout, server blocks until released -> times out deterministically as a tombstone!)
             CountDownLatch slowLatch = new CountDownLatch(1);
             AtomicReference<Exception> slowError = new AtomicReference<>();
             client.searchKnn(
@@ -288,14 +291,14 @@ public class RedisMultiplexingAutoPipeliningTests extends ESTestCase {
                     slowLatch.countDown();
                 })
             );
+            assertTrue(slowReqArrived.await(3, TimeUnit.SECONDS));
             assertTrue(slowLatch.await(3, TimeUnit.SECONDS));
             assertThat(slowError.get(), instanceOf(TimeoutException.class));
 
-            // Allow slow_req's late reply (111L) to arrive and be discarded as a tombstone
-            Thread.sleep(200);
-
-            // Subsequent request on the SAME channel must receive its own reply (222L), NOT slow_req's stale reply (111L)!
+            // Release slow_req's late reply (111L) and immediately send fast_req_2 on the SAME channel;
+            // FIFO ordering guarantees 111L is discarded as a tombstone and fast_req_2 receives 222L!
             client.updateTimeout(TimeValue.timeValueSeconds(2));
+            releaseSlowReq.countDown();
             CountDownLatch fastLatch = new CountDownLatch(1);
             AtomicReference<RedisHitList> fastHits = new AtomicReference<>();
             AtomicReference<Exception> fastErr = new AtomicReference<>();
@@ -311,7 +314,8 @@ public class RedisMultiplexingAutoPipeliningTests extends ESTestCase {
             assertThat(fastHits.get().ids()[0], equalTo(222L));
             assertThat("Pipeline stayed intact on the single TCP connection", server.acceptedConnections(), equalTo(1));
         } finally {
-            executor.shutdownNow();
+            releaseSlowReq.countDown();
+            terminate(executor);
         }
     }
 
@@ -379,7 +383,7 @@ public class RedisMultiplexingAutoPipeliningTests extends ESTestCase {
             assertTrue(allDone.await(5, TimeUnit.SECONDS));
         } finally {
             releaseServer.countDown();
-            executor.shutdownNow();
+            terminate(executor);
         }
     }
 

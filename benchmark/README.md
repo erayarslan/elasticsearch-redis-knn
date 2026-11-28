@@ -84,6 +84,9 @@ docker compose -f plugins/redis-knn/benchmark/docker-compose.yml up -d
 ./gradlew :plugins:redis-knn:runLocalBenchmark -PbenchArgs="--docs=50000 --dims=384 --redis-port=16379"
 ```
 
+- `--es-processors=<N>` (default `4`): sets both Elasticsearch `node.processors` and the standalone Docker Redis CPU/worker budget (`REDIS_BENCH_CPUS`, `--cpus`, `--io-threads`, `--search-workers`) when invoked via `run-benchmark.sh`.
+- `--min-recall=<float>` (default `0.70`) and `--max-score-delta=<float>` (default `1e-4`): enforce the correctness gate on Recall@10 and `max |score_es - score_redis|` before timed runs start.
+
 ### Benchmark Output
 
 When executed, the runner prints:

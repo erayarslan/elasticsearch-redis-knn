@@ -7,6 +7,8 @@
  * License v3.0 only", or the "Server Side Public License, v 1".
  */
 
+import org.elasticsearch.gradle.internal.nativelibs.NativeLibraryPathExtension
+
 esplugin {
   description = 'The Redis KNN plugin offloads HNSW vector search to an external Redis (RediSearch) cluster.'
   classname = 'org.elasticsearch.plugin.redisknn.RedisKnnPlugin'
@@ -24,23 +26,22 @@ tasks.register('runLocalBenchmark', JavaExec) {
   }
   mainClass = 'org.elasticsearch.plugin.redisknn.benchmark.RedisVsEsKnnLocalBenchmark'
   def benchHeap = providers.gradleProperty('benchHeap').getOrElse('4g')
-  def osName = System.getProperty('os.name').toLowerCase(Locale.ROOT)
-  def os = osName.contains('mac') ? 'darwin' : (osName.contains('win') ? 'windows' : 'linux')
-  def archName = System.getProperty('os.arch').toLowerCase(Locale.ROOT)
-  def arch = (archName == 'amd64' || archName == 'x86_64') ? 'x64' : archName
-  def platform = "${os}-${arch}"
-  def nativeDirs = [':libs:simdvec', ':libs:simdjson', ':libs:zstd', ':libs:native']
-    .collect { project(it).layout.buildDirectory.dir("native-libs/${platform}").get().asFile.absolutePath }
+  NativeLibraryPathExtension.of(project).configure(it, configurations.testRuntimeClasspath)
   jvmArgs(
     "-Xms${benchHeap}",
     "-Xmx${benchHeap}",
     '--add-modules=jdk.incubator.vector',
     '--enable-native-access=ALL-UNNAMED',
-    '-XX:+UseG1GC',
-    "-Des.nativelibs.path=${nativeDirs.join(File.pathSeparator)}"
+    '-XX:+UseG1GC'
   )
-  def rawArgs = providers.gradleProperty('benchArgs').orNull
-  if (rawArgs != null && !rawArgs.trim().isEmpty()) {
-    args(rawArgs.trim().split(/\s+/) as List<String>)
+  def argsFilePath = providers.gradleProperty('benchArgsFile').orNull
+  if (argsFilePath != null && !argsFilePath.trim().isEmpty()) {
+    def argLines = file(argsFilePath).readLines('UTF-8').findAll { !it.isEmpty() }
+    args(argLines)
+  } else {
+    def rawArgs = providers.gradleProperty('benchArgs').orNull
+    if (rawArgs != null && !rawArgs.trim().isEmpty()) {
+      args(rawArgs.trim().split(/\s+/) as List<String>)
+    }
   }
 }

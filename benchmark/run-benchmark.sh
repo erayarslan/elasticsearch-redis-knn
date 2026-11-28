@@ -2,7 +2,13 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
+REPO_ROOT="${ES_REPO_ROOT:-$(cd "${SCRIPT_DIR}/../../.." && pwd)}"
+
+if [[ ! -x "${REPO_ROOT}/gradlew" ]]; then
+  echo "ERROR: Cannot find executable gradlew at [${REPO_ROOT}/gradlew]." >&2
+  echo "Place this plugin under <elasticsearch>/plugins/redis-knn or set ES_REPO_ROOT to your Elasticsearch checkout." >&2
+  exit 1
+fi
 
 REDIS_IMAGE="${REDIS_IMAGE:-redis:8.4.0}"
 REDIS_BENCH_PORT="${REDIS_BENCH_PORT:-16379}"
@@ -12,6 +18,13 @@ BENCH_HEAP="${BENCH_HEAP:-4g}"
 EXTERNAL_REDIS=false
 KEEP_REDIS=false
 BENCH_ARGS=()
+
+require_value() {
+  if [[ "$2" -lt 2 ]]; then
+    echo "ERROR: Option [$1] requires a value." >&2
+    exit 1
+  fi
+}
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -29,6 +42,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --redis-port)
+      require_value "$1" "$#"
       REDIS_BENCH_PORT="$2"
       BENCH_ARGS+=("$1" "$2")
       shift 2
@@ -39,6 +53,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --es-processors)
+      require_value "$1" "$#"
       REDIS_BENCH_CPUS="$2"
       BENCH_ARGS+=("$1" "$2")
       shift 2
@@ -48,6 +63,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --bench-heap)
+      require_value "$1" "$#"
       BENCH_HEAP="$2"
       shift 2
       ;;
@@ -58,15 +74,19 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-# Ensure JAVA_HOME points to JDK 25 if not already set
+# Ensure JAVA_HOME points to JDK 25 if not already set (supports Linux and macOS Contents/Home layout)
 if [[ -z "${JAVA_HOME:-}" ]]; then
   JDK25_CANDIDATE="$(find "${HOME}/.gradle/jdks" -maxdepth 1 -type d -name '*25*' 2>/dev/null | head -n 1 || true)"
   if [[ -n "${JDK25_CANDIDATE}" ]]; then
-    export JAVA_HOME="${JDK25_CANDIDATE}"
+    if [[ -d "${JDK25_CANDIDATE}/Contents/Home" ]]; then
+      export JAVA_HOME="${JDK25_CANDIDATE}/Contents/Home"
+    else
+      export JAVA_HOME="${JDK25_CANDIDATE}"
+    fi
   fi
 fi
 
-# Ensure --redis-port and --es-processors defaults match Docker Redis config
+# Ensure --redis-port, --es-processors, and --output-json defaults match Docker Redis config
 HAS_REDIS_PORT=false
 HAS_ES_PROCS=false
 HAS_OUTPUT_JSON=false
@@ -88,14 +108,16 @@ fi
 
 CONTAINER_NAME="redis-knn-bench-${REDIS_BENCH_PORT}"
 STARTED_CONTAINER=false
+ARGS_FILE="$(mktemp "${TMPDIR:-/tmp}/redis-knn-bench-args.XXXXXX")"
 
 cleanup() {
+  rm -f "${ARGS_FILE}" >/dev/null 2>&1 || true
   if [[ "${STARTED_CONTAINER}" == "true" && "${KEEP_REDIS}" == "false" ]]; then
     echo "Stopping standalone Redis container [${CONTAINER_NAME}]..."
     docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
   fi
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 
 if [[ "${EXTERNAL_REDIS}" == "false" ]]; then
   docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
@@ -115,17 +137,26 @@ if [[ "${EXTERNAL_REDIS}" == "false" ]]; then
       --maxmemory-policy noeviction >/dev/null
   STARTED_CONTAINER=true
 
+  REDIS_READY=false
   for _ in $(seq 1 30); do
     if docker exec "${CONTAINER_NAME}" redis-cli PING 2>/dev/null | grep -q PONG; then
+      REDIS_READY=true
       break
     fi
     sleep 0.5
   done
+  if [[ "${REDIS_READY}" != "true" ]]; then
+    echo "ERROR: Standalone Redis container [${CONTAINER_NAME}] did not become ready within 15s." >&2
+    docker logs "${CONTAINER_NAME}" >&2 || true
+    exit 1
+  fi
   docker exec "${CONTAINER_NAME}" redis-cli FT._LIST >/dev/null
   echo "Standalone Redis with RediSearch is ready."
 fi
 
+printf '%s\n' "${BENCH_ARGS[@]}" > "${ARGS_FILE}"
+
 cd "${REPO_ROOT}"
 ./gradlew :plugins:redis-knn:runLocalBenchmark \
   -PbenchHeap="${BENCH_HEAP}" \
-  -PbenchArgs="${BENCH_ARGS[*]}"
+  -PbenchArgsFile="${ARGS_FILE}"

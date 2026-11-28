@@ -106,7 +106,7 @@ public class RedisSentinelTests extends ESTestCase {
             }
         } finally {
             closeAll(servers);
-            executor.shutdownNow();
+            terminate(executor);
         }
     }
 
@@ -165,10 +165,12 @@ public class RedisSentinelTests extends ESTestCase {
             RedisEndpoint healthyRepEp = new RedisEndpoint("127.0.0.1", healthyReplica.port());
             RedisEndpoint downRepEp = new RedisEndpoint("127.0.0.1", downReplica.port());
 
-            // Dead first sentinel + live second sentinel requiring its OWN sentinel password
+            // Failing first sentinel (closes immediately on accept; zero port-reuse TOCTOU) + live second sentinel requiring its OWN
+            // password
             MockRedisServer deadSentinel = new MockRedisServer(args -> MockRedisServer.simpleOk());
+            deadSentinel.setCloseOnAccept(true);
+            servers.add(deadSentinel);
             int deadSentinelPort = deadSentinel.port();
-            deadSentinel.close();
 
             MockRedisServer liveSentinel = new MockRedisServer(args -> {
                 String cmd = new String(args.get(0), StandardCharsets.US_ASCII);
@@ -235,7 +237,7 @@ public class RedisSentinelTests extends ESTestCase {
             }
         } finally {
             closeAll(servers);
-            executor.shutdownNow();
+            terminate(executor);
         }
     }
 
@@ -317,7 +319,7 @@ public class RedisSentinelTests extends ESTestCase {
             }
         } finally {
             closeAll(servers);
-            executor.shutdownNow();
+            terminate(executor);
         }
     }
 

@@ -94,7 +94,7 @@ flowchart TD
 
 ### Build from Source
 
-From the Elasticsearch repository root (requires JDK 25):
+This plugin builds in-tree inside an Elasticsearch repository checkout (`<elasticsearch>/plugins/redis-knn`). From the Elasticsearch repository root (requires JDK 25):
 
 ```bash
 ./gradlew :plugins:redis-knn:bundlePlugin
@@ -119,16 +119,15 @@ bin/elasticsearch-plugin install file:///path/to/redis-knn-<version>.zip
 The plugin ships with `entitlement-policy.yaml` declaring only:
 
 ```yaml
-versions:
-  ALL-UNNAMED:
-    - outbound_network
+ALL-UNNAMED:
+  - outbound_network
 ```
 
 No `manage_threads`, filesystem, or reflection entitlements are required.
 
 ### Authentication (Elasticsearch Keystore)
 
-Redis credentials are stored securely in the Elasticsearch keystore and support live reload without restarting nodes:
+Redis credentials are stored securely in the Elasticsearch keystore and support live reload without restarting nodes (`redis_knn.username` requires `redis_knn.password`, and `redis_knn.sentinel.username` requires `redis_knn.sentinel.password`):
 
 ```bash
 # Data-node credentials (Cluster, Sentinel data nodes, static, or standalone)
@@ -176,7 +175,7 @@ redis_knn.max_in_flight_per_channel: 128
 
 ### 2. Redis Sentinel
 
-Resolves the current master and healthy replicas via `SENTINEL GET-MASTER-ADDR-BY-NAME` and `SENTINEL REPLICAS` (automatically excluding replicas flagged `s_down`, `o_down`, `disconnected`, or with `master-link-status != ok`), and triggers an immediate topology refresh on failover or shard errors.
+Resolves the current master and healthy replicas via `SENTINEL GET-MASTER-ADDR-BY-NAME` and `SENTINEL REPLICAS` (automatically excluding replicas flagged `s_down`, `o_down`, `disconnected`, `role-reported != slave`, or with `master-link-status != ok`). On failover or topology-related shard errors, the cached topology is marked dirty (subject to a 500ms cooldown) and refreshed on the next request.
 
 #### Single Sentinel-Monitored Master
 
@@ -263,9 +262,9 @@ PUT /_cluster/settings
 | `redis_knn.host` | String | `127.0.0.1` | Dynamic | Standalone Redis hostname (used when `nodes` is empty). |
 | `redis_knn.port` | Integer | `6379` | Dynamic | Standalone Redis port (`1`–`65535`). |
 | `redis_knn.nodes` | List (`host:port`) | `[]` | Dynamic | Seed nodes in Cluster mode, or target shards in static multi-node scatter-gather mode. |
-| `redis_knn.username` | SecureString | *(none)* | Keystore (reloadable) | Optional Redis 6+ ACL username for data nodes. |
+| `redis_knn.username` | SecureString | *(none)* | Keystore (reloadable) | Optional Redis 6+ ACL username for data nodes (requires `redis_knn.password`). |
 | `redis_knn.password` | SecureString | *(none)* | Keystore (reloadable) | Optional password for data nodes (`AUTH <user> <pass>` or `AUTH <pass>`). |
-| `redis_knn.timeout` | TimeValue | `50ms` | Dynamic | End-to-end async timeout for Redis discovery + `FT.SEARCH` scatter-gather. |
+| `redis_knn.timeout` | TimeValue | `50ms` | Dynamic | End-to-end async timeout (`1ms`–`60s`) for Redis discovery + `FT.SEARCH` scatter-gather. |
 | `redis_knn.fallback_on_error` | Boolean | `true` | Dynamic | When `true`, Redis errors degrade `redis_knn` to `match_none` and record a `phase_failures` entry instead of failing the ES search. |
 | `redis_knn.max_connections` | Integer | `16` | Static | Upper bound (`1`–`1024`) on worker pool sizing and channels per node. |
 | `redis_knn.channels_per_node` | Integer | `2` | Static | Number of striped persistent multiplexed TCP channels per Redis endpoint (`1`–`32`). |
@@ -273,12 +272,12 @@ PUT /_cluster/settings
 | `redis_knn.cluster.enabled` | Boolean | `false` | Dynamic | Enable open-source Redis Cluster discovery (`CLUSTER SLOTS`) and parallel scatter-gather. |
 | `redis_knn.cluster.read_from` | Enum | `master` | Dynamic | Per-shard node selection: `master`, `replica_preferred`, `any`, or `replica_only`. |
 | `redis_knn.cluster.allow_partial_results` | Boolean | `true` | Dynamic | When `true`, return gathered hits from responsive shards if a subset of shards fail (recording a `phase_failures` entry). |
-| `redis_knn.cluster.topology_refresh_interval` | TimeValue | `30s` | Dynamic | Cache TTL for discovered Redis Cluster or Sentinel topology. |
+| `redis_knn.cluster.topology_refresh_interval` | TimeValue | `30s` | Dynamic | Cache TTL (`100ms`–`24h`) for discovered Redis Cluster or Sentinel topology. |
 | `redis_knn.sentinel.enabled` | Boolean | `false` | Dynamic | Enable Redis Sentinel discovery (mutually exclusive with `cluster.enabled`). |
 | `redis_knn.sentinel.master` | String | `""` | Dynamic | Single Sentinel-monitored master name (e.g. `mymaster`). |
 | `redis_knn.sentinel.masters` | List (String) | `[]` | Dynamic | List of Sentinel-monitored master names for multi-shard Sentinel scatter-gather (overrides `sentinel.master`). |
 | `redis_knn.sentinel.nodes` | List (`host:port`) | `[]` | Dynamic | Sentinel endpoints (falls back to `redis_knn.nodes` or `host:port` if empty). |
-| `redis_knn.sentinel.username` | SecureString | *(none)* | Keystore (reloadable) | Optional ACL username for authenticating to Sentinel nodes. |
+| `redis_knn.sentinel.username` | SecureString | *(none)* | Keystore (reloadable) | Optional ACL username for authenticating to Sentinel nodes (requires `redis_knn.sentinel.password`). |
 | `redis_knn.sentinel.password` | SecureString | *(none)* | Keystore (reloadable) | Optional password for authenticating to Sentinel nodes. |
 
 ---
@@ -334,7 +333,7 @@ PUT /catalog/_doc/1001
 
 ### Step 3: Pure Vector Search (`redis_knn`)
 
-Specify `target_index` (a concrete index name or a single-target alias) to enable Murmur3 shard partitioning so each Elasticsearch shard only scans its own subset of vector hits:
+Specify `target_index` (a concrete index name or a single-target alias) to enable Murmur3 shard partitioning so each Elasticsearch shard only scans its own subset of vector hits (vectors below are abbreviated to 3 dimensions for readability; pass the full `DIM` matching your RediSearch schema, up to `4096` dimensions):
 
 ```http
 POST /catalog/_search
@@ -421,7 +420,7 @@ POST /catalog/_search
 |---|---|---|---|---|
 | `index` | String | Yes | — | RediSearch index name passed to `FT.SEARCH`. |
 | `vector_field` | String | Yes | — | Vector field name in the RediSearch schema. |
-| `vector` | `float[]` | Yes | — | Query embedding (non-empty array of finite floats, encoded as little-endian IEEE-754 `FLOAT32`). |
+| `vector` | `float[]` | Yes | — | Query embedding (non-empty array of up to `4096` finite floats, encoded as little-endian IEEE-754 `FLOAT32`). |
 | `id_field` | String | Yes | — | Elasticsearch `long` field holding the non-negative document ID (`ext_id >= 0`), also returned from Redis. |
 | `k` | Integer | No | `1000` | Top-`k` neighbors to retrieve (`1 <= k <= 10000`). |
 | `target_index` | String | No | *(none)* | Concrete ES index or single-target alias for Murmur3 shard partitioning. If omitted, resolves to multiple indices, or uses custom routing partitioning, falls back cleanly to unpartitioned global broadcast. |
@@ -473,11 +472,7 @@ By default (`redis_knn.fallback_on_error: true`), an unhealthy, timed-out, or mi
       "phase": "redis_knn",
       "reason": {
         "type": "exception",
-        "reason": "redis_knn failed for index [redis_catalog], field [embedding]: Redis request timed out after 50ms",
-        "caused_by": {
-          "type": "timeout_exception",
-          "reason": "Redis request timed out after 50ms"
-        }
+        "reason": "redis_knn degraded for index [redis_catalog], field [embedding]: redis timeout"
       }
     }
   ],
@@ -504,9 +499,11 @@ By default (`redis_knn.fallback_on_error: true`), an unhealthy, timed-out, or mi
 }
 ```
 
+> **Security note:** Client-facing `phase_failures` and strict error responses expose only a sanitized failure category (`redis timeout`, `redis connection error`, `redis protocol error`, `partial shard failure`, or `internal error`) and never include internal Redis hostnames, IPs, ports, or raw backend exception chains. Full diagnostic details are logged at `WARN` level on the coordinator node.
+
 ### Scenario B: Partial Redis Cluster Degradation (`allow_partial_results: true`, default)
 
-When scattering across an 8-shard Redis Cluster and 1 shard fails or times out, the plugin gathers the top-`k` results from the 7 healthy shards, triggers an asynchronous background topology refresh, and attaches a `phase_failures` notice to the HTTP `200 OK` response:
+When scattering across an 8-shard Redis Cluster and 1 shard fails or times out, the plugin gathers the top-`k` results from the 7 healthy shards, marks the cached topology dirty (subject to a 500ms cooldown) so the next request refreshes `CLUSTER SLOTS`, and attaches a sanitized `phase_failures` notice to the HTTP `200 OK` response:
 
 ```json
 {
@@ -523,7 +520,7 @@ When scattering across an 8-shard Redis Cluster and 1 shard fails or times out, 
       "phase": "redis_knn",
       "reason": {
         "type": "exception",
-        "reason": "redis_knn partial degradation for index [redis_catalog], field [embedding]: partial Redis KNN results: 1/8 shard(s) failed (Connection refused)"
+        "reason": "redis_knn partial degradation for index [redis_catalog], field [embedding]: partial shard failure"
       }
     }
   ],
@@ -589,15 +586,11 @@ POST /catalog/_search
     "root_cause": [
       {
         "type": "exception",
-        "reason": "redis_knn failed for index [redis_catalog], field [embedding]: ERR Redis cluster down"
+        "reason": "redis_knn failed for index [redis_catalog], field [embedding]: redis connection error"
       }
     ],
     "type": "exception",
-    "reason": "redis_knn failed for index [redis_catalog], field [embedding]: ERR Redis cluster down",
-    "caused_by": {
-      "type": "i_o_exception",
-      "reason": "ERR Redis cluster down"
-    }
+    "reason": "redis_knn failed for index [redis_catalog], field [embedding]: redis connection error"
   },
   "status": 500
 }

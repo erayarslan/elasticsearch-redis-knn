@@ -122,7 +122,7 @@ public class RedisClusterScatterGatherTests extends ESTestCase {
             }
         } finally {
             closeAll(masters);
-            executor.shutdownNow();
+            terminate(executor);
         }
     }
 
@@ -171,7 +171,7 @@ public class RedisClusterScatterGatherTests extends ESTestCase {
             }
         } finally {
             closeAll(masters);
-            executor.shutdownNow();
+            terminate(executor);
         }
     }
 
@@ -261,7 +261,7 @@ public class RedisClusterScatterGatherTests extends ESTestCase {
                 replacementMaster.close();
             }
             closeAll(masters);
-            executor.shutdownNow();
+            terminate(executor);
         }
     }
 
@@ -274,7 +274,6 @@ public class RedisClusterScatterGatherTests extends ESTestCase {
         AtomicInteger[] replicaReadOnlyCalls = new AtomicInteger[numShards];
         AtomicInteger[] replicaAuthCalls = new AtomicInteger[numShards];
         AtomicInteger[] replicaSearchCalls = new AtomicInteger[numShards];
-        AtomicBoolean[] replicaInReadOnly = new AtomicBoolean[numShards];
         ExecutorService executor = Executors.newFixedThreadPool(4);
 
         try {
@@ -283,12 +282,15 @@ public class RedisClusterScatterGatherTests extends ESTestCase {
                 replicaReadOnlyCalls[idx] = new AtomicInteger();
                 replicaAuthCalls[idx] = new AtomicInteger();
                 replicaSearchCalls[idx] = new AtomicInteger();
-                replicaInReadOnly[idx] = new AtomicBoolean(false);
 
-                MockRedisServer master = new MockRedisServer(args -> {
+                MockRedisServer master = new MockRedisServer((ctx, args) -> {
                     String cmd = new String(args.get(0), StandardCharsets.US_ASCII);
                     if ("AUTH".equals(cmd)) {
+                        ctx.authenticated = true;
                         return MockRedisServer.simpleOk();
+                    }
+                    if (ctx.authenticated == false) {
+                        return MockRedisServer.errorReply("NOAUTH Authentication required.");
                     }
                     if ("CLUSTER".equals(cmd)) {
                         return MockRedisServer.encodeClusterShardsReply(shards);
@@ -297,19 +299,23 @@ public class RedisClusterScatterGatherTests extends ESTestCase {
                     return MockRedisServer.encodeFtSearchReply("ext_id", new long[] { 9000L + idx }, new float[] { 0.5f });
                 });
 
-                MockRedisServer replica = new MockRedisServer(args -> {
+                MockRedisServer replica = new MockRedisServer((ctx, args) -> {
                     String cmd = new String(args.get(0), StandardCharsets.US_ASCII);
                     if ("AUTH".equals(cmd)) {
                         replicaAuthCalls[idx].incrementAndGet();
+                        ctx.authenticated = true;
                         return MockRedisServer.simpleOk();
+                    }
+                    if (ctx.authenticated == false) {
+                        return MockRedisServer.errorReply("NOAUTH Authentication required.");
                     }
                     if ("READONLY".equals(cmd)) {
                         replicaReadOnlyCalls[idx].incrementAndGet();
-                        replicaInReadOnly[idx].set(true);
+                        ctx.readOnly = true;
                         return MockRedisServer.simpleOk();
                     }
-                    // Enforce real OSS Redis Cluster behavior: reject FT.SEARCH unless READONLY was sent!
-                    if (replicaInReadOnly[idx].get() == false) {
+                    // Enforce real OSS Redis Cluster per-connection behavior: reject FT.SEARCH unless READONLY was sent on THIS socket!
+                    if (ctx.readOnly == false) {
                         return MockRedisServer.errorReply("MOVED 0 127.0.0.1:6379");
                     }
                     replicaSearchCalls[idx].incrementAndGet();
@@ -370,7 +376,7 @@ public class RedisClusterScatterGatherTests extends ESTestCase {
         } finally {
             closeAll(replicas);
             closeAll(masters);
-            executor.shutdownNow();
+            terminate(executor);
         }
     }
 
@@ -463,7 +469,7 @@ public class RedisClusterScatterGatherTests extends ESTestCase {
             }
         } finally {
             closeAll(servers);
-            executor.shutdownNow();
+            terminate(executor);
         }
     }
 
@@ -617,7 +623,46 @@ public class RedisClusterScatterGatherTests extends ESTestCase {
             }
         } finally {
             closeAll(servers);
-            executor.shutdownNow();
+            terminate(executor);
+        }
+    }
+
+    public void testUserQueryErrorDoesNotTriggerClusterSlotsRefreshStorm() throws Exception {
+        ExecutorService executor = Executors.newFixedThreadPool(4);
+        AtomicInteger clusterSlotsCalls = new AtomicInteger();
+        AtomicReference<RedisEndpoint> masterEp = new AtomicReference<>();
+        try (MockRedisServer master = new MockRedisServer(args -> {
+            String cmd = new String(args.get(0), StandardCharsets.US_ASCII);
+            if ("CLUSTER".equals(cmd)) {
+                clusterSlotsCalls.incrementAndGet();
+                return MockRedisServer.encodeClusterSlotsReply(List.of(masterEp.get()), false);
+            }
+            return MockRedisServer.errorReply("ERR Syntax error at offset 0");
+        })) {
+            masterEp.set(new RedisEndpoint("127.0.0.1", master.port()));
+            try (
+                AsyncRedisKnnClient client = new AsyncRedisKnnClient(
+                    executor,
+                    "127.0.0.1",
+                    master.port(),
+                    List.of(),
+                    null,
+                    null,
+                    TimeValue.timeValueSeconds(2),
+                    2,
+                    true,
+                    TimeValue.timeValueSeconds(60),
+                    false
+                )
+            ) {
+                for (int i = 0; i < 5; i++) {
+                    Exception err = searchExpectFailure(client, 5);
+                    assertTrue(err.getMessage().contains("Syntax error"));
+                }
+                assertThat("Generic query ERR must not trigger repeated CLUSTER SLOTS refreshes", clusterSlotsCalls.get(), equalTo(1));
+            }
+        } finally {
+            terminate(executor);
         }
     }
 

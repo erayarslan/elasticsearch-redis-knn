@@ -256,7 +256,7 @@ public class RedisKnnQueryBuilderTests extends ESTestCase {
             assertThat(scoreQuery.boost(), equalTo(3.0f));
             assertThat(scoreQuery.queryName(), equalTo("semantic"));
         } finally {
-            executor.shutdownNow();
+            terminate(executor);
         }
     }
 
@@ -339,7 +339,7 @@ public class RedisKnnQueryBuilderTests extends ESTestCase {
             assertThat(downCtx.phaseFailures().size(), equalTo(1));
             assertThat(downCtx.phaseFailures().get(0).phase(), equalTo(RedisKnnQueryBuilder.NAME));
         } finally {
-            executor.shutdownNow();
+            terminate(executor);
         }
     }
 

@@ -10,9 +10,12 @@
 package org.elasticsearch.plugin.redisknn;
 
 import org.elasticsearch.action.admin.indices.alias.Alias;
+import org.elasticsearch.common.settings.MockSecureSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.plugins.Plugin;
+import org.elasticsearch.plugins.PluginsService;
+import org.elasticsearch.plugins.ReloadablePlugin;
 import org.elasticsearch.search.aggregations.bucket.terms.Terms;
 import org.elasticsearch.search.aggregations.metrics.Avg;
 import org.elasticsearch.search.builder.SearchSourceBuilder;
@@ -298,6 +301,85 @@ public class RedisKnnPluginSingleNodeTests extends ESSingleNodeTestCase {
                 .prepareUpdateSettings(timeout, timeout)
                 .setTransientSettings(Settings.builder().putNull("redis_knn.cluster.enabled").putNull("redis_knn.sentinel.enabled"))
                 .get();
+        }
+    }
+
+    public void testLiveCredentialReloadThroughPluginReload() throws Exception {
+        String mapping = """
+            {
+              "properties": {
+                "ext_id": { "type": "long" },
+                "title": { "type": "text" }
+              }
+            }
+            """;
+        client().admin()
+            .indices()
+            .prepareCreate("reload_idx")
+            .setSettings(Settings.builder().put("index.number_of_shards", 1).put("index.number_of_replicas", 0))
+            .setMapping(mapping)
+            .get();
+        client().prepareIndex("reload_idx").setId("1002").setSource("{\"ext_id\":1002,\"title\":\"trail\"}", XContentType.JSON).get();
+        client().admin().indices().prepareRefresh("reload_idx").get();
+
+        // Switch mock Redis to require ACL credentials on every new connection
+        mockRedis.setConnectionHandler((ctx, args) -> {
+            String cmd = new String(args.get(0), java.nio.charset.StandardCharsets.US_ASCII);
+            if ("AUTH".equals(cmd)) {
+                if (args.size() == 3
+                    && "live_user".equals(new String(args.get(1), java.nio.charset.StandardCharsets.UTF_8))
+                    && "live_secret".equals(new String(args.get(2), java.nio.charset.StandardCharsets.UTF_8))) {
+                    ctx.authenticated = true;
+                    return MockRedisServer.simpleOk();
+                }
+                return MockRedisServer.errorReply("WRONGPASS invalid credentials");
+            }
+            if (ctx.authenticated == false) {
+                return MockRedisServer.errorReply("NOAUTH Authentication required.");
+            }
+            return MockRedisServer.encodeFtSearchReply("ext_id", new long[] { 1002L }, new float[] { 0.1f });
+        });
+
+        PluginsService pluginsService = getInstanceFromNode(PluginsService.class);
+        List<ReloadablePlugin> reloadables = pluginsService.filterPlugins(ReloadablePlugin.class)
+            .filter(p -> p instanceof RedisKnnPlugin)
+            .toList();
+        assertThat(reloadables.size(), equalTo(1));
+
+        try {
+            MockSecureSettings secureSettings = new MockSecureSettings();
+            secureSettings.setString("redis_knn.username", "live_user");
+            secureSettings.setString("redis_knn.password", "live_secret");
+            Settings reloaded = Settings.builder().setSecureSettings(secureSettings).build();
+            reloadables.get(0).reload(reloaded);
+
+            String queryJson = """
+                {
+                  "query": {
+                    "redis_knn": {
+                      "index": "redis_catalog",
+                      "vector_field": "embedding",
+                      "vector": [0.1, 0.2, 0.3],
+                      "id_field": "ext_id",
+                      "k": 5,
+                      "target_index": "reload_idx",
+                      "fallback_on_error": false
+                    }
+                  }
+                }
+                """;
+            assertResponse(client().prepareSearch("reload_idx").setSource(parseSearchSource(queryJson)), resp -> {
+                assertThat(resp.getFailedShards(), equalTo(0));
+                assertTrue(resp.getPhaseFailures().isEmpty());
+                assertThat(resp.getHits().getTotalHits().value(), equalTo(1L));
+                assertThat(resp.getHits().getAt(0).getId(), equalTo("1002"));
+            });
+        } finally {
+            // Clear credentials and restore unauthenticated mock handler for any subsequent tests
+            reloadables.get(0).reload(Settings.EMPTY);
+            mockRedis.setHandler(
+                args -> MockRedisServer.encodeFtSearchReply("ext_id", new long[] { 1002L, 1004L, 1001L }, new float[] { 0.1f, 0.4f, 0.8f })
+            );
         }
     }
 

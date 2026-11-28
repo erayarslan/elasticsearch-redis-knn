@@ -62,7 +62,7 @@ public class AsyncRedisKnnClientTests extends ESTestCase {
             assertThat(second.size(), equalTo(2));
             assertThat(server.acceptedConnections(), equalTo(1));
         } finally {
-            executor.shutdownNow();
+            terminate(executor);
         }
     }
 
@@ -97,15 +97,16 @@ public class AsyncRedisKnnClientTests extends ESTestCase {
             assertThat(hits.ids()[0], equalTo(7L));
             assertThat(server.receivedCommands().size(), equalTo(2));
         } finally {
-            executor.shutdownNow();
+            terminate(executor);
         }
     }
 
     public void testTimeoutEnforcementAgainstSlowServer() throws Exception {
         ExecutorService executor = Executors.newFixedThreadPool(2);
+        CountDownLatch releaseServer = new CountDownLatch(1);
         try (MockRedisServer server = new MockRedisServer(args -> {
             try {
-                Thread.sleep(1000);
+                releaseServer.await(5, TimeUnit.SECONDS);
             } catch (InterruptedException ignored) {
                 Thread.currentThread().interrupt();
             }
@@ -124,12 +125,14 @@ public class AsyncRedisKnnClientTests extends ESTestCase {
             Exception ex = searchExpectFailure(client);
             assertThat(ex, instanceOf(TimeoutException.class));
         } finally {
-            executor.shutdownNow();
+            releaseServer.countDown();
+            terminate(executor);
         }
     }
 
     public void testStalePooledConnectionRecovery() throws Exception {
         ExecutorService executor = Executors.newFixedThreadPool(2);
+        CountDownLatch closedLatch = new CountDownLatch(1);
         try (
             MockRedisServer server = new MockRedisServer(
                 args -> MockRedisServer.encodeFtSearchReply("ext_id", new long[] { 55L }, new float[] { 0.5f })
@@ -145,17 +148,18 @@ public class AsyncRedisKnnClientTests extends ESTestCase {
             )
         ) {
             server.setCloseAfterReply(true);
+            server.setOnConnectionClosed(closedLatch::countDown);
             RedisHitList first = searchSync(client, "idx", "v", new float[] { 1.0f }, "ext_id", 5, "*", DistanceMetric.COSINE);
             assertThat(first.size(), equalTo(1));
 
-            // Allow server socket close FIN to arrive, then send a second request; client should transparently reconnect
-            Thread.sleep(50);
+            // Wait deterministically for the server socket to close, then send a second request; client transparently reconnects
+            assertTrue(closedLatch.await(3, TimeUnit.SECONDS));
             server.setCloseAfterReply(false);
             RedisHitList second = searchSync(client, "idx", "v", new float[] { 1.0f }, "ext_id", 5, "*", DistanceMetric.COSINE);
             assertThat(second.size(), equalTo(1));
             assertThat(second.ids()[0], equalTo(55L));
         } finally {
-            executor.shutdownNow();
+            terminate(executor);
         }
     }
 
@@ -367,6 +371,119 @@ public class AsyncRedisKnnClientTests extends ESTestCase {
             // Server still accepts unauthenticated search because dataCredentials were NOT partially mutated
             RedisHitList afterFailedReload = searchSync(client, "idx", "v", new float[] { 1.0f }, "ext_id", 5, "*", DistanceMetric.COSINE);
             assertThat(afterFailedReload.size(), equalTo(1));
+        } finally {
+            terminate(executor);
+        }
+    }
+
+    public void testMultiSeedFailoverWithBlackholedFirstSeed() throws Exception {
+        ExecutorService executor = Executors.newFixedThreadPool(4);
+        CountDownLatch releaseBlackhole = new CountDownLatch(1);
+        AtomicReference<RedisEndpoint> healthyEp = new AtomicReference<>();
+        try (
+            // First cluster seed accepts TCP and never responds (blackhole)
+            MockRedisServer blackholeSeed = new MockRedisServer(args -> {
+                try {
+                    releaseBlackhole.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
+                return null;
+            });
+            // Second cluster seed answers CLUSTER SLOTS and FT.SEARCH normally
+            MockRedisServer healthySeed = new MockRedisServer(args -> {
+                String cmd = new String(args.get(0), StandardCharsets.US_ASCII);
+                if ("CLUSTER".equals(cmd)) {
+                    return MockRedisServer.encodeClusterSlotsReply(List.of(healthyEp.get()), false);
+                }
+                return MockRedisServer.encodeFtSearchReply("ext_id", new long[] { 808L }, new float[] { 0.1f });
+            })
+        ) {
+            healthyEp.set(new RedisEndpoint("127.0.0.1", healthySeed.port()));
+            try (
+                AsyncRedisKnnClient client = new AsyncRedisKnnClient(
+                    executor,
+                    "127.0.0.1",
+                    6379,
+                    List.of("127.0.0.1:" + blackholeSeed.port(), "127.0.0.1:" + healthySeed.port()),
+                    null,
+                    null,
+                    TimeValue.timeValueMillis(600),
+                    4,
+                    true,
+                    TimeValue.timeValueSeconds(30),
+                    true
+                )
+            ) {
+                // Per-attempt timeout budgeting ensures the blackholed first seed gets at most half the budget,
+                // leaving time to fall over to healthySeed and complete the search!
+                RedisHitList hits = searchSync(client, "idx", "v", new float[] { 1.0f }, "ext_id", 5, "*", DistanceMetric.COSINE);
+                assertThat(hits.size(), equalTo(1));
+                assertThat(hits.ids()[0], equalTo(808L));
+            }
+        } finally {
+            releaseBlackhole.countDown();
+            terminate(executor);
+        }
+    }
+
+    public void testNonFatalRedisErrorDoesNotTearDownPipelinedChannel() throws Exception {
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try (MockRedisServer server = new MockRedisServer(args -> {
+            String idx = new String(args.get(1), StandardCharsets.UTF_8);
+            if ("bad_idx".equals(idx)) {
+                return MockRedisServer.errorReply("ERR Syntax error at offset 0");
+            }
+            return MockRedisServer.encodeFtSearchReply("ext_id", new long[] { 99L }, new float[] { 0.2f });
+        });
+            AsyncRedisKnnClient client = new AsyncRedisKnnClient(
+                executor,
+                "127.0.0.1",
+                server.port(),
+                List.of(),
+                null,
+                null,
+                TimeValue.timeValueSeconds(2),
+                1,
+                1,
+                32,
+                false,
+                TimeValue.timeValueSeconds(30),
+                true,
+                RedisReadFrom.MASTER,
+                false,
+                "",
+                List.of(),
+                List.of(),
+                null,
+                null
+            )
+        ) {
+            RedisHitList first = searchSync(client, "good_idx", "v", new float[] { 1.0f }, "ext_id", 5, "*", DistanceMetric.COSINE);
+            assertThat(first.ids()[0], equalTo(99L));
+
+            // Generic ERR response must fail only that command without closing the multiplexed TCP connection
+            CountDownLatch errLatch = new CountDownLatch(1);
+            AtomicReference<Exception> errRef = new AtomicReference<>();
+            client.searchKnn(
+                "bad_idx",
+                "v",
+                new float[] { 1.0f },
+                "ext_id",
+                5,
+                "*",
+                DistanceMetric.COSINE,
+                ActionListener.wrap(h -> errLatch.countDown(), e -> {
+                    errRef.set(e);
+                    errLatch.countDown();
+                })
+            );
+            assertTrue(errLatch.await(3, TimeUnit.SECONDS));
+            assertThat(errRef.get(), instanceOf(Resp2Codec.RedisProtocolException.class));
+
+            RedisHitList second = searchSync(client, "good_idx", "v", new float[] { 1.0f }, "ext_id", 5, "*", DistanceMetric.COSINE);
+            assertThat(second.ids()[0], equalTo(99L));
+            assertThat("Generic ERR must not close/reconnect persistent channel", server.acceptedConnections(), equalTo(1));
         } finally {
             terminate(executor);
         }

@@ -20,11 +20,15 @@ import java.nio.channels.SocketChannel;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BiFunction;
 import java.util.function.Function;
 
 /**
@@ -33,20 +37,40 @@ import java.util.function.Function;
  */
 final class MockRedisServer implements Closeable {
 
+    /**
+     * Per-TCP-connection session state tracked independently for each accepted socket.
+     */
+    static final class ConnectionContext {
+        boolean authenticated;
+        boolean readOnly;
+    }
+
     private final ServerSocketChannel serverChannel;
     private final ExecutorService workers;
     private final AtomicBoolean running = new AtomicBoolean(true);
     private final AtomicInteger acceptedConnections = new AtomicInteger(0);
+    private final AtomicInteger threadCounter = new AtomicInteger(0);
     private final List<List<byte[]>> receivedCommands = new CopyOnWriteArrayList<>();
+    private final Set<SocketChannel> activeClients = ConcurrentHashMap.newKeySet();
 
-    private volatile Function<List<byte[]>, byte[]> handler;
+    private volatile BiFunction<ConnectionContext, List<byte[]>, byte[]> handler;
     private volatile boolean closeAfterReply = false;
+    private volatile boolean closeOnAccept = false;
+    private volatile Runnable onConnectionClosed;
 
     MockRedisServer(Function<List<byte[]>, byte[]> handler) throws IOException {
+        this((ctx, args) -> handler.apply(args));
+    }
+
+    MockRedisServer(BiFunction<ConnectionContext, List<byte[]>, byte[]> handler) throws IOException {
         this.handler = handler;
         this.serverChannel = ServerSocketChannel.open();
         this.serverChannel.bind(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0));
-        this.workers = Executors.newCachedThreadPool();
+        this.workers = Executors.newCachedThreadPool(r -> {
+            Thread t = new Thread(r, "mock-redis-worker-" + threadCounter.incrementAndGet());
+            t.setDaemon(true);
+            return t;
+        });
         this.workers.submit(this::acceptLoop);
     }
 
@@ -55,11 +79,23 @@ final class MockRedisServer implements Closeable {
     }
 
     void setHandler(Function<List<byte[]>, byte[]> handler) {
+        this.handler = (ctx, args) -> handler.apply(args);
+    }
+
+    void setConnectionHandler(BiFunction<ConnectionContext, List<byte[]>, byte[]> handler) {
         this.handler = handler;
     }
 
     void setCloseAfterReply(boolean closeAfterReply) {
         this.closeAfterReply = closeAfterReply;
+    }
+
+    void setCloseOnAccept(boolean closeOnAccept) {
+        this.closeOnAccept = closeOnAccept;
+    }
+
+    void setOnConnectionClosed(Runnable onConnectionClosed) {
+        this.onConnectionClosed = onConnectionClosed;
     }
 
     int acceptedConnections() {
@@ -75,6 +111,16 @@ final class MockRedisServer implements Closeable {
             try {
                 SocketChannel client = serverChannel.accept();
                 acceptedConnections.incrementAndGet();
+                if (closeOnAccept) {
+                    closeQuietly(client);
+                    continue;
+                }
+                activeClients.add(client);
+                if (running.get() == false) {
+                    activeClients.remove(client);
+                    closeQuietly(client);
+                    return;
+                }
                 workers.submit(() -> handleConnection(client));
             } catch (IOException e) {
                 if (running.get() == false) {
@@ -85,6 +131,7 @@ final class MockRedisServer implements Closeable {
     }
 
     private void handleConnection(SocketChannel client) {
+        ConnectionContext ctx = new ConnectionContext();
         try (SocketChannel ch = client) {
             Resp2Codec.IncrementalDecoder decoder = new Resp2Codec.IncrementalDecoder();
             ByteBuffer readBuf = ByteBuffer.allocate(16 * 1024);
@@ -113,7 +160,7 @@ final class MockRedisServer implements Closeable {
                         }
                     }
                     receivedCommands.add(args);
-                    byte[] reply = handler.apply(args);
+                    byte[] reply = handler.apply(ctx, args);
                     if (reply != null && reply.length > 0) {
                         ByteBuffer out = ByteBuffer.wrap(reply);
                         while (out.hasRemaining()) {
@@ -127,14 +174,37 @@ final class MockRedisServer implements Closeable {
             }
         } catch (IOException ignored) {
             // client closed or server shutting down
+        } finally {
+            activeClients.remove(client);
+            Runnable cb = this.onConnectionClosed;
+            if (cb != null) {
+                cb.run();
+            }
         }
     }
 
     @Override
     public void close() throws IOException {
         if (running.compareAndSet(true, false)) {
-            serverChannel.close();
+            closeQuietly(serverChannel);
+            for (SocketChannel ch : activeClients) {
+                closeQuietly(ch);
+            }
+            activeClients.clear();
             workers.shutdownNow();
+            try {
+                workers.awaitTermination(5, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    private static void closeQuietly(Closeable c) {
+        if (c != null) {
+            try {
+                c.close();
+            } catch (IOException ignored) {}
         }
     }
 
@@ -172,7 +242,8 @@ final class MockRedisServer implements Closeable {
     static byte[] encodeClusterSlotsReply(List<RedisEndpoint> masters, boolean includeReplicas) {
         List<ClusterShard> shards = new ArrayList<>(masters.size());
         for (RedisEndpoint m : masters) {
-            List<RedisEndpoint> replicas = includeReplicas ? List.of(new RedisEndpoint("127.0.0.1", m.port() + 10000)) : List.of();
+            int replicaPort = m.port() <= 55535 ? m.port() + 10000 : m.port() - 10000;
+            List<RedisEndpoint> replicas = includeReplicas ? List.of(new RedisEndpoint("127.0.0.1", replicaPort)) : List.of();
             shards.add(new ClusterShard(m, replicas));
         }
         return encodeClusterShardsReply(shards);
