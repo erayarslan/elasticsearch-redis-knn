@@ -113,6 +113,7 @@ ARGS_FILE="$(mktemp "${TMPDIR:-/tmp}/redis-knn-bench-args.XXXXXX")"
 cleanup() {
   rm -f "${ARGS_FILE}" >/dev/null 2>&1 || true
   if [[ "${STARTED_CONTAINER}" == "true" && "${KEEP_REDIS}" == "false" ]]; then
+    STARTED_CONTAINER=false
     echo "Stopping standalone Redis container [${CONTAINER_NAME}]..."
     docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
   fi
@@ -150,7 +151,11 @@ if [[ "${EXTERNAL_REDIS}" == "false" ]]; then
     docker logs "${CONTAINER_NAME}" >&2 || true
     exit 1
   fi
-  docker exec "${CONTAINER_NAME}" redis-cli FT._LIST >/dev/null
+  FT_LIST_OUT="$(docker exec "${CONTAINER_NAME}" redis-cli FT._LIST 2>&1 || true)"
+  if [[ "${FT_LIST_OUT}" == *ERR* || "${FT_LIST_OUT}" == *"(error)"* ]]; then
+    echo "ERROR: RediSearch module is unavailable in [${CONTAINER_NAME}]: ${FT_LIST_OUT}" >&2
+    exit 1
+  fi
   echo "Standalone Redis with RediSearch is ready."
 fi
 

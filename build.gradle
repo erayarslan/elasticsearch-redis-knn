@@ -8,10 +8,47 @@
  */
 
 import org.elasticsearch.gradle.internal.nativelibs.NativeLibraryPathExtension
+import org.gradle.api.specs.Spec
+import org.gradle.process.CommandLineArgumentProvider
 
 esplugin {
   description = 'The Redis KNN plugin offloads HNSW vector search to an external Redis (RediSearch) cluster.'
   classname = 'org.elasticsearch.plugin.redisknn.RedisKnnPlugin'
+}
+
+final class BenchmarkArgsProvider implements CommandLineArgumentProvider {
+  private final String argsFilePath
+  private final String rawArgs
+  private final File baseDir
+
+  BenchmarkArgsProvider(String argsFilePath, String rawArgs, File baseDir) {
+    this.argsFilePath = argsFilePath
+    this.rawArgs = rawArgs
+    this.baseDir = baseDir
+  }
+
+  @Override
+  Iterable<String> asArguments() {
+    if (argsFilePath != null && !argsFilePath.trim().isEmpty()) {
+      File f = new File(argsFilePath)
+      if (!f.isAbsolute()) {
+        f = new File(baseDir, argsFilePath)
+      }
+      return f.readLines('UTF-8').findAll { !it.isEmpty() }
+    }
+    if (rawArgs != null && !rawArgs.trim().isEmpty()) {
+      return rawArgs.trim().split(/\s+/) as List<String>
+    }
+    return Collections.emptyList()
+  }
+}
+
+final class BenchmarkClasspathFilter implements Spec<File> {
+  @Override
+  boolean isSatisfiedBy(File f) {
+    String name = f.getName()
+    return !name.contains('randomizedtesting') && !name.contains('lucene-test-framework')
+  }
 }
 
 tasks.register('runLocalBenchmark', JavaExec) {
@@ -21,9 +58,7 @@ tasks.register('runLocalBenchmark', JavaExec) {
   javaLauncher = javaToolchains.launcherFor {
     languageVersion = JavaLanguageVersion.of(25)
   }
-  classpath = sourceSets.test.runtimeClasspath.filter {
-    !it.name.contains('randomizedtesting') && !it.name.contains('lucene-test-framework')
-  }
+  classpath = sourceSets.test.runtimeClasspath.filter(new BenchmarkClasspathFilter())
   mainClass = 'org.elasticsearch.plugin.redisknn.benchmark.RedisVsEsKnnLocalBenchmark'
   def benchHeap = providers.gradleProperty('benchHeap').getOrElse('4g')
   NativeLibraryPathExtension.of(project).configure(it, configurations.testRuntimeClasspath)
@@ -35,13 +70,7 @@ tasks.register('runLocalBenchmark', JavaExec) {
     '-XX:+UseG1GC'
   )
   def argsFilePath = providers.gradleProperty('benchArgsFile').orNull
-  if (argsFilePath != null && !argsFilePath.trim().isEmpty()) {
-    def argLines = file(argsFilePath).readLines('UTF-8').findAll { !it.isEmpty() }
-    args(argLines)
-  } else {
-    def rawArgs = providers.gradleProperty('benchArgs').orNull
-    if (rawArgs != null && !rawArgs.trim().isEmpty()) {
-      args(rawArgs.trim().split(/\s+/) as List<String>)
-    }
-  }
+  def rawArgs = providers.gradleProperty('benchArgs').orNull
+  def rootDir = layout.settingsDirectory.asFile
+  argumentProviders.add(new BenchmarkArgsProvider(argsFilePath, rawArgs, rootDir))
 }

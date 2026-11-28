@@ -100,7 +100,7 @@ public final class ShardPartitioner {
         if (meta == null) {
             return false;
         }
-        if (meta.getNumberOfShards() <= 0) {
+        if (meta.getNumberOfShards() <= 0 || meta.getNumberOfShards() > RedisScoreQueryBuilder.MAX_SHARDS) {
             return false;
         }
         if (meta.isRoutingPartitionedIndex()) {

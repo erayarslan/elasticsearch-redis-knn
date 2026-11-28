@@ -625,6 +625,9 @@ public final class Resp2Codec {
                         return INCOMPLETE;
                     }
                     int headerBytes = (crlfIdx + 2) - readPos;
+                    if (headerBytes > MAX_LINE_BYTES) {
+                        throw new RedisProtocolException("RESP2 line exceeded maximum length [" + MAX_LINE_BYTES + "]");
+                    }
                     accountFrameBytes(headerBytes);
                     switch (prefix) {
                         case '+' -> {

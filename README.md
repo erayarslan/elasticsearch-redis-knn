@@ -499,7 +499,7 @@ By default (`redis_knn.fallback_on_error: true`), an unhealthy, timed-out, or mi
 }
 ```
 
-> **Security note:** Client-facing `phase_failures` and strict error responses expose only a sanitized failure category (`redis timeout`, `redis connection error`, `redis protocol error`, `partial shard failure`, or `internal error`) and never include internal Redis hostnames, IPs, ports, or raw backend exception chains. Full diagnostic details are logged at `WARN` level on the coordinator node.
+> **Security note:** Client-facing `phase_failures` and strict error responses expose only a sanitized failure category (`redis timeout`, `redis connection error`, `redis protocol error`, `partial shard failure`, `redis_knn service unavailable`, or `redis_knn execution error`) and never include internal Redis hostnames, IPs, ports, or raw backend exception chains. Full diagnostic details are logged at `WARN` level on the coordinator node.
 
 ### Scenario B: Partial Redis Cluster Degradation (`allow_partial_results: true`, default)
 

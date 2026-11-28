@@ -28,6 +28,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -86,7 +87,7 @@ public class AsyncRedisKnnClient implements Closeable {
     private final Object discoveryLock = new Object();
     private boolean discoveryInFlight = false;
     private long discoveryInFlightGen = -1L;
-    private final List<ActionListener<TopologySnapshot>> discoveryWaiters = new ArrayList<>();
+    private final List<DiscoveryWaiter> discoveryWaiters = new ArrayList<>();
 
     private volatile AuthCredentials dataCredentials;
     private volatile AuthCredentials sentinelCredentials;
@@ -443,21 +444,31 @@ public class AsyncRedisKnnClient implements Closeable {
             RedisKnnSettings.REDIS_USERNAME.getKey(),
             RedisKnnSettings.REDIS_PASSWORD.getKey()
         );
-        AuthCredentials nextSentinel = buildCredentials(
-            sentinelUsername,
-            sentinelPassword,
-            RedisKnnSettings.SENTINEL_USERNAME.getKey(),
-            RedisKnnSettings.SENTINEL_PASSWORD.getKey()
-        );
+        final AuthCredentials nextSentinel;
+        try {
+            nextSentinel = buildCredentials(
+                sentinelUsername,
+                sentinelPassword,
+                RedisKnnSettings.SENTINEL_USERNAME.getKey(),
+                RedisKnnSettings.SENTINEL_PASSWORD.getKey()
+            );
+        } catch (RuntimeException e) {
+            nextData.clear();
+            throw e;
+        }
         boolean dataChanged = nextData.equals(this.dataCredentials) == false;
         boolean sentinelChanged = nextSentinel.equals(this.sentinelCredentials) == false;
         if (dataChanged) {
             this.dataCredentials = nextData;
             eventLoop.resetDataConnections("Redis credentials rotated");
+        } else {
+            nextData.clear();
         }
         if (sentinelChanged) {
             this.sentinelCredentials = nextSentinel;
             eventLoop.resetRoleConnections(ConnectionRole.SENTINEL, "Redis Sentinel credentials rotated");
+        } else {
+            nextSentinel.clear();
         }
         if (dataChanged || sentinelChanged) {
             invalidateTopology();
@@ -531,11 +542,16 @@ public class AsyncRedisKnnClient implements Closeable {
      */
     public void updateTopologyMode(boolean clusterEnabled, boolean sentinelEnabled) {
         TopologyMode nextMode = resolveTopologyMode(clusterEnabled, sentinelEnabled);
+        boolean switchedToStatic = false;
         synchronized (discoveryLock) {
             if (this.topologyMode != nextMode) {
                 this.topologyMode = nextMode;
                 invalidateTopology();
+                switchedToStatic = (nextMode == TopologyMode.STATIC);
             }
+        }
+        if (switchedToStatic) {
+            evictUnusedConnections(Set.of());
         }
     }
 
@@ -718,37 +734,42 @@ public class AsyncRedisKnnClient implements Closeable {
         }
 
         TopologySnapshot warmSnapshot = null;
+        boolean clientClosed = false;
         boolean startDiscovery = false;
         long launchGen = -1L;
         TopologySnapshot previousSnapshot = null;
 
         synchronized (discoveryLock) {
             if (closed.get()) {
-                listener.onFailure(new IOException("Redis KNN client is closed"));
-                return;
-            }
-            now = System.nanoTime();
-            currentGen = topologyGeneration.get();
-            snapshot = cachedTopology;
-            if (snapshot != null
-                && snapshot.generation() == currentGen
-                && snapshot.mode() == mode
-                && RedisEventLoop.isExpired(now, snapshot.expiresAtNanos()) == false
-                && topologyRefreshRequested.get() == false) {
-                warmSnapshot = snapshot;
+                clientClosed = true;
             } else {
-                discoveryWaiters.add(listener);
-                if (discoveryInFlight == false || discoveryInFlightGen != currentGen) {
-                    discoveryInFlight = true;
-                    discoveryInFlightGen = currentGen;
-                    startDiscovery = true;
-                    launchGen = currentGen;
-                    previousSnapshot = (snapshot != null && snapshot.mode() == mode) ? snapshot : null;
+                now = System.nanoTime();
+                currentGen = topologyGeneration.get();
+                snapshot = cachedTopology;
+                if (snapshot != null
+                    && snapshot.generation() == currentGen
+                    && snapshot.mode() == mode
+                    && RedisEventLoop.isExpired(now, snapshot.expiresAtNanos()) == false
+                    && topologyRefreshRequested.get() == false) {
+                    warmSnapshot = snapshot;
+                } else {
+                    discoveryWaiters.add(new DiscoveryWaiter(currentGen, listener));
+                    if (discoveryInFlight == false || discoveryInFlightGen != currentGen) {
+                        discoveryInFlight = true;
+                        discoveryInFlightGen = currentGen;
+                        startDiscovery = true;
+                        launchGen = currentGen;
+                        previousSnapshot = (snapshot != null && snapshot.mode() == mode) ? snapshot : null;
+                    }
                 }
             }
         }
 
         // Invoke outside discoveryLock to prevent lock-inversion or re-entrant deadlock.
+        if (clientClosed) {
+            listener.onFailure(new IOException("Redis KNN client is closed"));
+            return;
+        }
         if (warmSnapshot != null) {
             listener.onResponse(warmSnapshot);
             return;
@@ -757,6 +778,16 @@ public class AsyncRedisKnnClient implements Closeable {
         if (startDiscovery) {
             final long expectedGen = launchGen;
             final TopologySnapshot previous = previousSnapshot;
+            // When a valid previous topology exists, cap refresh discovery to half the remaining request
+            // budget so that if Sentinels/seeds are down, FT.SEARCH still has budget to run on fallback.
+            final long discoveryDeadlineNanos;
+            if (previous != null && previous.shards().isEmpty() == false) {
+                long rem = deadlineNanos - now;
+                long capped = Math.max(MIN_ATTEMPT_TIMEOUT_NANOS, rem / 2L);
+                discoveryDeadlineNanos = rem > MIN_ATTEMPT_TIMEOUT_NANOS ? now + Math.min(rem, capped) : deadlineNanos;
+            } else {
+                discoveryDeadlineNanos = deadlineNanos;
+            }
             ActionListener<DiscoveryResult> completion = new ActionListener<>() {
                 @Override
                 public void onResponse(DiscoveryResult discovered) {
@@ -786,12 +817,23 @@ public class AsyncRedisKnnClient implements Closeable {
                         && topologyGeneration.get() == expectedGen
                         && previous != null
                         && previous.shards().isEmpty() == false) {
+                        long backoffNanos = Math.min(topologyRefreshIntervalNanos, MIN_TOPOLOGY_REFRESH_COOLDOWN_NANOS);
+                        TopologySnapshot retained = new TopologySnapshot(
+                            previous.shards(),
+                            System.nanoTime() + backoffNanos,
+                            expectedGen,
+                            mode,
+                            previous.failedDiscoveryCount(),
+                            previous.discoveryError()
+                        );
+                        cachedTopology = retained;
+                        topologyRefreshRequested.set(false);
                         logger.warn(
                             "Failed to refresh Redis topology ({}); retaining previous [{}] shard(s)",
                             err.getMessage(),
                             previous.shards().size()
                         );
-                        completeDiscoveryWaiters(expectedGen, previous, null);
+                        completeDiscoveryWaiters(expectedGen, retained, null);
                     } else {
                         completeDiscoveryWaiters(expectedGen, null, err);
                     }
@@ -800,9 +842,9 @@ public class AsyncRedisKnnClient implements Closeable {
 
             try {
                 if (mode == TopologyMode.CLUSTER) {
-                    discoverClusterShardsAsync(previous, deadlineNanos, completion);
+                    discoverClusterShardsAsync(previous, discoveryDeadlineNanos, completion);
                 } else {
-                    discoverSentinelShardsAsync(deadlineNanos, completion);
+                    discoverSentinelShardsAsync(discoveryDeadlineNanos, completion);
                 }
             } catch (Exception e) {
                 completion.onFailure(e);
@@ -811,15 +853,29 @@ public class AsyncRedisKnnClient implements Closeable {
     }
 
     private void completeDiscoveryWaiters(long completedGen, @Nullable TopologySnapshot snapshot, @Nullable Exception error) {
-        List<ActionListener<TopologySnapshot>> waiters;
+        List<ActionListener<TopologySnapshot>> toComplete = new ArrayList<>();
         synchronized (discoveryLock) {
-            if (completedGen < 0L || discoveryInFlightGen == completedGen) {
+            if (completedGen < 0L) {
                 discoveryInFlight = false;
+                for (DiscoveryWaiter w : discoveryWaiters) {
+                    toComplete.add(w.listener());
+                }
+                discoveryWaiters.clear();
+            } else {
+                if (discoveryInFlightGen == completedGen) {
+                    discoveryInFlight = false;
+                }
+                Iterator<DiscoveryWaiter> it = discoveryWaiters.iterator();
+                while (it.hasNext()) {
+                    DiscoveryWaiter w = it.next();
+                    if (w.generation() == completedGen) {
+                        toComplete.add(w.listener());
+                        it.remove();
+                    }
+                }
             }
-            waiters = new ArrayList<>(discoveryWaiters);
-            discoveryWaiters.clear();
         }
-        for (ActionListener<TopologySnapshot> waiter : waiters) {
+        for (ActionListener<TopologySnapshot> waiter : toComplete) {
             try {
                 if (error != null) {
                     waiter.onFailure(error);
@@ -1097,6 +1153,9 @@ public class AsyncRedisKnnClient implements Closeable {
     ) {
         List<PoolKey> targets = selection.targets();
         if (targets.isEmpty()) {
+            if (mode != TopologyMode.STATIC) {
+                requestTopologyRefreshWithCooldown();
+            }
             Exception err = selection.missingReplicaError() != null
                 ? selection.missingReplicaError()
                 : new IOException("No Redis target endpoints available");
@@ -1381,6 +1440,8 @@ public class AsyncRedisKnnClient implements Closeable {
         }
         return bytes;
     }
+
+    private record DiscoveryWaiter(long generation, ActionListener<TopologySnapshot> listener) {}
 
     private record TargetSelection(List<PoolKey> targets, int preExistingFailureCount, @Nullable Exception missingReplicaError) {}
 

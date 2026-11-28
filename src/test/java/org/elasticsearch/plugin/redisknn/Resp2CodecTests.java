@@ -299,7 +299,19 @@ public class Resp2CodecTests extends ESTestCase {
             equalTo(new RedisEndpoint("10.0.0.5", 6379))
         );
 
-        // Parse replicas reply: only healthy replica should survive filtering
+        // Parse replicas reply: only healthy replica with slave role should survive filtering
+        String roleMismatchReply = "*2\r\n"
+            + "*10\r\n$2\r\nip\r\n$8\r\n10.0.0.6\r\n$4\r\nport\r\n$4\r\n6379\r\n$5\r\nflags\r\n$5\r\nslave\r\n"
+            + "$18\r\nmaster-link-status\r\n$2\r\nok\r\n$13\r\nrole-reported\r\n$5\r\nslave\r\n"
+            + "*10\r\n$2\r\nip\r\n$9\r\n10.0.0.10\r\n$4\r\nport\r\n$4\r\n6379\r\n$5\r\nflags\r\n$5\r\nslave\r\n"
+            + "$18\r\nmaster-link-status\r\n$2\r\nok\r\n$13\r\nrole-reported\r\n$6\r\nmaster\r\n";
+        byte[] roleBytes = roleMismatchReply.getBytes(StandardCharsets.UTF_8);
+        respDecoder.append(roleBytes, 0, roleBytes.length);
+        assertThat(
+            Resp2Codec.parseSentinelReplicasResponse(respDecoder.tryDecode(), "127.0.0.1"),
+            equalTo(List.of(new RedisEndpoint("10.0.0.6", 6379)))
+        );
+
         byte[] replicasReply = MockRedisServer.encodeSentinelReplicasReply(
             List.of(
                 new MockRedisServer.SentinelReplicaInfo(new RedisEndpoint("10.0.0.6", 6379), "slave", "ok"),

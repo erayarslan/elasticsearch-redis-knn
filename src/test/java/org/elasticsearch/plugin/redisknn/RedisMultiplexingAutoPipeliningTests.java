@@ -241,7 +241,7 @@ public class RedisMultiplexingAutoPipeliningTests extends ESTestCase {
             }
             return MockRedisServer.encodeFtSearchReply("ext_id", new long[] { 333L }, new float[] { 0.1f });
         });
-            // Single persistent multiplexed channel (channelsPerNode = 1)
+            // Single persistent multiplexed channel (channelsPerNode = 1); start with generous timeout for cold connect
             AsyncRedisKnnClient client = new AsyncRedisKnnClient(
                 executor,
                 "127.0.0.1",
@@ -249,7 +249,7 @@ public class RedisMultiplexingAutoPipeliningTests extends ESTestCase {
                 List.of(),
                 null,
                 null,
-                TimeValue.timeValueMillis(70),
+                TimeValue.timeValueSeconds(2),
                 1,
                 1,
                 32,
@@ -268,14 +268,20 @@ public class RedisMultiplexingAutoPipeliningTests extends ESTestCase {
             // Warm the single connection first
             CountDownLatch warmLatch = new CountDownLatch(1);
             AtomicReference<RedisHitList> warmHits = new AtomicReference<>();
+            AtomicReference<Exception> warmErr = new AtomicReference<>();
             client.searchKnn("warm", "emb", new float[] { 1.0f }, "ext_id", 1, "*", DistanceMetric.COSINE, ActionListener.wrap(h -> {
                 warmHits.set(h);
                 warmLatch.countDown();
-            }, e -> warmLatch.countDown()));
+            }, e -> {
+                warmErr.set(e);
+                warmLatch.countDown();
+            }));
             assertTrue(warmLatch.await(3, TimeUnit.SECONDS));
+            assertNull("Warmup request must not fail: " + warmErr.get(), warmErr.get());
             assertThat(warmHits.get().ids()[0], equalTo(333L));
 
-            // Send slow_req (70ms timeout, server blocks until released -> times out deterministically as a tombstone!)
+            // Now tighten timeout to 70ms and send slow_req (server blocks until released -> times out as tombstone!)
+            client.updateTimeout(TimeValue.timeValueMillis(70));
             CountDownLatch slowLatch = new CountDownLatch(1);
             AtomicReference<Exception> slowError = new AtomicReference<>();
             client.searchKnn(

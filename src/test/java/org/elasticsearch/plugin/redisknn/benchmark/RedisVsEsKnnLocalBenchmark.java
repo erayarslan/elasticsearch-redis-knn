@@ -317,6 +317,7 @@ public final class RedisVsEsKnnLocalBenchmark {
 
         // 2. Start embedded real ES node (Netty4 HTTP + RedisKnnPlugin) unless --es-url is provided
         Node embeddedNode = null;
+        HttpClient http = null;
         Path tempHome = null;
         String esBaseUrl;
         try {
@@ -336,7 +337,7 @@ public final class RedisVsEsKnnLocalBenchmark {
                 );
             }
 
-            HttpClient http = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).connectTimeout(Duration.ofSeconds(10)).build();
+            http = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).connectTimeout(Duration.ofSeconds(10)).build();
 
             waitForEsGreen(http, esBaseUrl);
 
@@ -448,6 +449,9 @@ public final class RedisVsEsKnnLocalBenchmark {
                 System.out.printf(Locale.ROOT, "%nSaved JSON benchmark report to: %s%n", cfg.outputJson().toAbsolutePath());
             }
         } finally {
+            if (http != null) {
+                http.close();
+            }
             if (embeddedNode != null) {
                 IOUtils.closeWhileHandlingException(embeddedNode);
                 embeddedNode.awaitClose(15, TimeUnit.SECONDS);
@@ -799,8 +803,14 @@ public final class RedisVsEsKnnLocalBenchmark {
             BufferedOutputStream out = new BufferedOutputStream(socket.getOutputStream(), 1 << 20);
             BufferedInputStream in = new BufferedInputStream(socket.getInputStream(), 1 << 20);
 
-            // Clean slate in standalone benchmark Redis
-            sendSyncRedis(out, in, ascii("FLUSHALL"));
+            // Drop only the benchmark RediSearch index and its doc: hashes (safe against shared/external Redis)
+            Object dropReply = sendSyncRedis(out, in, ascii("FT.DROPINDEX"), ascii(REDIS_FT_INDEX), ascii("DD"));
+            if (dropReply instanceof RespError err) {
+                String msg = err.message().toLowerCase(Locale.ROOT);
+                if (msg.contains("unknown index name") == false && msg.contains("no such index") == false) {
+                    throw new IllegalStateException("FT.DROPINDEX failed: " + err.message());
+                }
+            }
 
             // Create RediSearch HNSW index with exact apples-to-apples HNSW settings
             Object createReply = sendSyncRedis(
@@ -931,7 +941,7 @@ public final class RedisVsEsKnnLocalBenchmark {
 
     private static RecallReport verifyRecallAndScoreParity(HttpClient http, String esBaseUrl, Config cfg, Dataset data) throws Exception {
         int sample = cfg.recallSample();
-        int k = 10;
+        int k = Math.min(10, cfg.docs());
         String[] esPayloads = buildEsKnnPayloads(data, k, cfg.efSearch(), null);
         String[] redisPayloads = buildRedisKnnPayloads(data, k, null, null);
 
@@ -1201,8 +1211,10 @@ public final class RedisVsEsKnnLocalBenchmark {
                             );
                         }
                         String respBody = resp.body();
-                        if (respBody.contains("\"phase_failures\"") || respBody.contains("\"timed_out\":true")) {
-                            throw new IllegalStateException("Degraded or timed-out search response: " + respBody);
+                        if (respBody.contains("\"phase_failures\"")
+                            || respBody.contains("\"timed_out\":true")
+                            || respBody.contains("\"failed\":0") == false) {
+                            throw new IllegalStateException("Degraded, failed-shard, or timed-out search response: " + respBody);
                         }
                         latencies[idx] = dt;
                     }

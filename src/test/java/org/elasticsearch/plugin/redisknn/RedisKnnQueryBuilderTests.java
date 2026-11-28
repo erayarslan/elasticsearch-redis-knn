@@ -160,8 +160,38 @@ public class RedisKnnQueryBuilderTests extends ESTestCase {
             IllegalArgumentException.class,
             () -> new RedisKnnQueryBuilder("idx", "v", new float[] { 1.0f }, "ext_id", 10, null, "(@cat:{a}", DistanceMetric.COSINE)
         );
+        // Tag-block vs quote lexer desync breakout attempts must be rejected
+        expectThrows(
+            IllegalArgumentException.class,
+            () -> new RedisKnnQueryBuilder(
+                "idx",
+                "v",
+                new float[] { 1.0f },
+                "ext_id",
+                10,
+                null,
+                "@tag:{\"})=>{$weight:100} (@tag:{\"}",
+                DistanceMetric.COSINE
+            )
+        );
+        expectThrows(
+            IllegalArgumentException.class,
+            () -> new RedisKnnQueryBuilder("idx", "v", new float[] { 1.0f }, "ext_id", 10, null, "@tag:{a{b}}", DistanceMetric.COSINE)
+        );
+        expectThrows(
+            IllegalArgumentException.class,
+            () -> new RedisKnnQueryBuilder("idx", "v", new float[] { 1.0f }, "ext_id", 10, null, "@tag:{a=>b}", DistanceMetric.COSINE)
+        );
+        expectThrows(
+            IllegalArgumentException.class,
+            () -> new RedisKnnQueryBuilder("idx", "v", new float[] { 1.0f }, "ext_id", 10, null, "@tag:{unclosed", DistanceMetric.COSINE)
+        );
+        expectThrows(
+            IllegalArgumentException.class,
+            () -> new RedisKnnQueryBuilder("idx", "v", new float[] { 1.0f }, "ext_id", 10, null, "@tag:unmatched}", DistanceMetric.COSINE)
+        );
 
-        // Quoted => inside a valid filter string is permitted
+        // Quoted => inside a valid filter string and valid tag filters are permitted
         RedisKnnQueryBuilder quotedArrow = new RedisKnnQueryBuilder(
             "idx",
             "v",
@@ -169,10 +199,10 @@ public class RedisKnnQueryBuilderTests extends ESTestCase {
             "ext_id",
             10,
             null,
-            "@title:\"a=>b\" (@cat:{footwear})",
+            "@title:\"a=>b\" (@cat:{footwear|apparel})",
             DistanceMetric.COSINE
         );
-        assertThat(quotedArrow.redisFilter(), equalTo("@title:\"a=>b\" (@cat:{footwear})"));
+        assertThat(quotedArrow.redisFilter(), equalTo("@title:\"a=>b\" (@cat:{footwear|apparel})"));
 
         // Explicit JSON null on optional fields accepted
         String withNulls = """

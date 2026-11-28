@@ -274,6 +274,7 @@ public final class RedisKnnQueryBuilder extends LeafQueryBuilder<RedisKnnQueryBu
         }
         int parenDepth = 0;
         boolean inQuotes = false;
+        boolean inBraces = false;
         boolean escaped = false;
         for (int i = 0; i < filter.length(); i++) {
             char c = filter.charAt(i);
@@ -288,12 +289,28 @@ public final class RedisKnnQueryBuilder extends LeafQueryBuilder<RedisKnnQueryBu
                 escaped = true;
                 continue;
             }
+            if (inBraces) {
+                if (c == '}') {
+                    inBraces = false;
+                } else if (c == '{') {
+                    throw new IllegalArgumentException("[" + NAME + "] parameter [redis_filter] must not contain nested unescaped '{'");
+                } else if (c == '"') {
+                    throw new IllegalArgumentException("[" + NAME + "] parameter [redis_filter] must escape quotes inside '{...}'");
+                } else if (c == '=' && i + 1 < filter.length() && filter.charAt(i + 1) == '>') {
+                    throw new IllegalArgumentException("[" + NAME + "] parameter [redis_filter] must not contain unescaped '=>'");
+                }
+                continue;
+            }
             if (c == '"') {
                 inQuotes = !inQuotes;
                 continue;
             }
             if (inQuotes == false) {
-                if (c == '(') {
+                if (c == '{') {
+                    inBraces = true;
+                } else if (c == '}') {
+                    throw new IllegalArgumentException("[" + NAME + "] parameter [redis_filter] has unbalanced closing brace");
+                } else if (c == '(') {
                     parenDepth++;
                 } else if (c == ')') {
                     parenDepth--;
@@ -310,6 +327,9 @@ public final class RedisKnnQueryBuilder extends LeafQueryBuilder<RedisKnnQueryBu
         }
         if (inQuotes) {
             throw new IllegalArgumentException("[" + NAME + "] parameter [redis_filter] has unterminated quote");
+        }
+        if (inBraces) {
+            throw new IllegalArgumentException("[" + NAME + "] parameter [redis_filter] has unterminated brace");
         }
         if (parenDepth != 0) {
             throw new IllegalArgumentException("[" + NAME + "] parameter [redis_filter] has unbalanced parentheses");

@@ -198,7 +198,9 @@ final class RedisEventLoop implements Closeable {
         PendingCommand cmd = new PendingCommand(commandBytes, deadlineNanos, listener, executor, restorableContext);
         controlTasks.add(() -> enqueueCommandOnLoop(target, cmd));
         if (lifecycle == LifecycleState.CLOSED) {
-            drainControlTasksOnClose();
+            // Never drain shared controlTasks off-loop while runLoop() may still be cleaning up;
+            // failing cmd directly is idempotent via PendingCommand.completed AtomicBoolean.
+            cmd.fail(new IOException("Redis KNN client is closed"));
             return;
         }
         wakeup();
@@ -212,6 +214,9 @@ final class RedisEventLoop implements Closeable {
             return;
         }
         controlTasks.add(() -> {
+            if (lifecycle == LifecycleState.CLOSED) {
+                return;
+            }
             IOException cause = new IOException(reason);
             for (var entry : stripes.entrySet()) {
                 if (entry.getKey().role() != ConnectionRole.SENTINEL) {
@@ -230,6 +235,9 @@ final class RedisEventLoop implements Closeable {
             return;
         }
         controlTasks.add(() -> {
+            if (lifecycle == LifecycleState.CLOSED) {
+                return;
+            }
             IOException cause = new IOException(reason);
             for (var entry : stripes.entrySet()) {
                 if (entry.getKey().role() == role) {
@@ -250,6 +258,9 @@ final class RedisEventLoop implements Closeable {
         }
         Set<PoolKey> keep = Set.copyOf(activeKeys);
         controlTasks.add(() -> {
+            if (lifecycle == LifecycleState.CLOSED) {
+                return;
+            }
             Iterator<Map.Entry<PoolKey, ConnectionStripe>> it = stripes.entrySet().iterator();
             while (it.hasNext()) {
                 Map.Entry<PoolKey, ConnectionStripe> entry = it.next();
@@ -385,25 +396,32 @@ final class RedisEventLoop implements Closeable {
                 logger.warn("Unexpected error in Redis NIO event loop", t);
             }
         } finally {
-            synchronized (lifecycleLock) {
-                this.lifecycle = LifecycleState.CLOSED;
-                this.selector = null;
+            try {
+                synchronized (lifecycleLock) {
+                    this.lifecycle = LifecycleState.CLOSED;
+                    this.selector = null;
+                }
+                IOException closeErr = new IOException("Redis KNN client is closed");
+                drainControlTasksOnClose();
+                for (ConnectionStripe stripe : stripes.values()) {
+                    try {
+                        stripe.closeAll(closeErr);
+                    } catch (Throwable ignored) {}
+                }
+                stripes.clear();
+                for (ConnectionStripe stripe : drainingStripes) {
+                    try {
+                        stripe.closeAll(closeErr);
+                    } catch (Throwable ignored) {}
+                }
+                drainingStripes.clear();
+            } finally {
+                closeQuietly(sel);
+                this.loopThread = null;
+                stoppedLatch.countDown();
+                // Final drain in case a racing send() enqueued just before lifecycle transitioned to CLOSED.
+                drainControlTasksOnClose();
             }
-            IOException closeErr = new IOException("Redis KNN client is closed");
-            drainControlTasksOnClose();
-            for (ConnectionStripe stripe : stripes.values()) {
-                stripe.closeAll(closeErr);
-            }
-            stripes.clear();
-            for (ConnectionStripe stripe : drainingStripes) {
-                stripe.closeAll(closeErr);
-            }
-            drainingStripes.clear();
-            closeQuietly(sel);
-            this.loopThread = null;
-            stoppedLatch.countDown();
-            // Final drain in case a racing send() enqueued just before lifecycle transitioned to CLOSED.
-            drainControlTasksOnClose();
         }
     }
 
@@ -459,19 +477,25 @@ final class RedisEventLoop implements Closeable {
             wasRunning = this.lifecycle == LifecycleState.RUNNING;
             this.lifecycle = LifecycleState.CLOSED;
         }
+        boolean loopStopped = true;
         if (wasRunning) {
             wakeup();
             if (Thread.currentThread() != this.loopThread) {
                 try {
-                    stoppedLatch.await(2, TimeUnit.SECONDS);
+                    loopStopped = stoppedLatch.await(2, TimeUnit.SECONDS);
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
+                    loopStopped = stoppedLatch.getCount() == 0;
                 }
+            } else {
+                loopStopped = false;
             }
         } else {
             stoppedLatch.countDown();
         }
-        drainControlTasksOnClose();
+        if (loopStopped) {
+            drainControlTasksOnClose();
+        }
     }
 
     static boolean isExpired(long nowNanos, long deadlineNanos) {
@@ -479,32 +503,40 @@ final class RedisEventLoop implements Closeable {
     }
 
     private static boolean isIpLiteral(String host) {
-        boolean sawDot = false;
-        boolean sawColon = false;
-        for (int i = 0; i < host.length(); i++) {
-            char c = host.charAt(i);
-            if (c == '.') {
-                sawDot = true;
-            } else if (c == ':') {
-                sawColon = true;
-            } else if ((c >= '0' && c <= '9') == false && (c >= 'a' && c <= 'f') == false && (c >= 'A' && c <= 'F') == false) {
-                return false;
-            }
-        }
-        if (sawColon) {
-            return true;
-        }
-        if (sawDot) {
-            // IPv4 literals only contain digits and dots
+        if (host.indexOf(':') >= 0) {
             for (int i = 0; i < host.length(); i++) {
                 char c = host.charAt(i);
-                if (c != '.' && (c < '0' || c > '9')) {
+                if (c != ':' && c != '.' && (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F')) {
                     return false;
                 }
             }
             return true;
         }
-        return false;
+        // Strict IPv4 dotted-quad check (4 decimal octets in [0, 255]) so invalid numeric strings
+        // like "10.0.0.999" never fall back to blocking DNS on the selector thread.
+        int octets = 0;
+        int val = 0;
+        int digits = 0;
+        for (int i = 0; i < host.length(); i++) {
+            char c = host.charAt(i);
+            if (c == '.') {
+                if (digits == 0 || val > 255) {
+                    return false;
+                }
+                octets++;
+                val = 0;
+                digits = 0;
+            } else if (c >= '0' && c <= '9') {
+                val = val * 10 + (c - '0');
+                digits++;
+                if (digits > 3 || val > 255) {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+        return octets == 3 && digits > 0 && val <= 255;
     }
 
     private static void closeQuietly(@Nullable Closeable c) {
@@ -709,7 +741,7 @@ final class RedisEventLoop implements Closeable {
         }
 
         private void onDnsResolved(long attemptId, @Nullable InetAddress resolved, int port, @Nullable IOException dnsErr) {
-            if (attemptId != this.connectAttemptId || this.state != ConnState.RESOLVING) {
+            if (lifecycle == LifecycleState.CLOSED || attemptId != this.connectAttemptId || this.state != ConnState.RESOLVING) {
                 return;
             }
             if (dnsErr != null || resolved == null) {
@@ -814,7 +846,10 @@ final class RedisEventLoop implements Closeable {
                     drainReads();
                 }
             } catch (IOException e) {
-                boolean allowStaleRetry = receivedAnyReplySinceConnect && inFlight.size() <= 1 && hasWrittenCurrentHead == false;
+                boolean allowStaleRetry = receivedAnyReplySinceConnect
+                    && inFlight.size() <= 1
+                    && hasWrittenCurrentHead == false
+                    && (e instanceof Resp2Codec.RedisProtocolException) == false;
                 resetConnection(e, allowStaleRetry);
             } catch (Exception e) {
                 resetConnection(new IOException("Redis connection error on [" + key.endpoint() + "]", e), false);
@@ -871,20 +906,26 @@ final class RedisEventLoop implements Closeable {
                         writevBatch[batchCount++] = cmd.writeBuffer;
                     }
 
-                    long bytesWritten = channel.write(writevBatch, 0, batchCount);
-                    Arrays.fill(writevBatch, 0, batchCount, null);
+                    long bytesWritten;
+                    try {
+                        bytesWritten = channel.write(writevBatch, 0, batchCount);
+                    } finally {
+                        Arrays.fill(writevBatch, 0, batchCount, null);
+                    }
 
                     if (bytesWritten == 0L) {
                         updateInterestOps(SelectionKey.OP_READ | SelectionKey.OP_WRITE);
                         return;
                     }
 
-                    while (pendingWrite.isEmpty() == false) {
+                    int flushedInBatch = 0;
+                    while (flushedInBatch < batchCount && pendingWrite.isEmpty() == false) {
                         PendingCommand head = pendingWrite.peekFirst();
                         if (head.writeBuffer.hasRemaining() == false) {
                             pendingWrite.pollFirst();
                             hasWrittenCurrentHead = false;
                             inFlight.addLast(head);
+                            flushedInBatch++;
                         } else {
                             hasWrittenCurrentHead = head.writeBuffer.position() > 0;
                             updateInterestOps(SelectionKey.OP_READ | SelectionKey.OP_WRITE);

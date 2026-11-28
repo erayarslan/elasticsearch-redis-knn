@@ -408,7 +408,7 @@ public class AsyncRedisKnnClientTests extends ESTestCase {
                     List.of("127.0.0.1:" + blackholeSeed.port(), "127.0.0.1:" + healthySeed.port()),
                     null,
                     null,
-                    TimeValue.timeValueMillis(600),
+                    TimeValue.timeValueMillis(1200),
                     4,
                     true,
                     TimeValue.timeValueSeconds(30),
@@ -485,6 +485,173 @@ public class AsyncRedisKnnClientTests extends ESTestCase {
             assertThat(second.ids()[0], equalTo(99L));
             assertThat("Generic ERR must not close/reconnect persistent channel", server.acceptedConnections(), equalTo(1));
         } finally {
+            terminate(executor);
+        }
+    }
+
+    public void testRetainedTopologyBackoffSurvivesSentinelOutage() throws Exception {
+        ExecutorService executor = Executors.newFixedThreadPool(4);
+        AtomicInteger sentinelCalls = new AtomicInteger();
+        AtomicReference<RedisEndpoint> masterEp = new AtomicReference<>();
+        CountDownLatch releaseBlackhole = new CountDownLatch(1);
+        try (
+            MockRedisServer dataMaster = new MockRedisServer(
+                args -> MockRedisServer.encodeFtSearchReply("ext_id", new long[] { 707L }, new float[] { 0.1f })
+            );
+            MockRedisServer sentinel = new MockRedisServer(args -> {
+                if (sentinelCalls.incrementAndGet() == 1) {
+                    return MockRedisServer.encodeSentinelMasterAddrReply(masterEp.get());
+                }
+                // Simulate Sentinel outage (blackhole) on subsequent refresh attempts
+                try {
+                    releaseBlackhole.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
+                return null;
+            })
+        ) {
+            masterEp.set(new RedisEndpoint("127.0.0.1", dataMaster.port()));
+            try (
+                AsyncRedisKnnClient client = new AsyncRedisKnnClient(
+                    executor,
+                    "127.0.0.1",
+                    6379,
+                    List.of(),
+                    null,
+                    null,
+                    TimeValue.timeValueMillis(400),
+                    4,
+                    false,
+                    TimeValue.timeValueMillis(100),
+                    true,
+                    RedisReadFrom.MASTER,
+                    true,
+                    "mymaster",
+                    List.of(),
+                    List.of("127.0.0.1:" + sentinel.port()),
+                    null,
+                    null
+                )
+            ) {
+                // 1. Cold discovery succeeds against Sentinel and queries dataMaster
+                RedisHitList first = searchSync(client, "idx", "v", new float[] { 1.0f }, "ext_id", 5, "*", DistanceMetric.COSINE);
+                assertThat(first.ids()[0], equalTo(707L));
+                assertThat(sentinelCalls.get(), equalTo(1));
+
+                // 2. Force TTL expiry while Sentinel is now blackholed -> discovery uses at most half the budget,
+                // retains previous topology with backoff, AND still completes FT.SEARCH against healthy dataMaster!
+                client.updateTopologyRefreshInterval(TimeValue.timeValueMillis(100));
+                long start = System.nanoTime();
+                while (System.nanoTime() - start < TimeUnit.MILLISECONDS.toNanos(120)) {
+                    Thread.onSpinWait();
+                }
+                RedisHitList duringOutage = searchSync(client, "idx", "v", new float[] { 1.0f }, "ext_id", 5, "*", DistanceMetric.COSINE);
+                assertThat(duringOutage.ids()[0], equalTo(707L));
+                assertThat(sentinelCalls.get(), equalTo(2));
+
+                // 3. Immediate follow-up request hits backoff-retained topology without probing dead Sentinel again!
+                RedisHitList followUp = searchSync(client, "idx", "v", new float[] { 1.0f }, "ext_id", 5, "*", DistanceMetric.COSINE);
+                assertThat(followUp.ids()[0], equalTo(707L));
+                assertThat("Retained topology backoff must prevent immediate re-probe storm", sentinelCalls.get(), equalTo(2));
+            }
+        } finally {
+            releaseBlackhole.countDown();
+            terminate(executor);
+        }
+    }
+
+    public void testCrossGenerationDiscoveryWaitersAreIsolated() throws Exception {
+        ExecutorService executor = Executors.newFixedThreadPool(4);
+        CountDownLatch gen1InFlight = new CountDownLatch(1);
+        CountDownLatch releaseGen1 = new CountDownLatch(1);
+        AtomicReference<RedisEndpoint> masterEp = new AtomicReference<>();
+        AtomicReference<RedisEndpoint> replicaEp = new AtomicReference<>();
+        AtomicInteger masterQueries = new AtomicInteger();
+
+        try (
+            MockRedisServer master = new MockRedisServer(
+                args -> MockRedisServer.encodeFtSearchReply("ext_id", new long[] { 111L }, new float[] { 0.5f })
+            );
+            MockRedisServer replica = new MockRedisServer(
+                args -> MockRedisServer.encodeFtSearchReply("ext_id", new long[] { 222L }, new float[] { 0.1f })
+            );
+            MockRedisServer sentinel = new MockRedisServer(args -> {
+                String sub = new String(args.get(1), StandardCharsets.US_ASCII);
+                if ("GET-MASTER-ADDR-BY-NAME".equals(sub)) {
+                    if (masterQueries.incrementAndGet() == 1) {
+                        gen1InFlight.countDown();
+                        try {
+                            releaseGen1.await(5, TimeUnit.SECONDS);
+                        } catch (InterruptedException ignored) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                    return MockRedisServer.encodeSentinelMasterAddrReply(masterEp.get());
+                }
+                if ("REPLICAS".equals(sub)) {
+                    return MockRedisServer.encodeSentinelReplicasReply(
+                        List.of(new MockRedisServer.SentinelReplicaInfo(replicaEp.get(), "slave", "ok"))
+                    );
+                }
+                return MockRedisServer.errorReply("ERR unexpected");
+            })
+        ) {
+            masterEp.set(new RedisEndpoint("127.0.0.1", master.port()));
+            replicaEp.set(new RedisEndpoint("127.0.0.1", replica.port()));
+            try (
+                AsyncRedisKnnClient client = new AsyncRedisKnnClient(
+                    executor,
+                    "127.0.0.1",
+                    6379,
+                    List.of(),
+                    null,
+                    null,
+                    TimeValue.timeValueSeconds(3),
+                    4,
+                    false,
+                    TimeValue.timeValueSeconds(60),
+                    false,
+                    RedisReadFrom.MASTER,
+                    true,
+                    "mymaster",
+                    List.of(),
+                    List.of("127.0.0.1:" + sentinel.port()),
+                    null,
+                    null
+                )
+            ) {
+                // Request 1 starts gen-1 discovery (read_from=MASTER, no replicas fetched) and blocks in Sentinel
+                CountDownLatch r1Done = new CountDownLatch(1);
+                AtomicReference<RedisHitList> r1Hits = new AtomicReference<>();
+                client.searchKnn("idx", "v", new float[] { 1.0f }, "ext_id", 5, "*", DistanceMetric.COSINE, ActionListener.wrap(h -> {
+                    r1Hits.set(h);
+                    r1Done.countDown();
+                }, e -> r1Done.countDown()));
+                assertTrue(gen1InFlight.await(3, TimeUnit.SECONDS));
+
+                // Dynamically switch to REPLICA_ONLY (bumps topologyGeneration to gen-2) and issue Request 2
+                client.updateReadFrom(RedisReadFrom.REPLICA_ONLY);
+                CountDownLatch r2Done = new CountDownLatch(1);
+                AtomicReference<RedisHitList> r2Hits = new AtomicReference<>();
+                AtomicReference<Exception> r2Err = new AtomicReference<>();
+                client.searchKnn("idx", "v", new float[] { 1.0f }, "ext_id", 5, "*", DistanceMetric.COSINE, ActionListener.wrap(h -> {
+                    r2Hits.set(h);
+                    r2Done.countDown();
+                }, e -> {
+                    r2Err.set(e);
+                    r2Done.countDown();
+                }));
+
+                // Release gen-1 -> must NOT hijack gen-2 waiter with empty-replica gen-1 snapshot!
+                releaseGen1.countDown();
+                assertTrue(r2Done.await(5, TimeUnit.SECONDS));
+                assertNull("Gen-2 waiter must not fail due to stale gen-1 snapshot: " + r2Err.get(), r2Err.get());
+                assertThat(r2Hits.get().ids()[0], equalTo(222L));
+                assertTrue(r1Done.await(5, TimeUnit.SECONDS));
+            }
+        } finally {
+            releaseGen1.countDown();
             terminate(executor);
         }
     }
