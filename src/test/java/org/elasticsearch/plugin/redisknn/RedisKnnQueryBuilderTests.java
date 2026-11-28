@@ -18,6 +18,7 @@ import org.elasticsearch.common.ParsingException;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.mapper.MappingLookup;
@@ -291,19 +292,35 @@ public class RedisKnnQueryBuilderTests extends ESTestCase {
     }
 
     public void testTwoPassAsyncRewriteEmptyHitsAndGracefulFallbackOnFailure() throws Exception {
-        ExecutorService executor = Executors.newFixedThreadPool(2);
+        ThreadContext threadContext = new ThreadContext(Settings.EMPTY);
+        ExecutorService rawExecutor = Executors.newFixedThreadPool(2);
+        java.util.concurrent.Executor executor = cmd -> rawExecutor.execute(threadContext.preserveContext(cmd));
         try (
             MockRedisServer server = new MockRedisServer(args -> MockRedisServer.encodeFtSearchReply("ext_id", new long[0], new float[0]));
             AsyncRedisKnnClient client = new AsyncRedisKnnClient(
                 executor,
+                threadContext,
                 "127.0.0.1",
                 server.port(),
+                java.util.List.of(),
                 null,
                 null,
                 TimeValue.timeValueMillis(200),
-                2
+                2,
+                2,
+                128,
+                false,
+                TimeValue.timeValueSeconds(30),
+                true,
+                RedisReadFrom.MASTER,
+                false,
+                "",
+                java.util.List.of(),
+                java.util.List.of(),
+                null,
+                null
             );
-            RedisKnnService service = new RedisKnnService(client, () -> null)
+            RedisKnnService service = new RedisKnnService(client, () -> null, threadContext)
         ) {
             RedisKnnQueryBuilder qb = new RedisKnnQueryBuilder(
                 "redis_idx",
@@ -317,24 +334,34 @@ public class RedisKnnQueryBuilderTests extends ESTestCase {
                 () -> service
             );
 
-            // Empty Redis reply -> MatchNoneQueryBuilder (no phase failure!)
-            QueryRewriteContext emptyCtx = newRewriteContext();
-            QueryBuilder emptyRewrite = rewriteAndFetchSync(qb, emptyCtx);
-            assertThat(emptyRewrite, instanceOf(MatchNoneQueryBuilder.class));
-            assertTrue(emptyCtx.phaseFailures().isEmpty());
+            // Empty Redis reply -> MatchNoneQueryBuilder (no degradation headers!)
+            try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
+                QueryRewriteContext emptyCtx = newRewriteContext();
+                java.util.Map<String, java.util.List<String>> emptyHeaders = new java.util.HashMap<>();
+                QueryBuilder emptyRewrite = rewriteAndFetchSync(qb, emptyCtx, threadContext, emptyHeaders);
+                assertThat(emptyRewrite, instanceOf(MatchNoneQueryBuilder.class));
+                assertNull(emptyHeaders.get(RedisKnnService.DEGRADED_HEADER));
+                assertNull(emptyHeaders.get(RedisKnnService.WARNING_HEADER));
+            }
 
             // Protocol error from Redis with fallback_on_error=true -> degrades to MatchNoneQueryBuilder + records sanitized
-            // SearchPhaseFailure
+            // Warning and X-Redis-Knn-Degraded response headers
             server.setHandler(args -> MockRedisServer.errorReply("ERR secret-host 10.0.0.42:6379 redis failure"));
-            QueryRewriteContext errCtx = newRewriteContext();
-            QueryBuilder errorRewrite = rewriteAndFetchSync(qb, errCtx);
-            assertThat(errorRewrite, instanceOf(MatchNoneQueryBuilder.class));
-            assertThat(errCtx.phaseFailures().size(), equalTo(1));
-            assertThat(errCtx.phaseFailures().get(0).phase(), equalTo(RedisKnnQueryBuilder.NAME));
-            String sanitizedMsg = errCtx.phaseFailures().get(0).cause().getMessage();
-            assertTrue("Expected sanitized category, got: " + sanitizedMsg, sanitizedMsg.contains("redis protocol error"));
-            assertFalse("Must not leak internal host/port in phase_failures: " + sanitizedMsg, sanitizedMsg.contains("10.0.0.42"));
-            assertNull("Sanitized phase failure must not attach raw cause chain", errCtx.phaseFailures().get(0).cause().getCause());
+            try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
+                QueryRewriteContext errCtx = newRewriteContext();
+                java.util.Map<String, java.util.List<String>> errHeaders = new java.util.HashMap<>();
+                QueryBuilder errorRewrite = rewriteAndFetchSync(qb, errCtx, threadContext, errHeaders);
+                assertThat(errorRewrite, instanceOf(MatchNoneQueryBuilder.class));
+                assertThat(errHeaders.get(RedisKnnService.DEGRADED_HEADER), equalTo(java.util.List.of("true")));
+                String warningHeader = errHeaders.get(RedisKnnService.WARNING_HEADER).get(0);
+                String reasonHeader = errHeaders.get(RedisKnnService.DEGRADED_REASON_HEADER).get(0);
+                assertTrue("Expected sanitized category in reason header, got: " + reasonHeader, reasonHeader.contains("redis protocol error"));
+                assertTrue(
+                    "Expected RFC 7234 Warning header, got: " + warningHeader,
+                    warningHeader.startsWith("299 Elasticsearch-redis-knn ")
+                );
+                assertFalse("Must not leak internal host/port in Warning header: " + warningHeader, warningHeader.contains("10.0.0.42"));
+            }
 
             // Service setting fallbackOnError=false -> rewrite fails with sanitized exception!
             service.setFallbackOnError(false);
@@ -355,21 +382,27 @@ public class RedisKnnQueryBuilderTests extends ESTestCase {
                 true,
                 () -> service
             );
-            QueryRewriteContext overrideCtx = newRewriteContext();
-            QueryBuilder overrideRewrite = rewriteAndFetchSync(perQueryFallback, overrideCtx);
-            assertThat(overrideRewrite, instanceOf(MatchNoneQueryBuilder.class));
-            assertThat(overrideCtx.phaseFailures().size(), equalTo(1));
+            try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
+                QueryRewriteContext overrideCtx = newRewriteContext();
+                java.util.Map<String, java.util.List<String>> overrideHeaders = new java.util.HashMap<>();
+                QueryBuilder overrideRewrite = rewriteAndFetchSync(perQueryFallback, overrideCtx, threadContext, overrideHeaders);
+                assertThat(overrideRewrite, instanceOf(MatchNoneQueryBuilder.class));
+                assertThat(overrideHeaders.get(RedisKnnService.DEGRADED_HEADER), equalTo(java.util.List.of("true")));
+            }
 
-            // Connection closed / unreachable with service fallbackOnError=true -> graceful fallback + SearchPhaseFailure
+            // Connection closed / unreachable with service fallbackOnError=true -> graceful fallback + response headers
             service.setFallbackOnError(true);
             server.close();
-            QueryRewriteContext downCtx = newRewriteContext();
-            QueryBuilder downRewrite = rewriteAndFetchSync(qb, downCtx);
-            assertThat(downRewrite, instanceOf(MatchNoneQueryBuilder.class));
-            assertThat(downCtx.phaseFailures().size(), equalTo(1));
-            assertThat(downCtx.phaseFailures().get(0).phase(), equalTo(RedisKnnQueryBuilder.NAME));
+            try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
+                QueryRewriteContext downCtx = newRewriteContext();
+                java.util.Map<String, java.util.List<String>> downHeaders = new java.util.HashMap<>();
+                QueryBuilder downRewrite = rewriteAndFetchSync(qb, downCtx, threadContext, downHeaders);
+                assertThat(downRewrite, instanceOf(MatchNoneQueryBuilder.class));
+                assertThat(downHeaders.get(RedisKnnService.DEGRADED_HEADER), equalTo(java.util.List.of("true")));
+                assertNotNull(downHeaders.get(RedisKnnService.WARNING_HEADER));
+            }
         } finally {
-            terminate(executor);
+            terminate(rawExecutor);
         }
     }
 
@@ -398,18 +431,29 @@ public class RedisKnnQueryBuilderTests extends ESTestCase {
             null,
             null,
             null,
-            false,
             false
         );
     }
 
     private static QueryBuilder rewriteAndFetchSync(QueryBuilder original, QueryRewriteContext ctx) throws Exception {
+        return rewriteAndFetchSync(original, ctx, null, null);
+    }
+
+    private static QueryBuilder rewriteAndFetchSync(
+        QueryBuilder original,
+        QueryRewriteContext ctx,
+        ThreadContext threadContext,
+        java.util.Map<String, java.util.List<String>> capturedResponseHeaders
+    ) throws Exception {
         CountDownLatch latch = new CountDownLatch(1);
         AtomicReference<QueryBuilder> result = new AtomicReference<>();
         AtomicReference<Exception> failure = new AtomicReference<>();
         Rewriteable.rewriteAndFetch(original, ctx, new ActionListener<>() {
             @Override
             public void onResponse(QueryBuilder qb) {
+                if (threadContext != null && capturedResponseHeaders != null) {
+                    capturedResponseHeaders.putAll(threadContext.getResponseHeaders());
+                }
                 result.set(qb);
                 latch.countDown();
             }

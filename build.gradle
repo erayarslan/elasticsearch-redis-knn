@@ -7,13 +7,46 @@
  * License v3.0 only", or the "Server Side Public License, v 1".
  */
 
-import org.elasticsearch.gradle.internal.nativelibs.NativeLibraryPathExtension
 import org.gradle.api.specs.Spec
 import org.gradle.process.CommandLineArgumentProvider
 
+buildscript {
+  repositories {
+    mavenCentral()
+  }
+  dependencies {
+    classpath "org.elasticsearch.gradle:build-tools:${elasticsearchVersion}"
+  }
+}
+
+apply plugin: 'java'
+apply plugin: 'elasticsearch.esplugin'
+
+java {
+  sourceCompatibility = JavaVersion.VERSION_21
+  targetCompatibility = JavaVersion.VERSION_21
+}
+
+repositories {
+  mavenCentral()
+}
+
 esplugin {
+  name = 'redis-knn'
   description = 'The Redis KNN plugin offloads HNSW vector search to an external Redis (RediSearch) cluster.'
   classname = 'org.elasticsearch.plugin.redisknn.RedisKnnPlugin'
+  licenseFile = file('LICENSE.txt')
+  noticeFile = file('NOTICE.txt')
+}
+
+dependencies {
+  testImplementation "org.elasticsearch.plugin:transport-netty4:${elasticsearchVersion}"
+}
+
+test {
+  // Entitlement agent testing requires Elasticsearch's internal build harness (ES-12453);
+  // entitlement-policy.yaml is still bundled inside the plugin ZIP for production installs.
+  systemProperty 'es.entitlement.enableForTests', 'false'
 }
 
 final class BenchmarkArgsProvider implements CommandLineArgumentProvider {
@@ -55,19 +88,16 @@ tasks.register('runLocalBenchmark', JavaExec) {
   group = 'verification'
   description = 'Runs the local apples-to-apples benchmark comparing ES native KNN vs ES + redis_knn + standalone Redis HNSW.'
   dependsOn tasks.named('testClasses')
-  javaLauncher = javaToolchains.launcherFor {
-    languageVersion = JavaLanguageVersion.of(25)
-  }
   classpath = sourceSets.test.runtimeClasspath.filter(new BenchmarkClasspathFilter())
   mainClass = 'org.elasticsearch.plugin.redisknn.benchmark.RedisVsEsKnnLocalBenchmark'
   def benchHeap = providers.gradleProperty('benchHeap').getOrElse('4g')
-  NativeLibraryPathExtension.of(project).configure(it, configurations.testRuntimeClasspath)
   jvmArgs(
     "-Xms${benchHeap}",
     "-Xmx${benchHeap}",
     '--add-modules=jdk.incubator.vector',
     '--enable-native-access=ALL-UNNAMED',
-    '-XX:+UseG1GC'
+    '-XX:+UseG1GC',
+    '-Des.entitlement.enableForTests=false'
   )
   def argsFilePath = providers.gradleProperty('benchArgsFile').orNull
   def rawArgs = providers.gradleProperty('benchArgs').orNull

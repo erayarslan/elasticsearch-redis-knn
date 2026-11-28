@@ -26,7 +26,6 @@ import org.elasticsearch.index.mapper.MappingLookup;
 import org.elasticsearch.index.mapper.NumberFieldMapper;
 import org.elasticsearch.index.query.QueryShardException;
 import org.elasticsearch.index.query.SearchExecutionContext;
-import org.elasticsearch.index.query.SearchExecutionContextHelper;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentFactory;
@@ -354,8 +353,7 @@ public class RedisScoreQueryBuilderTests extends ESTestCase {
             null,
             Collections.emptyMap(),
             null,
-            MapperMetrics.NOOP,
-            SearchExecutionContextHelper.SHARD_SEARCH_STATS
+            MapperMetrics.NOOP
         ) {
             @Override
             public MappedFieldType getFieldType(String name) {

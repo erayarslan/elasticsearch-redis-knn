@@ -16,6 +16,7 @@ import org.elasticsearch.common.component.AbstractLifecycleComponent;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.SecureString;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.threadpool.ThreadPool;
 
@@ -30,8 +31,17 @@ import java.util.function.Supplier;
  */
 public class RedisKnnService extends AbstractLifecycleComponent {
 
+    /** Standard RFC 7234 HTTP Warning response header emitted on graceful degradation. */
+    public static final String WARNING_HEADER = "Warning";
+    /** Machine-readable response header flag ({@code "true"}) emitted when {@code redis_knn} degrades. */
+    public static final String DEGRADED_HEADER = "X-Redis-Knn-Degraded";
+    /** Sanitized degradation reason header emitted alongside {@link #DEGRADED_HEADER}. */
+    public static final String DEGRADED_REASON_HEADER = "X-Redis-Knn-Degraded-Reason";
+
     private final AsyncRedisKnnClient client;
     private final Supplier<ClusterState> clusterStateSupplier;
+    @Nullable
+    private final ThreadContext threadContext;
     private final AtomicBoolean fallbackOnError;
 
     /**
@@ -78,6 +88,7 @@ public class RedisKnnService extends AbstractLifecycleComponent {
             );
         }
         this.clusterStateSupplier = clusterService::state;
+        this.threadContext = threadPool.getThreadContext();
 
         ClusterSettings clusterSettings = clusterService.getClusterSettings();
         clusterSettings.addSettingsUpdateConsumer(RedisKnnSettings.REDIS_HOST, client::updateHost);
@@ -110,9 +121,31 @@ public class RedisKnnService extends AbstractLifecycleComponent {
      * Package-private constructor for unit tests with custom client and cluster state supplier.
      */
     RedisKnnService(AsyncRedisKnnClient client, Supplier<ClusterState> clusterStateSupplier) {
+        this(client, clusterStateSupplier, null);
+    }
+
+    /**
+     * Package-private constructor for unit tests verifying response-header degradation signals.
+     */
+    RedisKnnService(AsyncRedisKnnClient client, Supplier<ClusterState> clusterStateSupplier, @Nullable ThreadContext threadContext) {
         this.client = Objects.requireNonNull(client, "client must not be null");
         this.clusterStateSupplier = Objects.requireNonNull(clusterStateSupplier, "clusterStateSupplier must not be null");
+        this.threadContext = threadContext;
         this.fallbackOnError = new AtomicBoolean(true);
+    }
+
+    /**
+     * Attaches RFC 7234 {@code Warning} and {@code X-Redis-Knn-Degraded} headers to the active
+     * request's {@link ThreadContext} so callers receive an explicit degradation indicator on HTTP 200 OK.
+     */
+    void recordDegradationWarning(String sanitizedReason) {
+        if (threadContext == null || sanitizedReason == null || sanitizedReason.isBlank()) {
+            return;
+        }
+        String safe = sanitizedReason.replace('"', '\'').replace('\r', ' ').replace('\n', ' ');
+        threadContext.addResponseHeader(WARNING_HEADER, "299 Elasticsearch-redis-knn \"" + safe + "\"");
+        threadContext.addResponseHeader(DEGRADED_HEADER, "true");
+        threadContext.addResponseHeader(DEGRADED_REASON_HEADER, safe);
     }
 
     public boolean fallbackOnError() {

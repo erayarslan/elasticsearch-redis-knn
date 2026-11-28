@@ -3,17 +3,9 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PLUGIN_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-REPO_ROOT="${ES_REPO_ROOT:-$(cd "${SCRIPT_DIR}/../../.." && pwd)}"
 
-if [[ ! -x "${REPO_ROOT}/gradlew" ]]; then
-  echo "ERROR: Cannot find executable gradlew at [${REPO_ROOT}/gradlew]." >&2
-  echo "Set ES_REPO_ROOT=/path/to/elasticsearch (with this repo linked at <elasticsearch>/plugins/redis-knn)." >&2
-  exit 1
-fi
-if [[ ! -f "${REPO_ROOT}/plugins/redis-knn/build.gradle" ]]; then
-  echo "ERROR: [${REPO_ROOT}/plugins/redis-knn/build.gradle] not found." >&2
-  echo "Link this repository into your Elasticsearch checkout first:" >&2
-  echo "  ln -s \"${PLUGIN_ROOT}\" \"${REPO_ROOT}/plugins/redis-knn\"" >&2
+if [[ ! -x "${PLUGIN_ROOT}/gradlew" ]]; then
+  echo "ERROR: Cannot find executable gradlew at [${PLUGIN_ROOT}/gradlew]." >&2
   exit 1
 fi
 
@@ -81,14 +73,14 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-# Ensure JAVA_HOME points to JDK 25 if not already set (supports Linux and macOS Contents/Home layout)
+# Auto-detect JDK 21+ if JAVA_HOME is not set (supports Linux and macOS Contents/Home layout)
 if [[ -z "${JAVA_HOME:-}" ]]; then
-  JDK25_CANDIDATE="$(find "${HOME}/.gradle/jdks" -maxdepth 1 -type d -name '*25*' 2>/dev/null | head -n 1 || true)"
-  if [[ -n "${JDK25_CANDIDATE}" ]]; then
-    if [[ -d "${JDK25_CANDIDATE}/Contents/Home" ]]; then
-      export JAVA_HOME="${JDK25_CANDIDATE}/Contents/Home"
+  JDK_CANDIDATE="$(find "${HOME}/.jdks" "${HOME}/.gradle/jdks" -maxdepth 1 -type d \( -name '*21*' -o -name '*25*' \) 2>/dev/null | head -n 1 || true)"
+  if [[ -n "${JDK_CANDIDATE}" ]]; then
+    if [[ -d "${JDK_CANDIDATE}/Contents/Home" ]]; then
+      export JAVA_HOME="${JDK_CANDIDATE}/Contents/Home"
     else
-      export JAVA_HOME="${JDK25_CANDIDATE}"
+      export JAVA_HOME="${JDK_CANDIDATE}"
     fi
   fi
 fi
@@ -168,7 +160,7 @@ fi
 
 printf '%s\n' "${BENCH_ARGS[@]}" > "${ARGS_FILE}"
 
-cd "${REPO_ROOT}"
-./gradlew :plugins:redis-knn:runLocalBenchmark \
+cd "${PLUGIN_ROOT}"
+./gradlew runLocalBenchmark \
   -PbenchHeap="${BENCH_HEAP}" \
   -PbenchArgsFile="${ARGS_FILE}"

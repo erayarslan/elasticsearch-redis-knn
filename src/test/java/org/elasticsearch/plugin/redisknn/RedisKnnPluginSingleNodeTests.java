@@ -12,6 +12,7 @@ package org.elasticsearch.plugin.redisknn;
 import org.elasticsearch.action.admin.indices.alias.Alias;
 import org.elasticsearch.common.settings.MockSecureSettings;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.plugins.PluginsService;
@@ -20,6 +21,7 @@ import org.elasticsearch.search.aggregations.bucket.terms.Terms;
 import org.elasticsearch.search.aggregations.metrics.Avg;
 import org.elasticsearch.search.builder.SearchSourceBuilder;
 import org.elasticsearch.test.ESSingleNodeTestCase;
+import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xcontent.NamedXContentRegistry;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentParserConfiguration;
@@ -196,26 +198,48 @@ public class RedisKnnPluginSingleNodeTests extends ESSingleNodeTestCase {
 
         // 3. Graceful degradation (default fallback_on_error=true):
         // Redis returns protocol error -> hybrid search degrades cleanly to lexical search
-        // AND attaches a sanitized phase_failures entry (phase: "redis_knn") to the 200 OK SearchResponse!
+        // AND attaches sanitized Warning + X-Redis-Knn-Degraded response headers on the search completion thread!
+        ThreadContext threadContext = getInstanceFromNode(ThreadPool.class).getThreadContext();
         mockRedis.setHandler(args -> MockRedisServer.errorReply("ERR 10.99.0.5:6379 Redis cluster down"));
-        assertResponse(client().prepareSearch("catalog").setSource(parseSearchSource(hybridJson)), degradedResp -> {
-            // Only lexical matches for "running" (1001, 1003) are returned, no error thrown!
-            assertThat(degradedResp.getHits().getTotalHits().value(), equalTo(2L));
-            assertThat(degradedResp.getHits().getAt(0).getScore(), greaterThan(0.0f));
-            assertThat(degradedResp.getPhaseFailures().size(), equalTo(1));
-            assertThat(degradedResp.getPhaseFailures().get(0).phase(), equalTo("redis_knn"));
-            String reason = degradedResp.getPhaseFailures().get(0).cause().getMessage();
-            assertTrue("Expected sanitized protocol error category: " + reason, reason.contains("redis protocol error"));
-            assertFalse("Must not leak internal IP in SearchResponse: " + reason, reason.contains("10.99.0.5"));
+        try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
+            java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
+            java.util.concurrent.atomic.AtomicReference<Throwable> errRef = new java.util.concurrent.atomic.AtomicReference<>();
+            java.util.Map<String, List<String>> responseHeaders = new java.util.concurrent.ConcurrentHashMap<>();
+            client().prepareSearch("catalog")
+                .setSource(parseSearchSource(hybridJson))
+                .execute(new org.elasticsearch.action.ActionListener<>() {
+                    @Override
+                    public void onResponse(org.elasticsearch.action.search.SearchResponse degradedResp) {
+                        try {
+                            responseHeaders.putAll(threadContext.getResponseHeaders());
+                            // Only lexical matches for "running" (1001, 1003) are returned, no error thrown!
+                            assertThat(degradedResp.getHits().getTotalHits().value(), equalTo(2L));
+                            assertThat(degradedResp.getHits().getAt(0).getScore(), greaterThan(0.0f));
+                        } catch (Throwable t) {
+                            errRef.set(t);
+                        } finally {
+                            latch.countDown();
+                        }
+                    }
 
-            String responseJson = degradedResp.toString();
-            assertTrue("Expected phase_failures in SearchResponse JSON: " + responseJson, responseJson.contains("\"phase_failures\""));
-            assertTrue(
-                "Expected phase=redis_knn in SearchResponse JSON: " + responseJson,
-                responseJson.contains("\"phase\":\"redis_knn\"")
-            );
-            assertFalse("Must not leak internal IP in SearchResponse JSON: " + responseJson, responseJson.contains("10.99.0.5"));
-        });
+                    @Override
+                    public void onFailure(Exception e) {
+                        errRef.set(e);
+                        latch.countDown();
+                    }
+                });
+            assertTrue(latch.await(10, java.util.concurrent.TimeUnit.SECONDS));
+            if (errRef.get() != null) {
+                throw new AssertionError("Degraded search failed", errRef.get());
+            }
+            assertThat(responseHeaders.get(RedisKnnService.DEGRADED_HEADER), equalTo(List.of("true")));
+            String warningHeader = responseHeaders.get(RedisKnnService.WARNING_HEADER).get(0);
+            String reason = responseHeaders.get(RedisKnnService.DEGRADED_REASON_HEADER).get(0);
+            assertTrue("Expected sanitized protocol error category: " + reason, reason.contains("redis protocol error"));
+            assertTrue("Expected RFC 7234 Warning header: " + warningHeader, warningHeader.startsWith("299 Elasticsearch-redis-knn "));
+            assertFalse("Must not leak internal IP in reason header: " + reason, reason.contains("10.99.0.5"));
+            assertFalse("Must not leak internal IP in Warning header: " + warningHeader, warningHeader.contains("10.99.0.5"));
+        }
 
         // 4. Strict mode via per-query fallback_on_error=false -> search fails when Redis is unhealthy
         String strictHybridJson = """
@@ -368,12 +392,15 @@ public class RedisKnnPluginSingleNodeTests extends ESSingleNodeTestCase {
                   }
                 }
                 """;
-            assertResponse(client().prepareSearch("reload_idx").setSource(parseSearchSource(queryJson)), resp -> {
-                assertThat(resp.getFailedShards(), equalTo(0));
-                assertTrue(resp.getPhaseFailures().isEmpty());
-                assertThat(resp.getHits().getTotalHits().value(), equalTo(1L));
-                assertThat(resp.getHits().getAt(0).getId(), equalTo("1002"));
-            });
+            ThreadContext threadContext = getInstanceFromNode(ThreadPool.class).getThreadContext();
+            try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
+                assertResponse(client().prepareSearch("reload_idx").setSource(parseSearchSource(queryJson)), resp -> {
+                    assertThat(resp.getFailedShards(), equalTo(0));
+                    assertThat(resp.getHits().getTotalHits().value(), equalTo(1L));
+                    assertThat(resp.getHits().getAt(0).getId(), equalTo("1002"));
+                });
+                assertNull(threadContext.getResponseHeaders().get(RedisKnnService.DEGRADED_HEADER));
+            }
         } finally {
             // Clear credentials and restore unauthenticated mock handler for any subsequent tests
             reloadables.get(0).reload(Settings.EMPTY);

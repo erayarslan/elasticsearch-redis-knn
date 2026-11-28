@@ -1210,10 +1210,14 @@ public final class RedisVsEsKnnLocalBenchmark {
                                 (isEsKnn ? "es_knn" : "redis_knn") + " search returned HTTP " + resp.statusCode() + ": " + resp.body()
                             );
                         }
+                        if (resp.headers().firstValue("X-Redis-Knn-Degraded").isPresent()) {
+                            throw new IllegalStateException(
+                                "Unexpected X-Redis-Knn-Degraded header in benchmark response: "
+                                    + resp.headers().allValues("X-Redis-Knn-Degraded-Reason")
+                            );
+                        }
                         String respBody = resp.body();
-                        if (respBody.contains("\"phase_failures\"")
-                            || respBody.contains("\"timed_out\":true")
-                            || respBody.contains("\"failed\":0") == false) {
+                        if (respBody.contains("\"timed_out\":true") || respBody.contains("\"failed\":0") == false) {
                             throw new IllegalStateException("Degraded, failed-shard, or timed-out search response: " + respBody);
                         }
                         latencies[idx] = dt;

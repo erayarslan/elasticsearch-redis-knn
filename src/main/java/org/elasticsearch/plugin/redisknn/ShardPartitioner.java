@@ -112,7 +112,7 @@ public final class ShardPartitioner {
         if (meta.getReshardingMetadata() != null) {
             return false;
         }
-        if (IndexMode.isTsdb(meta.getIndexMode())) {
+        if (meta.getIndexMode() == IndexMode.TIME_SERIES) {
             return false;
         }
         if (meta.mapping() != null && meta.mapping().routingRequired()) {

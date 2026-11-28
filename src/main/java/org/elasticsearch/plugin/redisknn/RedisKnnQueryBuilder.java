@@ -14,12 +14,11 @@ import org.apache.lucene.util.SetOnce;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
-import org.elasticsearch.action.search.SearchPhaseFailure;
 import org.elasticsearch.common.ParsingException;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.core.Nullable;
-import org.elasticsearch.index.query.LeafQueryBuilder;
+import org.elasticsearch.index.query.AbstractQueryBuilder;
 import org.elasticsearch.index.query.MatchNoneQueryBuilder;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.QueryRewriteContext;
@@ -44,12 +43,11 @@ import java.util.function.Supplier;
  * and rewrites into {@link RedisScoreQueryBuilder} (or {@link MatchNoneQueryBuilder} on empty
  * results or Redis failure when {@code fallback_on_error} is enabled).
  * <p>
- * When fallback occurs (or partial Redis shard degradation happens), a {@link SearchPhaseFailure}
- * with {@code phase="redis_knn"} is attached to the {@link QueryRewriteContext} so the HTTP 200
- * {@code SearchResponse} includes a {@code phase_failures} entry notifying callers that vector
- * search degraded.
+ * When fallback occurs (or partial Redis shard degradation happens), RFC 7234 {@code Warning} and
+ * {@code X-Redis-Knn-Degraded: true} response headers are attached to the active request's
+ * {@code ThreadContext} so the HTTP 200 search response notifies callers that vector search degraded.
  */
-public final class RedisKnnQueryBuilder extends LeafQueryBuilder<RedisKnnQueryBuilder> {
+public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQueryBuilder> {
 
     private static final Logger logger = LogManager.getLogger(RedisKnnQueryBuilder.class);
 
@@ -89,7 +87,9 @@ public final class RedisKnnQueryBuilder extends LeafQueryBuilder<RedisKnnQueryBu
     @Nullable
     private final Supplier<RedisKnnService> serviceSupplier;
     @Nullable
-    private final SetOnce<RedisScoreQueryBuilder> rewrittenHolder;
+    private final SetOnce<RewrittenResult> rewrittenHolder;
+
+    private record RewrittenResult(RedisScoreQueryBuilder scoreQuery, @Nullable String degradationWarning) {}
 
     public RedisKnnQueryBuilder(String index, String vectorField, float[] vector, String idField) {
         this(index, vectorField, vector, idField, DEFAULT_K, null, DEFAULT_REDIS_FILTER, DEFAULT_DISTANCE_METRIC, null, null, null);
@@ -148,7 +148,7 @@ public final class RedisKnnQueryBuilder extends LeafQueryBuilder<RedisKnnQueryBu
         DistanceMetric distanceMetric,
         @Nullable Boolean fallbackOnError,
         @Nullable Supplier<RedisKnnService> serviceSupplier,
-        @Nullable SetOnce<RedisScoreQueryBuilder> rewrittenHolder
+        @Nullable SetOnce<RewrittenResult> rewrittenHolder
     ) {
         validateIdentifier("index", index);
         validateIdentifier("vector_field", vectorField);
@@ -547,10 +547,17 @@ public final class RedisKnnQueryBuilder extends LeafQueryBuilder<RedisKnnQueryBu
 
         // Pass 2: async Redis search has been registered; return rewritten query once populated.
         if (rewrittenHolder != null) {
-            RedisScoreQueryBuilder scoreQuery = rewrittenHolder.get();
-            if (scoreQuery == null) {
+            RewrittenResult rewritten = rewrittenHolder.get();
+            if (rewritten == null) {
                 return this;
             }
+            if (rewritten.degradationWarning() != null) {
+                RedisKnnService service = serviceSupplier != null ? serviceSupplier.get() : null;
+                if (service != null) {
+                    service.recordDegradationWarning(rewritten.degradationWarning());
+                }
+            }
+            RedisScoreQueryBuilder scoreQuery = rewritten.scoreQuery();
             if (scoreQuery.isEmpty()) {
                 return new MatchNoneQueryBuilder();
             }
@@ -559,13 +566,13 @@ public final class RedisKnnQueryBuilder extends LeafQueryBuilder<RedisKnnQueryBu
 
         // Pass 1: register async Redis KNN query and return a new builder instance carrying the SetOnce holder
         // so Rewriteable#rewriteAndFetch advances to executeAsyncActions and invokes Pass 2.
-        final SetOnce<RedisScoreQueryBuilder> holder = new SetOnce<>();
+        final SetOnce<RewrittenResult> holder = new SetOnce<>();
         context.registerAsyncAction((client, listener) -> {
             RedisKnnService service = serviceSupplier != null ? serviceSupplier.get() : null;
             boolean allowFallback = resolveFallbackOnError(service);
             if (service == null) {
                 Exception unavailable = new ElasticsearchException("RedisKnnService unavailable for index [{}]", index);
-                handleError(context, holder, listener, allowFallback, unavailable);
+                handleError(holder, listener, allowFallback, unavailable);
                 return;
             }
             try {
@@ -581,8 +588,8 @@ public final class RedisKnnQueryBuilder extends LeafQueryBuilder<RedisKnnQueryBu
                     new ActionListener<>() {
                         @Override
                         public void onResponse(RedisKnnService.PartitionResult result) {
-                            RedisScoreQueryBuilder scoreQuery;
                             try {
+                                String partialWarning = null;
                                 if (result != null && result.partialFailureMessage() != null) {
                                     logger.warn(
                                         "Redis KNN partial degradation for index [{}], field [{}]: {}",
@@ -590,19 +597,18 @@ public final class RedisKnnQueryBuilder extends LeafQueryBuilder<RedisKnnQueryBu
                                         vectorField,
                                         result.partialFailureMessage()
                                     );
-                                    ElasticsearchException partialEx = new ElasticsearchException(
-                                        "redis_knn partial degradation for index [{}], field [{}]: partial shard failure",
-                                        index,
-                                        vectorField
-                                    );
-                                    context.addPhaseFailures(List.of(new SearchPhaseFailure(NAME, partialEx)));
+                                    partialWarning = "redis_knn partial degradation for index ["
+                                        + index
+                                        + "], field ["
+                                        + vectorField
+                                        + "]: partial shard failure";
                                 }
-                                scoreQuery = result != null && result.scoreQuery() != null
+                                RedisScoreQueryBuilder scoreQuery = result != null && result.scoreQuery() != null
                                     ? result.scoreQuery()
                                     : RedisScoreQueryBuilder.empty(idField);
-                                holder.set(scoreQuery);
+                                holder.set(new RewrittenResult(scoreQuery, partialWarning));
                             } catch (Exception ex) {
-                                handleError(context, holder, listener, allowFallback, ex);
+                                handleError(holder, listener, allowFallback, ex);
                                 return;
                             }
                             listener.onResponse(null);
@@ -610,12 +616,12 @@ public final class RedisKnnQueryBuilder extends LeafQueryBuilder<RedisKnnQueryBu
 
                         @Override
                         public void onFailure(Exception ex) {
-                            handleError(context, holder, listener, allowFallback, ex);
+                            handleError(holder, listener, allowFallback, ex);
                         }
                     }
                 );
             } catch (Exception ex) {
-                handleError(context, holder, listener, allowFallback, ex);
+                handleError(holder, listener, allowFallback, ex);
             }
         });
 
@@ -641,30 +647,18 @@ public final class RedisKnnQueryBuilder extends LeafQueryBuilder<RedisKnnQueryBu
         return service != null ? service.fallbackOnError() : true;
     }
 
-    private void handleError(
-        QueryRewriteContext context,
-        SetOnce<RedisScoreQueryBuilder> holder,
-        ActionListener<?> listener,
-        boolean allowFallback,
-        Exception cause
-    ) {
+    private void handleError(SetOnce<RewrittenResult> holder, ActionListener<?> listener, boolean allowFallback, Exception cause) {
         String detail = cause.getMessage() != null ? cause.getMessage() : cause.getClass().getSimpleName();
         String sanitizedCategory = classifySanitizedError(cause);
         if (allowFallback) {
             logger.warn(
-                "Redis KNN search failed for index [{}], field [{}]; degrading to match_none and recording phase_failure: {}",
+                "Redis KNN search failed for index [{}], field [{}]; degrading to match_none and recording response warning header: {}",
                 index,
                 vectorField,
                 detail
             );
-            ElasticsearchException sanitized = new ElasticsearchException(
-                "redis_knn degraded for index [{}], field [{}]: {}",
-                index,
-                vectorField,
-                sanitizedCategory
-            );
-            context.addPhaseFailures(List.of(new SearchPhaseFailure(NAME, sanitized)));
-            holder.set(RedisScoreQueryBuilder.empty(idField));
+            String warning = "redis_knn degraded for index [" + index + "], field [" + vectorField + "]: " + sanitizedCategory;
+            holder.set(new RewrittenResult(RedisScoreQueryBuilder.empty(idField), warning));
             listener.onResponse(null);
         } else {
             logger.warn("Redis KNN search failed (fallback_on_error=false) for index [{}], field [{}]: {}", index, vectorField, detail);

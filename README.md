@@ -15,7 +15,7 @@ An Elasticsearch `SearchPlugin` that offloads HNSW vector search to an external 
 - **Coordinator Shard Partitioning + `writeVLong` Delta Encoding:** On the coordinator node, vector hits are bucketed by Elasticsearch's exact Murmur3 routing formula (`IndexRouting`) into contiguous per-shard slices and serialized over Elasticsearch binary transport using per-slice `writeVLong` delta encoding.
 - **Native Lucene BKD Scorer (`RedisSliceQuery`):** On each data shard, only that shard's slice is intersected against the `long` `id_field` BKD tree (`PointValues.intersect`) with binary-search `CELL_OUTSIDE_QUERY` subtree pruning. `Weight.isCacheable` always returns `false` so dynamic per-query vector hits never pollute `IndicesQueryCache`.
 - **Exact Elasticsearch KNN Score Equivalence:** Converts RediSearch `__vec_dist` values into the exact same finite, non-negative scores produced by Elasticsearch / Lucene `VectorSimilarityFunction` (`cosine`, `l2_norm`, `max_inner_product`, `dot_product`).
-- **Graceful Degradation (`fallback_on_error`):** When Redis is unhealthy or times out, Elasticsearch searches continue executing lexical queries normally and surface a `"phase_failures"` entry (`"phase": "redis_knn"`) in the HTTP `200 OK` response so callers know vector search degraded.
+- **Graceful Degradation (`fallback_on_error`):** When Redis is unhealthy or times out, Elasticsearch searches continue executing lexical queries normally and emit RFC 7234 `Warning` and `X-Redis-Knn-Degraded: true` headers on the HTTP `200 OK` response so callers know vector search degraded.
 
 ---
 
@@ -47,7 +47,7 @@ sequenceDiagram
         Note over Coord: Sort each shard slice asc by ext_id
         Note over Coord: Rewrite Pass 2 produces RedisScoreQueryBuilder with writeVLong deltas
     else Redis error and fallback_on_error is true
-        Note over Coord: Attach SearchPhaseFailure with phase redis_knn
+        Note over Coord: Attach Warning and X-Redis-Knn-Degraded HTTP headers
         Note over Coord: Rewrite Pass 2 produces MatchNoneQueryBuilder so lexical search continues
     else Redis error and fallback_on_error is false
         Coord-->>Client: HTTP 500 Search Error (fail fast)
@@ -67,7 +67,7 @@ sequenceDiagram
         ShardN-->>Coord: Top hits + shard aggs
     end
 
-    Coord-->>Client: HTTP 200 OK (merged hits, aggs, optional phase_failures)
+    Coord-->>Client: HTTP 200 OK (merged hits, aggs, optional X-Redis-Knn-Degraded header)
 ```
 
 ### How Shard Partitioning & Safety Fallback Work
@@ -94,34 +94,26 @@ flowchart TD
 
 ### Build from Source
 
-`elasticsearch-redis-knn` is maintained in its own repository and builds against an Elasticsearch source checkout using Elasticsearch's `esplugin` Gradle conventions (requires JDK 25).
-
-Clone this repository and link (or clone) it into `<elasticsearch>/plugins/redis-knn`:
+Targets **Elasticsearch 9.2.1** (requires **JDK 21+**):
 
 ```bash
 git clone https://github.com/erayarslan/elasticsearch-redis-knn.git
-ln -s "$(pwd)/elasticsearch-redis-knn" /path/to/elasticsearch/plugins/redis-knn
+cd elasticsearch-redis-knn
+./gradlew bundlePlugin
 ```
 
-Then build the plugin ZIP from the Elasticsearch checkout root:
-
-```bash
-cd /path/to/elasticsearch
-./gradlew :plugins:redis-knn:bundlePlugin
-```
-
-The plugin ZIP archive is produced inside this repository at:
+The plugin ZIP archive is produced at:
 
 ```text
-build/distributions/redis-knn-<version>.zip
+build/distributions/redis-knn-9.2.1.zip
 ```
 
 ### Install on Every Elasticsearch Node
 
-Install the plugin on all coordinator and data nodes (both node roles must have `redis_score` registered for binary transport deserialization; only coordinator nodes ever open outbound Redis connections):
+Install the plugin on all Elasticsearch 9.2.1 coordinator and data nodes (both node roles must have `redis_score` registered for binary transport deserialization; only coordinator nodes ever open outbound Redis connections):
 
 ```bash
-bin/elasticsearch-plugin install file:///path/to/redis-knn-<version>.zip
+bin/elasticsearch-plugin install file:///path/to/build/distributions/redis-knn-9.2.1.zip
 ```
 
 ### Security Entitlements
@@ -275,13 +267,13 @@ PUT /_cluster/settings
 | `redis_knn.username` | SecureString | *(none)* | Keystore (reloadable) | Optional Redis 6+ ACL username for data nodes (requires `redis_knn.password`). |
 | `redis_knn.password` | SecureString | *(none)* | Keystore (reloadable) | Optional password for data nodes (`AUTH <user> <pass>` or `AUTH <pass>`). |
 | `redis_knn.timeout` | TimeValue | `50ms` | Dynamic | End-to-end async timeout (`1ms`–`60s`) for Redis discovery + `FT.SEARCH` scatter-gather. |
-| `redis_knn.fallback_on_error` | Boolean | `true` | Dynamic | When `true`, Redis errors degrade `redis_knn` to `match_none` and record a `phase_failures` entry instead of failing the ES search. |
+| `redis_knn.fallback_on_error` | Boolean | `true` | Dynamic | When `true`, Redis errors degrade `redis_knn` to `match_none` and attach `Warning` + `X-Redis-Knn-Degraded` HTTP headers instead of failing the ES search. |
 | `redis_knn.max_connections` | Integer | `16` | Static | Upper bound (`1`–`1024`) on worker pool sizing and channels per node. |
 | `redis_knn.channels_per_node` | Integer | `2` | Static | Number of striped persistent multiplexed TCP channels per Redis endpoint (`1`–`32`). |
 | `redis_knn.max_in_flight_per_channel` | Integer | `128` | Static | Maximum pipelined in-flight commands per channel before backpressure (`1`–`4096`). |
 | `redis_knn.cluster.enabled` | Boolean | `false` | Dynamic | Enable open-source Redis Cluster discovery (`CLUSTER SLOTS`) and parallel scatter-gather. |
 | `redis_knn.cluster.read_from` | Enum | `master` | Dynamic | Per-shard node selection: `master`, `replica_preferred`, `any`, or `replica_only`. |
-| `redis_knn.cluster.allow_partial_results` | Boolean | `true` | Dynamic | When `true`, return gathered hits from responsive shards if a subset of shards fail (recording a `phase_failures` entry). |
+| `redis_knn.cluster.allow_partial_results` | Boolean | `true` | Dynamic | When `true`, return gathered hits from responsive shards if a subset of shards fail (attaching `Warning` + `X-Redis-Knn-Degraded` HTTP headers). |
 | `redis_knn.cluster.topology_refresh_interval` | TimeValue | `30s` | Dynamic | Cache TTL (`100ms`–`24h`) for discovered Redis Cluster or Sentinel topology. |
 | `redis_knn.sentinel.enabled` | Boolean | `false` | Dynamic | Enable Redis Sentinel discovery (mutually exclusive with `cluster.enabled`). |
 | `redis_knn.sentinel.master` | String | `""` | Dynamic | Single Sentinel-monitored master name (e.g. `mymaster`). |
@@ -459,13 +451,21 @@ By default (`redis_knn.fallback_on_error: true`), an unhealthy, timed-out, or mi
 
 1. `redis_knn` rewrites to `match_none` (so the lexical `should` clauses, filters, aggregations, and `rescore` continue executing normally).
 2. A warning is logged on the coordinator node.
-3. Elasticsearch attaches a `phase_failures` entry with `"phase": "redis_knn"` to the HTTP `200 OK` response so upstream services, dashboards, or alerts can detect degraded semantic recall immediately.
+3. Elasticsearch attaches standard RFC 7234 `Warning` and `X-Redis-Knn-Degraded: true` / `X-Redis-Knn-Degraded-Reason` headers to the HTTP `200 OK` response so upstream services, dashboards, or alerts can detect degraded semantic recall immediately.
 
 ### Scenario A: Total Redis Outage or Timeout (`fallback_on_error: true`, default)
 
 **Request:** Hybrid `bool.should` query containing `match` + `redis_knn` while Redis is unreachable or exceeds `redis_knn.timeout`.
 
 **Response (`HTTP 200 OK`):**
+
+```http
+HTTP/1.1 200 OK
+Content-Type: application/json
+Warning: 299 Elasticsearch-redis-knn "redis_knn degraded for index [redis_catalog], field [embedding]: redis timeout"
+X-Redis-Knn-Degraded: true
+X-Redis-Knn-Degraded-Reason: redis_knn degraded for index [redis_catalog], field [embedding]: redis timeout
+```
 
 ```json
 {
@@ -477,15 +477,6 @@ By default (`redis_knn.fallback_on_error: true`), an unhealthy, timed-out, or mi
     "skipped": 0,
     "failed": 0
   },
-  "phase_failures": [
-    {
-      "phase": "redis_knn",
-      "reason": {
-        "type": "exception",
-        "reason": "redis_knn degraded for index [redis_catalog], field [embedding]: redis timeout"
-      }
-    }
-  ],
   "hits": {
     "total": {
       "value": 2,
@@ -509,11 +500,19 @@ By default (`redis_knn.fallback_on_error: true`), an unhealthy, timed-out, or mi
 }
 ```
 
-> **Security note:** Client-facing `phase_failures` and strict error responses expose only a sanitized failure category (`redis timeout`, `redis connection error`, `redis protocol error`, `partial shard failure`, `redis_knn service unavailable`, or `redis_knn execution error`) and never include internal Redis hostnames, IPs, ports, or raw backend exception chains. Full diagnostic details are logged at `WARN` level on the coordinator node.
+> **Security note:** Client-facing degradation headers and strict error responses expose only a sanitized failure category (`redis timeout`, `redis connection error`, `redis protocol error`, `partial shard failure`, `redis_knn service unavailable`, or `redis_knn execution error`) and never include internal Redis hostnames, IPs, ports, or raw backend exception chains. Full diagnostic details are logged at `WARN` level on the coordinator node.
 
 ### Scenario B: Partial Redis Cluster Degradation (`allow_partial_results: true`, default)
 
-When scattering across an 8-shard Redis Cluster and 1 shard fails or times out, the plugin gathers the top-`k` results from the 7 healthy shards, marks the cached topology dirty (subject to a 500ms cooldown) so the next request refreshes `CLUSTER SLOTS`, and attaches a sanitized `phase_failures` notice to the HTTP `200 OK` response:
+When scattering across an 8-shard Redis Cluster and 1 shard fails or times out, the plugin gathers the top-`k` results from the 7 healthy shards, marks the cached topology dirty (subject to a 500ms cooldown) so the next request refreshes `CLUSTER SLOTS`, and attaches sanitized degradation headers to the HTTP `200 OK` response:
+
+```http
+HTTP/1.1 200 OK
+Content-Type: application/json
+Warning: 299 Elasticsearch-redis-knn "redis_knn partial degradation for index [redis_catalog], field [embedding]: partial shard failure"
+X-Redis-Knn-Degraded: true
+X-Redis-Knn-Degraded-Reason: redis_knn partial degradation for index [redis_catalog], field [embedding]: partial shard failure
+```
 
 ```json
 {
@@ -525,15 +524,6 @@ When scattering across an 8-shard Redis Cluster and 1 shard fails or times out, 
     "skipped": 0,
     "failed": 0
   },
-  "phase_failures": [
-    {
-      "phase": "redis_knn",
-      "reason": {
-        "type": "exception",
-        "reason": "redis_knn partial degradation for index [redis_catalog], field [embedding]: partial shard failure"
-      }
-    }
-  ],
   "hits": {
     "total": {
       "value": 15,
@@ -608,14 +598,14 @@ POST /catalog/_search
 
 ### Checking Degradation in Client Code
 
-Check the `phase_failures` array on any `200 OK` search response:
+Check the `X-Redis-Knn-Degraded` (or RFC 7234 `Warning`) HTTP response header on any `200 OK` search response:
 
 ```javascript
-const hasRedisKnnFailure = (response.phase_failures ?? []).some(
-  (f) => f.phase === "redis_knn"
-);
-if (hasRedisKnnFailure) {
-  metrics.increment("search.redis_knn.degraded");
+const isRedisKnnDegraded =
+  response.headers.get("X-Redis-Knn-Degraded") === "true";
+if (isRedisKnnDegraded) {
+  const reason = response.headers.get("X-Redis-Knn-Degraded-Reason");
+  metrics.increment("search.redis_knn.degraded", { reason });
 }
 ```
 
@@ -629,11 +619,11 @@ if (hasRedisKnnFailure) {
   ```
 - **Alias Rollover Safety:** If `target_index` points to an alias that rolls over between coordinator rewrite and shard execution, each shard verifies `indexUuid` before slicing. On a UUID mismatch, the shard automatically falls back to scanning the globally sorted, deduplicated union of all returned hits so semantic results are never silently dropped.
 - **Query Cache Protection:** `RedisSliceQuery`'s `Weight#isCacheable` unconditionally returns `false` to prevent ephemeral per-query vector hit sets from evicting reusable filter bitsets in `IndicesQueryCache`.
-- **Local Performance Benchmark (ES Native KNN vs. `redis_knn` + Standalone Redis HNSW):** See [benchmark/README.md](benchmark/README.md) for the apples-to-apples benchmark harness, Docker setup, and usage instructions (run from this repository root; pass `ES_REPO_ROOT=/path/to/elasticsearch` if cloned outside the Elasticsearch tree):
+- **Local Performance Benchmark (ES Native KNN vs. `redis_knn` + Standalone Redis HNSW):** See [benchmark/README.md](benchmark/README.md) for the apples-to-apples benchmark harness, Docker setup, and usage instructions:
   ```bash
   ./benchmark/run-benchmark.sh
   ```
-- **Verification & Tests:** From the Elasticsearch checkout root (`$ES_REPO_ROOT`) with this repository linked at `plugins/redis-knn`, run the full unit, lint, and single-node integration test suite:
+- **Verification & Tests:** Run the full unit and single-node integration test suite with:
   ```bash
-  ./gradlew :plugins:redis-knn:check
+  ./gradlew check
   ```

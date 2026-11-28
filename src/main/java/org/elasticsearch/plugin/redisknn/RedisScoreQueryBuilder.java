@@ -19,7 +19,7 @@ import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.NumberFieldMapper;
-import org.elasticsearch.index.query.LeafQueryBuilder;
+import org.elasticsearch.index.query.AbstractQueryBuilder;
 import org.elasticsearch.index.query.QueryShardException;
 import org.elasticsearch.index.query.SearchExecutionContext;
 import org.elasticsearch.logging.LogManager;
@@ -41,7 +41,7 @@ import java.util.Objects;
  * and slices strictly to {@code [shardOffsets[shardId], shardOffsets[shardId + 1])} on matching shards,
  * with a full-scan safety fallback if the target {@code indexUuid} does not match.
  */
-public final class RedisScoreQueryBuilder extends LeafQueryBuilder<RedisScoreQueryBuilder> {
+public final class RedisScoreQueryBuilder extends AbstractQueryBuilder<RedisScoreQueryBuilder> {
 
     private static final Logger logger = LogManager.getLogger(RedisScoreQueryBuilder.class);
 
@@ -387,13 +387,14 @@ public final class RedisScoreQueryBuilder extends LeafQueryBuilder<RedisScoreQue
         if (fieldType == null) {
             return new MatchNoDocsQuery("unmapped id_field [" + idField + "]");
         }
-        if (!(fieldType instanceof NumberFieldMapper.NumberFieldType nft) || nft.numberType() != NumberFieldMapper.NumberType.LONG) {
+        if (!(fieldType instanceof NumberFieldMapper.NumberFieldType nft)
+            || NumberFieldMapper.NumberType.LONG.typeName().equals(nft.typeName()) == false) {
             throw new QueryShardException(
                 context,
                 "[" + NAME + "] field [" + idField + "] must be mapped as [long], got [" + fieldType.typeName() + "]"
             );
         }
-        if (nft.indexType().hasPoints() == false || nft.isSearchable() == false) {
+        if (nft.isIndexed() == false || nft.isSearchable() == false) {
             throw new QueryShardException(context, "[" + NAME + "] field [" + idField + "] must be indexed with points and searchable");
         }
         String resolvedField = nft.name();

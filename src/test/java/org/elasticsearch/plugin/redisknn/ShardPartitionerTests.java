@@ -33,7 +33,6 @@ public class ShardPartitionerTests extends ESTestCase {
         // Test across multiple shard counts and number_of_routing_shards values using legacy routing version
         int[][] configs = new int[][] { { 1, 1 }, { 3, 3 }, { 3, 12 }, { 5, 15 }, { 4, 32 }, { 7, 28 } };
         IndexVersion legacyVersion = IndexVersions.V_8_8_0;
-        assertFalse(IndexRouting.shouldUseShardCountModRouting(legacyVersion));
 
         for (int[] cfg : configs) {
             int numShards = cfg[0];

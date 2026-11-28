@@ -11,10 +11,12 @@ package org.elasticsearch.plugin.redisknn;
 
 import org.elasticsearch.common.settings.MockSecureSettings;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.search.aggregations.bucket.terms.Terms;
 import org.elasticsearch.search.builder.SearchSourceBuilder;
 import org.elasticsearch.test.ESSingleNodeTestCase;
+import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xcontent.NamedXContentRegistry;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentParserConfiguration;
@@ -231,18 +233,43 @@ public class RedisKnnClusterPluginSingleNodeTests extends ESSingleNodeTestCase {
         assertThat(replicaFtSearchCount.get(), equalTo(NUM_REDIS_SHARDS));
 
         // Partial degradation test: fail replica 7 (which held top doc 2007) ->
-        // search still succeeds with top 3 from the 7 healthy replicas AND reports sanitized phase_failures!
+        // search still succeeds with top 3 from the 7 healthy replicas AND reports sanitized degradation headers!
+        ThreadContext threadContext = getInstanceFromNode(ThreadPool.class).getThreadContext();
         redisReplicas.get(7).setHandler(args -> MockRedisServer.errorReply("ERR 10.99.0.7:6379 replica 7 unhealthy"));
-        try {
-            assertResponse(client().prepareSearch("items").setSource(parseSearchSource(top3Json)), partialResp -> {
-                assertThat(partialResp.getHits().getTotalHits().value(), equalTo(3L));
-                assertThat(partialResp.getHits().getAt(0).getId(), equalTo("2006"));
-                assertThat(partialResp.getPhaseFailures().size(), equalTo(1));
-                assertThat(partialResp.getPhaseFailures().get(0).phase(), equalTo("redis_knn"));
-                String reason = partialResp.getPhaseFailures().get(0).cause().getMessage();
-                assertTrue("Expected sanitized partial failure notice: " + reason, reason.contains("partial shard failure"));
-                assertFalse("Must not leak internal IP in partial phase_failure: " + reason, reason.contains("10.99.0.7"));
-            });
+        try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
+            java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
+            java.util.concurrent.atomic.AtomicReference<Throwable> errRef = new java.util.concurrent.atomic.AtomicReference<>();
+            java.util.Map<String, List<String>> responseHeaders = new java.util.concurrent.ConcurrentHashMap<>();
+            client().prepareSearch("items")
+                .setSource(parseSearchSource(top3Json))
+                .execute(new org.elasticsearch.action.ActionListener<>() {
+                    @Override
+                    public void onResponse(org.elasticsearch.action.search.SearchResponse partialResp) {
+                        try {
+                            responseHeaders.putAll(threadContext.getResponseHeaders());
+                            assertThat(partialResp.getHits().getTotalHits().value(), equalTo(3L));
+                            assertThat(partialResp.getHits().getAt(0).getId(), equalTo("2006"));
+                        } catch (Throwable t) {
+                            errRef.set(t);
+                        } finally {
+                            latch.countDown();
+                        }
+                    }
+
+                    @Override
+                    public void onFailure(Exception e) {
+                        errRef.set(e);
+                        latch.countDown();
+                    }
+                });
+            assertTrue(latch.await(10, java.util.concurrent.TimeUnit.SECONDS));
+            if (errRef.get() != null) {
+                throw new AssertionError("Partial degradation search failed", errRef.get());
+            }
+            assertThat(responseHeaders.get(RedisKnnService.DEGRADED_HEADER), equalTo(List.of("true")));
+            String reason = responseHeaders.get(RedisKnnService.DEGRADED_REASON_HEADER).get(0);
+            assertTrue("Expected sanitized partial failure notice: " + reason, reason.contains("partial shard failure"));
+            assertFalse("Must not leak internal IP in partial degradation header: " + reason, reason.contains("10.99.0.7"));
         } finally {
             redisReplicas.get(7).setConnectionHandler(createReplicaHandler(7));
         }
