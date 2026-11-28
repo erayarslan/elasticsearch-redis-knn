@@ -28,7 +28,7 @@ sequenceDiagram
     autonumber
     participant Client as Client Application
     participant Coord as ES Coordinator Node
-    participant Loop as RedisEventLoop NIO
+    participant NioClient as RedisEventLoop NIO
     participant Redis as Redis Cluster / Sentinel / Standalone
     participant Shard0 as ES Data Shard 0
     participant ShardN as ES Data Shard N
@@ -36,11 +36,11 @@ sequenceDiagram
     Client->>Coord: POST /catalog/_search (bool.should match + redis_knn, aggs, rescore)
 
     Note over Coord: Rewrite Pass 1 - RedisKnnQueryBuilder.doRewrite
-    Coord->>Loop: registerAsyncAction non-blocking FT.SEARCH scatter
-    Note over Loop: Striped channels + writev auto-pipelining
-    Loop->>Redis: Parallel FT.SEARCH to shard masters or replicas (KNN k @vec)
-    Redis-->>Loop: Per-shard top-k (ext_id, __vec_dist)
-    Loop->>Coord: HitGatherer global top-k merge + ES score conversion
+    Coord->>NioClient: registerAsyncAction non-blocking FT.SEARCH scatter
+    Note over NioClient: Striped channels + writev auto-pipelining
+    NioClient->>Redis: Parallel FT.SEARCH to shard masters or replicas (KNN k @vec)
+    Redis-->>NioClient: Per-shard top-k (ext_id, __vec_dist)
+    NioClient->>Coord: HitGatherer global top-k merge + ES score conversion
 
     alt Redis healthy or partial results allowed
         Note over Coord: ShardPartitioner buckets hits by Murmur3 shard routing
