@@ -28,41 +28,41 @@ sequenceDiagram
     autonumber
     participant Client as Client Application
     participant Coord as ES Coordinator Node
-    participant Loop as RedisEventLoop (Multiplexed NIO)
+    participant Loop as RedisEventLoop NIO
     participant Redis as Redis Cluster / Sentinel / Standalone
     participant Shard0 as ES Data Shard 0
     participant ShardN as ES Data Shard N
 
-    Client->>Coord: POST /catalog/_search (bool.should: match + redis_knn, aggs, rescore)
+    Client->>Coord: POST /catalog/_search (bool.should match + redis_knn, aggs, rescore)
 
-    Note over Coord: Rewrite Pass 1: RedisKnnQueryBuilder.doRewrite()
-    Coord->>Loop: registerAsyncAction() -> scatter FT.SEARCH (non-blocking)
+    Note over Coord: Rewrite Pass 1 - RedisKnnQueryBuilder.doRewrite
+    Coord->>Loop: registerAsyncAction non-blocking FT.SEARCH scatter
     Note over Loop: Striped channels + writev auto-pipelining
-    Loop->>Redis: Parallel FT.SEARCH to every shard master/replica (KNN k @vec)
+    Loop->>Redis: Parallel FT.SEARCH to shard masters or replicas (KNN k @vec)
     Redis-->>Loop: Per-shard top-k (ext_id, __vec_dist)
     Loop->>Coord: HitGatherer global top-k merge + ES score conversion
 
-    alt Redis healthy (or partial results allowed)
+    alt Redis healthy or partial results allowed
         Note over Coord: Option 2 ShardPartitioner (Murmur3 routing)
-        Note over Coord: Bucket hits by ES shard, sort each slice asc by ext_id
-        Note over Coord: Rewrite Pass 2 -> RedisScoreQueryBuilder (writeVLong delta-encoded)
-    else Redis error & fallback_on_error = true
-        Note over Coord: Attach SearchPhaseFailure(phase="redis_knn")
-        Note over Coord: Rewrite Pass 2 -> MatchNoneQueryBuilder (lexical search continues)
-    else Redis error & fallback_on_error = false
+        Note over Coord: Bucket hits by ES shard and sort each slice asc by ext_id
+        Note over Coord: Rewrite Pass 2 produces RedisScoreQueryBuilder with writeVLong deltas
+    else Redis error and fallback_on_error is true
+        Note over Coord: Attach SearchPhaseFailure with phase redis_knn
+        Note over Coord: Rewrite Pass 2 produces MatchNoneQueryBuilder so lexical search continues
+    else Redis error and fallback_on_error is false
         Coord-->>Client: HTTP 500 Search Error (fail fast)
     end
 
-    par Broadcast delta-encoded redis_score over ES Transport
+    par Broadcast delta-encoded redis_score to Shard 0
         Coord->>Shard0: Search Request (redis_score + match + aggs + rescore)
-        Note over Shard0: Slice [shardOffsets[0]..shardOffsets[1])
-        Note over Shard0: RedisSliceQuery -> BKD PointValues.intersect (isCacheable=false)
+        Note over Shard0: Slice shard 0 offset range
+        Note over Shard0: RedisSliceQuery BKD PointValues.intersect (isCacheable=false)
         Note over Shard0: Native BM25 match + shard-level aggs + rescore
         Shard0-->>Coord: Top hits + shard aggs
-    and
+    and Broadcast delta-encoded redis_score to Shard N
         Coord->>ShardN: Search Request (redis_score + match + aggs + rescore)
-        Note over ShardN: Slice [shardOffsets[N]..shardOffsets[N+1])
-        Note over ShardN: If empty slice -> MatchNoDocsQuery (0 Lucene I/O)
+        Note over ShardN: Slice shard N offset range
+        Note over ShardN: Empty slice returns MatchNoDocsQuery with zero Lucene IO
         Note over ShardN: Native BM25 match + shard-level aggs + rescore
         ShardN-->>Coord: Top hits + shard aggs
     end
@@ -75,17 +75,17 @@ sequenceDiagram
 ```mermaid
 flowchart TD
     A["Redis Global Top-k Hits (ext_id, es_score)"] --> B{"target_index resolves to single non-partitioned ES index?"}
-    B -- "Yes" --> C["Compute shard = IndexRouting.getShard(Long.toString(ext_id))"]
-    C --> D["Build shardOffsets[numShards + 1], sort & dedup each slice asc by ext_id"]
+    B -->|Yes| C["Compute shard via IndexRouting.getShard(ext_id)"]
+    C --> D["Build shardOffsets prefix array, sort and dedup each slice asc by ext_id"]
     D --> E["Serialize per-slice writeVLong deltas (prev resets to 0 per slice)"]
-    B -- "No (omitted, multi-index, custom routing)" --> F["Sort & dedup globally asc by ext_id (shardOffsets = null)"]
+    B -->|No - omitted, multi-index, or custom routing| F["Sort and dedup globally asc by ext_id (shardOffsets = null)"]
     F --> G["Serialize single writeVLong delta stream"]
 
-    E --> H{"On Data Shard: indexUuid == local shard indexUUID?"}
-    H -- "Match & slice non-empty" --> I["Scan only [shardOffsets[s]..shardOffsets[s+1]) via RedisSliceQuery"]
-    H -- "Match & slice empty" --> J["Return MatchNoDocsQuery immediately (skip Lucene)"]
-    H -- "Mismatch (e.g. alias rollover)" --> K["Safety fallback: globally sort/dedup all IDs and scan full set"]
-    G --> I2["Scan full sorted slice via RedisSliceQuery"]
+    E --> H{"On Data Shard: indexUuid matches local shard?"}
+    H -->|Match and slice non-empty| I["Scan only local shard offset slice via RedisSliceQuery"]
+    H -->|Match and slice empty| J["Return MatchNoDocsQuery immediately (skip Lucene)"]
+    H -->|Mismatch e.g. alias rollover| K["Safety fallback: globally sort/dedup all IDs and scan full set"]
+    G --> L["Scan full sorted slice via RedisSliceQuery"]
 ```
 
 ---
@@ -438,7 +438,7 @@ RediSearch returns a vector distance `__vec_dist` (`d`). The plugin converts `d`
 | `distance_metric` (aliases) | RediSearch `DISTANCE_METRIC` | RediSearch `__vec_dist` (`d`) | Elasticsearch `dense_vector` Similarity | Plugin Score Formula |
 |---|---|---|---|---|
 | `cosine` | `COSINE` | $1 - \cos(q, v)$ | `cosine` | $\max\left(0,\ 1 - \frac{d}{2}\right)$ |
-| `l2` (`l2_norm`, `euclidean`) | `L2` | $\|q - v\|^2$ | `l2_norm` | $\frac{1}{1 + \max(0,\ d)}$ |
+| `l2` (`l2_norm`, `euclidean`) | `L2` | $\lVert q - v \rVert^2$ | `l2_norm` | $\frac{1}{1 + \max(0,\ d)}$ |
 | `ip` (`max_inner_product`) | `IP` | $1 - (q \cdot v)$ | `max_inner_product` | With $\text{dot} = 1 - d$: $\frac{1}{1 - \text{dot}}$ if $\text{dot} < 0$, else $\text{dot} + 1$ |
 | `dot_product` | `IP` *(unit-normalized vectors)* | $1 - (q \cdot v)$ | `dot_product` | $\max\left(0,\ 1 - \frac{d}{2}\right)$ |
 
