@@ -19,8 +19,12 @@ import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.mapper.KeywordFieldMapper;
+import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.MapperMetrics;
 import org.elasticsearch.index.mapper.MappingLookup;
+import org.elasticsearch.index.mapper.NumberFieldMapper;
+import org.elasticsearch.index.query.QueryShardException;
 import org.elasticsearch.index.query.SearchExecutionContext;
 import org.elasticsearch.index.query.SearchExecutionContextHelper;
 import org.elasticsearch.test.ESTestCase;
@@ -29,8 +33,11 @@ import org.elasticsearch.xcontent.XContentFactory;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentType;
 
+import java.io.EOFException;
 import java.util.Collections;
+import java.util.Map;
 
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.lessThan;
@@ -182,12 +189,145 @@ public class RedisScoreQueryBuilderTests extends ESTestCase {
         assertArrayEquals(new float[] { 0.7f, 0.8f, 0.9f }, slice.scores(), 1e-6f);
     }
 
+    public void testMalformedConstructorStreamAndXContentRejected() throws Exception {
+        // shardOffsets != null with null/blank indexUuid must be rejected
+        expectThrows(
+            IllegalArgumentException.class,
+            () -> new RedisScoreQueryBuilder("ext_id", null, new int[] { 0, 1, 2 }, new long[] { 10L, 5L }, new float[] { 0.5f, 0.6f })
+        );
+        expectThrows(
+            IllegalArgumentException.class,
+            () -> new RedisScoreQueryBuilder("ext_id", "  ", new int[] { 0, 1, 2 }, new long[] { 10L, 5L }, new float[] { 0.5f, 0.6f })
+        );
+
+        // Duplicate IDs within a single slice must be rejected (must be strictly ascending)
+        expectThrows(
+            IllegalArgumentException.class,
+            () -> new RedisScoreQueryBuilder("ext_id", null, null, new long[] { 10L, 10L }, new float[] { 0.5f, 0.9f })
+        );
+
+        // Malformed StreamInput: huge numShards causing overflow or exceeding MAX_SHARDS
+        BytesStreamOutput hugeShards = new BytesStreamOutput();
+        hugeShards.writeOptionalString(null);
+        hugeShards.writeFloat(1.0f);
+        hugeShards.writeString("ext_id");
+        hugeShards.writeOptionalString("uuid-1");
+        hugeShards.writeBoolean(true);
+        hugeShards.writeVInt(Integer.MAX_VALUE);
+        expectThrows(IllegalArgumentException.class, () -> new RedisScoreQueryBuilder(hugeShards.bytes().streamInput()));
+
+        // Malformed StreamInput: truncated payload failing ensureCanReadBytes before huge allocation
+        BytesStreamOutput truncated = new BytesStreamOutput();
+        truncated.writeOptionalString(null);
+        truncated.writeFloat(1.0f);
+        truncated.writeString("ext_id");
+        truncated.writeOptionalString(null);
+        truncated.writeBoolean(false);
+        truncated.writeVInt(5000);
+        expectThrows(EOFException.class, () -> new RedisScoreQueryBuilder(truncated.bytes().streamInput()));
+
+        // Malformed StreamInput: duplicate delta == 0 at index > start
+        BytesStreamOutput dupDelta = new BytesStreamOutput();
+        dupDelta.writeOptionalString(null);
+        dupDelta.writeFloat(1.0f);
+        dupDelta.writeString("ext_id");
+        dupDelta.writeOptionalString(null);
+        dupDelta.writeBoolean(false);
+        dupDelta.writeVInt(2);
+        dupDelta.writeVLong(10L);
+        dupDelta.writeFloat(0.5f);
+        dupDelta.writeVLong(0L);
+        dupDelta.writeFloat(0.6f);
+        expectThrows(IllegalArgumentException.class, () -> new RedisScoreQueryBuilder(dupDelta.bytes().streamInput()));
+
+        // Malformed XContent: object inside ids array
+        expectThrows(org.elasticsearch.common.ParsingException.class, () -> {
+            try (
+                XContentParser parser = createParser(
+                    XContentType.JSON.xContent(),
+                    "{\"id_field\":\"ext_id\",\"ids\":[{}],\"scores\":[1.0]}"
+                )
+            ) {
+                parser.nextToken();
+                RedisScoreQueryBuilder.fromXContent(parser);
+            }
+        });
+
+        // XContent explicit JSON null on optional fields accepted
+        try (
+            XContentParser parser = createParser(
+                XContentType.JSON.xContent(),
+                "{\"id_field\":\"ext_id\",\"index_uuid\":null,\"_name\":null,\"ids\":[1],\"scores\":[0.5]}"
+            )
+        ) {
+            parser.nextToken();
+            RedisScoreQueryBuilder parsed = RedisScoreQueryBuilder.fromXContent(parser);
+            assertNull(parsed.indexUuid());
+            assertNull(parsed.queryName());
+        }
+    }
+
+    public void testDoToQueryFieldTypeValidationAliasResolutionAndReshardFallback() throws Exception {
+        RedisScoreQueryBuilder qb = new RedisScoreQueryBuilder(
+            "ext_id",
+            "target-uuid",
+            new int[] { 0, 2, 4 },
+            new long[] { 50L, 100L, 5L, 50L },
+            new float[] { 0.3f, 0.9f, 0.7f, 0.8f }
+        );
+
+        // Unmapped field -> MatchNoDocsQuery
+        Query unmapped = qb.toQuery(mockExecutionContext("target-uuid", 0, 2, Map.of()));
+        assertThat(unmapped, instanceOf(MatchNoDocsQuery.class));
+
+        // Wrong field types -> QueryShardException (double, integer, unsigned_long, keyword, non-indexed long)
+        for (MappedFieldType badType : new MappedFieldType[] {
+            new NumberFieldMapper.NumberFieldType("ext_id", NumberFieldMapper.NumberType.DOUBLE),
+            new NumberFieldMapper.NumberFieldType("ext_id", NumberFieldMapper.NumberType.INTEGER),
+            new NumberFieldMapper.NumberFieldType("ext_id", NumberFieldMapper.NumberType.FLOAT),
+            new KeywordFieldMapper.KeywordFieldType("ext_id"),
+            new NumberFieldMapper.NumberFieldType("ext_id", NumberFieldMapper.NumberType.LONG, false) }) {
+            QueryShardException ex = expectThrows(
+                QueryShardException.class,
+                () -> qb.toQuery(mockExecutionContext("target-uuid", 0, 2, Map.of("ext_id", badType)))
+            );
+            assertThat(ex.getMessage(), containsString("ext_id"));
+        }
+
+        // Field alias resolving "ext_id" -> target "real_ext_id"
+        MappedFieldType aliasedTarget = new NumberFieldMapper.NumberFieldType("real_ext_id", NumberFieldMapper.NumberType.LONG);
+        Query aliased = qb.toQuery(mockExecutionContext("target-uuid", 0, 2, Map.of("ext_id", aliasedTarget)));
+        assertThat(aliased, instanceOf(RedisSliceQuery.class));
+        assertThat(((RedisSliceQuery) aliased).idField(), equalTo("real_ext_id"));
+
+        // Same UUID but different local shard count (in-place split) -> falls back to full sorted scan!
+        Query reshardFallback = qb.toQuery(mockExecutionContext("target-uuid", 0, 4, defaultLongFieldMap()));
+        assertThat(reshardFallback, instanceOf(RedisSliceQuery.class));
+        RedisSliceQuery fullSlice = (RedisSliceQuery) reshardFallback;
+        assertThat(fullSlice.start(), equalTo(0));
+        assertThat(fullSlice.end(), equalTo(3));
+        assertArrayEquals(new long[] { 5L, 50L, 100L }, fullSlice.ids());
+    }
+
+    private static Map<String, MappedFieldType> defaultLongFieldMap() {
+        return Map.of("ext_id", new NumberFieldMapper.NumberFieldType("ext_id", NumberFieldMapper.NumberType.LONG));
+    }
+
     private static SearchExecutionContext mockExecutionContext(String indexUuid, int shardId) {
+        return mockExecutionContext(indexUuid, shardId, 3, defaultLongFieldMap());
+    }
+
+    private static SearchExecutionContext mockExecutionContext(
+        String indexUuid,
+        int shardId,
+        int numShards,
+        Map<String, MappedFieldType> fieldTypes
+    ) {
         IndexMetadata meta = IndexMetadata.builder("test-index")
             .settings(
                 Settings.builder()
                     .put(IndexMetadata.SETTING_VERSION_CREATED, IndexVersion.current())
-                    .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 3)
+                    .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, numShards)
                     .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0)
                     .put(IndexMetadata.SETTING_INDEX_UUID, indexUuid)
             )
@@ -216,6 +356,11 @@ public class RedisScoreQueryBuilderTests extends ESTestCase {
             null,
             MapperMetrics.NOOP,
             SearchExecutionContextHelper.SHARD_SEARCH_STATS
-        );
+        ) {
+            @Override
+            public MappedFieldType getFieldType(String name) {
+                return fieldTypes.get(name);
+            }
+        };
     }
 }

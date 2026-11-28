@@ -104,7 +104,7 @@ public class RedisKnnQueryBuilderTests extends ESTestCase {
         }
     }
 
-    public void testParameterValidation() {
+    public void testParameterValidation() throws Exception {
         expectThrows(
             IllegalArgumentException.class,
             () -> new RedisKnnQueryBuilder("idx", "v", new float[] { 1.0f }, "ext_id", 0, null, "*", DistanceMetric.COSINE)
@@ -115,7 +115,85 @@ public class RedisKnnQueryBuilderTests extends ESTestCase {
         );
         expectThrows(IllegalArgumentException.class, () -> new RedisKnnQueryBuilder("idx", "v", new float[0], "ext_id"));
         expectThrows(IllegalArgumentException.class, () -> new RedisKnnQueryBuilder("idx", "v", new float[] { Float.NaN }, "ext_id"));
+        expectThrows(
+            IllegalArgumentException.class,
+            () -> new RedisKnnQueryBuilder("idx", "v", new float[RedisKnnQueryBuilder.MAX_VECTOR_DIMS + 1], "ext_id")
+        );
         expectThrows(IllegalArgumentException.class, () -> new RedisKnnQueryBuilder("", "v", new float[] { 1.0f }, "ext_id"));
+
+        // Injection / identifier validation
+        expectThrows(
+            IllegalArgumentException.class,
+            () -> new RedisKnnQueryBuilder("idx", "vec $vec EF_RUNTIME 999999", new float[] { 1.0f }, "ext_id")
+        );
+        expectThrows(
+            IllegalArgumentException.class,
+            () -> new RedisKnnQueryBuilder("idx", "v", new float[] { 1.0f }, Resp2Codec.VECTOR_DISTANCE_FIELD)
+        );
+        expectThrows(
+            IllegalArgumentException.class,
+            () -> new RedisKnnQueryBuilder(
+                "idx",
+                "v",
+                new float[] { 1.0f },
+                "ext_id",
+                10,
+                null,
+                "*)=>[KNN 99999 @v $vec]",
+                DistanceMetric.COSINE
+            )
+        );
+        expectThrows(
+            IllegalArgumentException.class,
+            () -> new RedisKnnQueryBuilder(
+                "idx",
+                "v",
+                new float[] { 1.0f },
+                "ext_id",
+                10,
+                null,
+                "@cat:{a}\r\nFLUSHALL",
+                DistanceMetric.COSINE
+            )
+        );
+        expectThrows(
+            IllegalArgumentException.class,
+            () -> new RedisKnnQueryBuilder("idx", "v", new float[] { 1.0f }, "ext_id", 10, null, "(@cat:{a}", DistanceMetric.COSINE)
+        );
+
+        // Quoted => inside a valid filter string is permitted
+        RedisKnnQueryBuilder quotedArrow = new RedisKnnQueryBuilder(
+            "idx",
+            "v",
+            new float[] { 1.0f },
+            "ext_id",
+            10,
+            null,
+            "@title:\"a=>b\" (@cat:{footwear})",
+            DistanceMetric.COSINE
+        );
+        assertThat(quotedArrow.redisFilter(), equalTo("@title:\"a=>b\" (@cat:{footwear})"));
+
+        // Explicit JSON null on optional fields accepted
+        String withNulls = """
+            {
+              "index": "redis_vec_idx",
+              "vector_field": "emb",
+              "vector": [0.1, 0.2],
+              "id_field": "ext_id",
+              "target_index": null,
+              "fallback_on_error": null,
+              "_name": null
+            }
+            """;
+        try (XContentParser parser = createParser(XContentType.JSON.xContent(), withNulls)) {
+            parser.nextToken();
+            RedisKnnQueryBuilder parsed = RedisKnnQueryBuilder.fromXContent(parser);
+            assertNull(parsed.targetIndex());
+            assertNull(parsed.fallbackOnError());
+            assertNull(parsed.queryName());
+        }
+
         expectThrows(ParsingException.class, () -> {
             try (XContentParser parser = createParser(XContentType.JSON.xContent(), "{\"index\":\"i\",\"unknown_field\":1}")) {
                 parser.nextToken();
@@ -215,19 +293,24 @@ public class RedisKnnQueryBuilderTests extends ESTestCase {
             assertThat(emptyRewrite, instanceOf(MatchNoneQueryBuilder.class));
             assertTrue(emptyCtx.phaseFailures().isEmpty());
 
-            // Protocol error from Redis with fallback_on_error=true -> degrades to MatchNoneQueryBuilder + records SearchPhaseFailure
-            server.setHandler(args -> MockRedisServer.errorReply("ERR redis failure"));
+            // Protocol error from Redis with fallback_on_error=true -> degrades to MatchNoneQueryBuilder + records sanitized
+            // SearchPhaseFailure
+            server.setHandler(args -> MockRedisServer.errorReply("ERR secret-host 10.0.0.42:6379 redis failure"));
             QueryRewriteContext errCtx = newRewriteContext();
             QueryBuilder errorRewrite = rewriteAndFetchSync(qb, errCtx);
             assertThat(errorRewrite, instanceOf(MatchNoneQueryBuilder.class));
             assertThat(errCtx.phaseFailures().size(), equalTo(1));
             assertThat(errCtx.phaseFailures().get(0).phase(), equalTo(RedisKnnQueryBuilder.NAME));
-            assertTrue(errCtx.phaseFailures().get(0).cause().getMessage().contains("ERR redis failure"));
+            String sanitizedMsg = errCtx.phaseFailures().get(0).cause().getMessage();
+            assertTrue("Expected sanitized category, got: " + sanitizedMsg, sanitizedMsg.contains("redis protocol error"));
+            assertFalse("Must not leak internal host/port in phase_failures: " + sanitizedMsg, sanitizedMsg.contains("10.0.0.42"));
+            assertNull("Sanitized phase failure must not attach raw cause chain", errCtx.phaseFailures().get(0).cause().getCause());
 
-            // Service setting fallbackOnError=false -> rewrite fails with exception!
+            // Service setting fallbackOnError=false -> rewrite fails with sanitized exception!
             service.setFallbackOnError(false);
             Exception strictErr = expectThrows(Exception.class, () -> rewriteAndFetchSync(qb, newRewriteContext()));
-            assertTrue(strictErr.getMessage().contains("ERR redis failure"));
+            assertTrue(strictErr.getMessage().contains("redis protocol error"));
+            assertFalse(strictErr.getMessage().contains("10.0.0.42"));
 
             // Per-query override fallback_on_error=true overrides cluster setting fallbackOnError=false!
             RedisKnnQueryBuilder perQueryFallback = new RedisKnnQueryBuilder(

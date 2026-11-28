@@ -199,4 +199,42 @@ public class ShardPartitionerTests extends ESTestCase {
         assertThat(rp.indexUuid(), nullValue());
         assertThat(rp.shardOffsets(), nullValue());
     }
+
+    public void testAliasWithCustomRoutingSkipsPartitioning() {
+        IndexMetadata routedAliasIdx = IndexMetadata.builder("tenant-idx")
+            .settings(
+                Settings.builder()
+                    .put(IndexMetadata.SETTING_VERSION_CREATED, IndexVersion.current())
+                    .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 4)
+                    .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0)
+                    .put(IndexMetadata.SETTING_INDEX_UUID, "uuid-tenant")
+            )
+            .putAlias(AliasMetadata.builder("tenant_a").routing("tenant_a_key").build())
+            .build();
+
+        IndexMetadata searchRoutedAliasIdx = IndexMetadata.builder("search-routed-idx")
+            .settings(
+                Settings.builder()
+                    .put(IndexMetadata.SETTING_VERSION_CREATED, IndexVersion.current())
+                    .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 4)
+                    .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0)
+                    .put(IndexMetadata.SETTING_INDEX_UUID, "uuid-search-routed")
+            )
+            .putAlias(AliasMetadata.builder("search_only_routed").searchRouting("shard_key").build())
+            .build();
+
+        ClusterState state = ClusterState.builder(new ClusterName("test"))
+            .metadata(Metadata.builder().put(routedAliasIdx, false).put(searchRoutedAliasIdx, false))
+            .build();
+
+        RedisHitList hits = new RedisHitList(new long[] { 30L, 10L, 20L }, new float[] { 0.3f, 0.9f, 0.5f }, 3);
+
+        // Alias with index_routing/search_routing -> unpartitioned
+        assertFalse(ShardPartitioner.partition(hits, state, "tenant_a").isPartitioned());
+        // Underlying concrete index also has an alias with index_routing -> unpartitioned
+        assertFalse(ShardPartitioner.partition(hits, state, "tenant-idx").isPartitioned());
+        // Alias with search_routing only -> unpartitioned when targeting the alias, partitioned when targeting concrete index
+        assertFalse(ShardPartitioner.partition(hits, state, "search_only_routed").isPartitioned());
+        assertTrue(ShardPartitioner.partition(hits, state, "search-routed-idx").isPartitioned());
+    }
 }

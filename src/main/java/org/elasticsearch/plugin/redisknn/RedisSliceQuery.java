@@ -21,6 +21,7 @@ import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.search.Scorer;
 import org.apache.lucene.search.ScorerSupplier;
 import org.apache.lucene.search.Weight;
+import org.apache.lucene.util.ArrayUtil;
 
 import java.io.IOException;
 import java.util.Arrays;
@@ -96,7 +97,7 @@ public final class RedisSliceQuery extends Query {
 
     @Override
     public Weight createWeight(IndexSearcher searcher, ScoreMode scoreMode, float weightBoost) {
-        final float effectiveBoost = this.boost * weightBoost;
+        final float effectiveBoost = sanitizeBoost(this.boost, weightBoost);
         return new Weight(this) {
             @Override
             public boolean isCacheable(LeafReaderContext ctx) {
@@ -109,11 +110,20 @@ public final class RedisSliceQuery extends Query {
                     return null;
                 }
                 PointValues values = ctx.reader().getPointValues(idField);
-                if (values == null || values.getNumDimensions() != 1 || values.getBytesPerDimension() != Long.BYTES) {
+                if (values == null
+                    || values.size() == 0
+                    || values.getNumDimensions() != 1
+                    || values.getNumIndexDimensions() != 1
+                    || values.getBytesPerDimension() != Long.BYTES) {
                     return null;
                 }
-                long segMin = LongPoint.decodeDimension(values.getMinPackedValue(), 0);
-                long segMax = LongPoint.decodeDimension(values.getMaxPackedValue(), 0);
+                byte[] minPacked = values.getMinPackedValue();
+                byte[] maxPacked = values.getMaxPackedValue();
+                if (minPacked == null || maxPacked == null) {
+                    return null;
+                }
+                long segMin = LongPoint.decodeDimension(minPacked, 0);
+                long segMax = LongPoint.decodeDimension(maxPacked, 0);
                 if (hasTargetInRange(ids, start, end, segMin, segMax) == false) {
                     return null;
                 }
@@ -126,7 +136,8 @@ public final class RedisSliceQuery extends Query {
 
                 int count = sortAndDeduplicateDocMatches(collector.matchDocs, collector.matchScores, collector.matchCount);
                 float[] suffixMax = buildSuffixMax(collector.matchScores, count);
-                RedisSliceScorer scorer = new RedisSliceScorer(collector.matchDocs, collector.matchScores, suffixMax, count);
+                float[] blockMax = buildBlockMax(collector.matchScores, count);
+                RedisSliceScorer scorer = new RedisSliceScorer(collector.matchDocs, collector.matchScores, suffixMax, blockMax, count);
                 return new DefaultScorerSupplier(scorer);
             }
 
@@ -239,6 +250,31 @@ public final class RedisSliceQuery extends Query {
         scores[root] = rootScore;
     }
 
+    private static final int BLOCK_SHIFT = 6;
+    private static final int BLOCK_SIZE = 1 << BLOCK_SHIFT;
+
+    private static float sanitizeBoost(float queryBoost, float weightBoost) {
+        if (Float.isFinite(weightBoost) == false || weightBoost <= 0.0f || queryBoost <= 0.0f) {
+            return 0.0f;
+        }
+        float prod = queryBoost * weightBoost;
+        if (Float.isFinite(prod)) {
+            return prod;
+        }
+        return Float.MAX_VALUE;
+    }
+
+    private static float sanitizeMultipliedScore(float baseScore, float effectiveBoost) {
+        if (Float.isFinite(baseScore) == false || baseScore <= 0.0f || effectiveBoost <= 0.0f) {
+            return 0.0f;
+        }
+        float score = baseScore * effectiveBoost;
+        if (Float.isFinite(score)) {
+            return score > 0.0f ? score : 0.0f;
+        }
+        return Float.MAX_VALUE;
+    }
+
     private static float[] buildSuffixMax(float[] scores, int count) {
         float[] suffixMax = new float[count];
         float runningMax = 0.0f;
@@ -249,6 +285,23 @@ public final class RedisSliceQuery extends Query {
             suffixMax[i] = runningMax;
         }
         return suffixMax;
+    }
+
+    private static float[] buildBlockMax(float[] scores, int count) {
+        int numBlocks = (count + BLOCK_SIZE - 1) >>> BLOCK_SHIFT;
+        float[] blockMax = new float[numBlocks];
+        for (int b = 0; b < numBlocks; b++) {
+            int from = b << BLOCK_SHIFT;
+            int to = Math.min(count, from + BLOCK_SIZE);
+            float max = 0.0f;
+            for (int i = from; i < to; i++) {
+                if (scores[i] > max) {
+                    max = scores[i];
+                }
+            }
+            blockMax[b] = max;
+        }
+        return blockMax;
     }
 
     @Override
@@ -328,11 +381,10 @@ public final class RedisSliceQuery extends Query {
             long val = LongPoint.decodeDimension(packedValue, 0);
             int idx = Arrays.binarySearch(targetIds, start, end, val);
             if (idx >= 0) {
-                float score = targetScores[idx] * effectiveBoost;
+                float score = sanitizeMultipliedScore(targetScores[idx], effectiveBoost);
                 if (matchCount == matchDocs.length) {
-                    int newCap = Math.max(8, matchDocs.length * 2);
-                    matchDocs = Arrays.copyOf(matchDocs, newCap);
-                    matchScores = Arrays.copyOf(matchScores, newCap);
+                    matchDocs = ArrayUtil.grow(matchDocs);
+                    matchScores = ArrayUtil.grow(matchScores);
                 }
                 matchDocs[matchCount] = docID;
                 matchScores[matchCount] = score;
@@ -355,8 +407,10 @@ public final class RedisSliceQuery extends Query {
         private final int[] matchDocs;
         private final float[] matchScores;
         private final float[] suffixMax;
+        private final float[] blockMax;
         private final int count;
         private int index = -1;
+        private int shallowIndex = 0;
 
         private final DocIdSetIterator iterator = new DocIdSetIterator() {
             @Override
@@ -373,6 +427,9 @@ public final class RedisSliceQuery extends Query {
             @Override
             public int nextDoc() {
                 index++;
+                if (index > shallowIndex) {
+                    shallowIndex = index;
+                }
                 return index < count ? matchDocs[index] : NO_MORE_DOCS;
             }
 
@@ -384,6 +441,9 @@ public final class RedisSliceQuery extends Query {
                 int lo = Math.max(index + 1, 0);
                 int pos = Arrays.binarySearch(matchDocs, lo, count, target);
                 index = pos >= 0 ? pos : -(pos + 1);
+                if (index > shallowIndex) {
+                    shallowIndex = index;
+                }
                 return index < count ? matchDocs[index] : NO_MORE_DOCS;
             }
 
@@ -393,10 +453,11 @@ public final class RedisSliceQuery extends Query {
             }
         };
 
-        RedisSliceScorer(int[] matchDocs, float[] matchScores, float[] suffixMax, int count) {
+        RedisSliceScorer(int[] matchDocs, float[] matchScores, float[] suffixMax, float[] blockMax, int count) {
             this.matchDocs = matchDocs;
             this.matchScores = matchScores;
             this.suffixMax = suffixMax;
+            this.blockMax = blockMax;
             this.count = count;
         }
 
@@ -416,21 +477,80 @@ public final class RedisSliceQuery extends Query {
         }
 
         @Override
+        public int advanceShallow(int target) {
+            if (index >= count) {
+                return DocIdSetIterator.NO_MORE_DOCS;
+            }
+            int lo = Math.max(0, index);
+            int pos = Arrays.binarySearch(matchDocs, lo, count, target);
+            shallowIndex = pos >= 0 ? pos : -(pos + 1);
+            if (shallowIndex >= count) {
+                return DocIdSetIterator.NO_MORE_DOCS;
+            }
+            int blockEndIdx = Math.min(count - 1, ((shallowIndex >>> BLOCK_SHIFT) + 1) * BLOCK_SIZE - 1);
+            return Math.max(target, matchDocs[blockEndIdx]);
+        }
+
+        @Override
         public float getMaxScore(int upTo) {
             if (index >= count) {
                 return 0.0f;
             }
-            int currentIdx = Math.max(0, index);
-            if (matchDocs[currentIdx] > upTo) {
+            int fromIdx = Math.max(Math.max(0, index), shallowIndex);
+            if (fromIdx >= count || matchDocs[fromIdx] > upTo) {
                 return 0.0f;
             }
             if (upTo >= matchDocs[count - 1]) {
-                return suffixMax[currentIdx];
+                return suffixMax[fromIdx];
+            }
+            int pos = Arrays.binarySearch(matchDocs, fromIdx, count, upTo);
+            int toIdx = pos >= 0 ? pos : (-(pos + 1)) - 1;
+            if (toIdx < fromIdx) {
+                return 0.0f;
+            }
+            int startBlock = fromIdx >>> BLOCK_SHIFT;
+            int endBlock = toIdx >>> BLOCK_SHIFT;
+            if (startBlock == endBlock) {
+                int blockStart = startBlock << BLOCK_SHIFT;
+                int blockEnd = Math.min(count - 1, blockStart + BLOCK_SIZE - 1);
+                if (fromIdx == blockStart && toIdx == blockEnd) {
+                    return blockMax[startBlock];
+                }
+                float max = 0.0f;
+                for (int i = fromIdx; i <= toIdx; i++) {
+                    if (matchScores[i] > max) {
+                        max = matchScores[i];
+                    }
+                }
+                return max;
             }
             float max = 0.0f;
-            for (int i = currentIdx; i < count && matchDocs[i] <= upTo; i++) {
-                if (matchScores[i] > max) {
-                    max = matchScores[i];
+            int firstBlockEnd = ((startBlock + 1) << BLOCK_SHIFT) - 1;
+            if (fromIdx == (startBlock << BLOCK_SHIFT)) {
+                max = blockMax[startBlock];
+            } else {
+                for (int i = fromIdx; i <= firstBlockEnd; i++) {
+                    if (matchScores[i] > max) {
+                        max = matchScores[i];
+                    }
+                }
+            }
+            for (int b = startBlock + 1; b < endBlock; b++) {
+                if (blockMax[b] > max) {
+                    max = blockMax[b];
+                }
+            }
+            int lastBlockStart = endBlock << BLOCK_SHIFT;
+            int lastBlockEnd = Math.min(count - 1, lastBlockStart + BLOCK_SIZE - 1);
+            if (toIdx == lastBlockEnd) {
+                if (blockMax[endBlock] > max) {
+                    max = blockMax[endBlock];
+                }
+            } else {
+                for (int i = lastBlockStart; i <= toIdx; i++) {
+                    if (matchScores[i] > max) {
+                        max = matchScores[i];
+                    }
                 }
             }
             return max;

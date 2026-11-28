@@ -110,7 +110,7 @@ public class RedisKnnPluginSingleNodeTests extends ESSingleNodeTestCase {
         indexDoc("1005", 1005L, "winter jacket insulated", "apparel", 180.0);
         client().admin().indices().prepareRefresh("catalog").get();
 
-        // 1. Pure redis_knn search using single-target alias (Murmur3 shard partitioning)
+        // 1. Pure redis_knn search using single-target alias (Murmur3 shard partitioning) with boost + _name
         String pureKnnJson = """
             {
               "query": {
@@ -121,20 +121,23 @@ public class RedisKnnPluginSingleNodeTests extends ESSingleNodeTestCase {
                   "id_field": "ext_id",
                   "k": 10,
                   "target_index": "catalog_alias",
-                  "distance_metric": "cosine"
+                  "distance_metric": "cosine",
+                  "boost": 2.0,
+                  "_name": "semantic_knn"
                 }
               }
             }
             """;
         assertResponse(client().prepareSearch("catalog_alias").setSource(parseSearchSource(pureKnnJson)), knnResp -> {
             assertThat(knnResp.getHits().getTotalHits().value(), equalTo(3L));
-            // Cosine scores: 1002 -> 0.95, 1004 -> 0.80, 1001 -> 0.60
+            // Cosine scores * boost(2.0): 1002 -> 1.90, 1004 -> 1.60, 1001 -> 1.20
             assertThat(knnResp.getHits().getAt(0).getId(), equalTo("1002"));
-            assertThat((double) knnResp.getHits().getAt(0).getScore(), closeTo(0.95, 1e-5));
+            assertThat((double) knnResp.getHits().getAt(0).getScore(), closeTo(1.90, 1e-5));
+            assertArrayEquals(new String[] { "semantic_knn" }, knnResp.getHits().getAt(0).getMatchedQueries());
             assertThat(knnResp.getHits().getAt(1).getId(), equalTo("1004"));
-            assertThat((double) knnResp.getHits().getAt(1).getScore(), closeTo(0.80, 1e-5));
+            assertThat((double) knnResp.getHits().getAt(1).getScore(), closeTo(1.60, 1e-5));
             assertThat(knnResp.getHits().getAt(2).getId(), equalTo("1001"));
-            assertThat((double) knnResp.getHits().getAt(2).getScore(), closeTo(0.60, 1e-5));
+            assertThat((double) knnResp.getHits().getAt(2).getScore(), closeTo(1.20, 1e-5));
         });
 
         // 2. Hybrid search (bool.should lexical + redis_knn) + shard-level aggregations + rescore phase
@@ -190,15 +193,17 @@ public class RedisKnnPluginSingleNodeTests extends ESSingleNodeTestCase {
 
         // 3. Graceful degradation (default fallback_on_error=true):
         // Redis returns protocol error -> hybrid search degrades cleanly to lexical search
-        // AND attaches phase_failures (phase: "redis_knn") to the 200 OK SearchResponse!
-        mockRedis.setHandler(args -> MockRedisServer.errorReply("ERR Redis cluster down"));
+        // AND attaches a sanitized phase_failures entry (phase: "redis_knn") to the 200 OK SearchResponse!
+        mockRedis.setHandler(args -> MockRedisServer.errorReply("ERR 10.99.0.5:6379 Redis cluster down"));
         assertResponse(client().prepareSearch("catalog").setSource(parseSearchSource(hybridJson)), degradedResp -> {
             // Only lexical matches for "running" (1001, 1003) are returned, no error thrown!
             assertThat(degradedResp.getHits().getTotalHits().value(), equalTo(2L));
             assertThat(degradedResp.getHits().getAt(0).getScore(), greaterThan(0.0f));
             assertThat(degradedResp.getPhaseFailures().size(), equalTo(1));
             assertThat(degradedResp.getPhaseFailures().get(0).phase(), equalTo("redis_knn"));
-            assertTrue(degradedResp.getPhaseFailures().get(0).cause().getMessage().contains("ERR Redis cluster down"));
+            String reason = degradedResp.getPhaseFailures().get(0).cause().getMessage();
+            assertTrue("Expected sanitized protocol error category: " + reason, reason.contains("redis protocol error"));
+            assertFalse("Must not leak internal IP in SearchResponse: " + reason, reason.contains("10.99.0.5"));
 
             String responseJson = degradedResp.toString();
             assertTrue("Expected phase_failures in SearchResponse JSON: " + responseJson, responseJson.contains("\"phase_failures\""));
@@ -206,6 +211,7 @@ public class RedisKnnPluginSingleNodeTests extends ESSingleNodeTestCase {
                 "Expected phase=redis_knn in SearchResponse JSON: " + responseJson,
                 responseJson.contains("\"phase\":\"redis_knn\"")
             );
+            assertFalse("Must not leak internal IP in SearchResponse JSON: " + responseJson, responseJson.contains("10.99.0.5"));
         });
 
         // 4. Strict mode via per-query fallback_on_error=false -> search fails when Redis is unhealthy
@@ -235,7 +241,7 @@ public class RedisKnnPluginSingleNodeTests extends ESSingleNodeTestCase {
             Exception.class,
             () -> client().prepareSearch("catalog").setSource(parseSearchSource(strictHybridJson)).get()
         );
-        assertTrue(strictEx.getMessage().contains("ERR Redis cluster down"));
+        assertTrue(strictEx.getMessage().contains("redis protocol error"));
 
         // 5. Dynamic cluster setting redis_knn.fallback_on_error=false makes queries without override fail fast
         TimeValue timeout = TimeValue.timeValueSeconds(5);
@@ -249,7 +255,7 @@ public class RedisKnnPluginSingleNodeTests extends ESSingleNodeTestCase {
                 Exception.class,
                 () -> client().prepareSearch("catalog").setSource(parseSearchSource(hybridJson)).get()
             );
-            assertTrue(clusterStrictEx.getMessage().contains("ERR Redis cluster down"));
+            assertTrue(clusterStrictEx.getMessage().contains("redis protocol error"));
         } finally {
             client().admin()
                 .cluster()

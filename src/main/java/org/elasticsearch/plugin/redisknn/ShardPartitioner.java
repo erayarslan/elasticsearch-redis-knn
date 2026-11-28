@@ -10,6 +10,7 @@
 package org.elasticsearch.plugin.redisknn;
 
 import org.elasticsearch.cluster.ClusterState;
+import org.elasticsearch.cluster.metadata.AliasMetadata;
 import org.elasticsearch.cluster.metadata.IndexAbstraction;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.ProjectId;
@@ -70,6 +71,9 @@ public final class ShardPartitioner {
         if (type != IndexAbstraction.Type.CONCRETE_INDEX && type != IndexAbstraction.Type.ALIAS) {
             return null;
         }
+        if (type == IndexAbstraction.Type.ALIAS && abstraction.isDataStreamRelated()) {
+            return null;
+        }
         List<Index> concreteIndices = abstraction.getIndices();
         if (concreteIndices.size() != 1) {
             return null;
@@ -78,12 +82,19 @@ public final class ShardPartitioner {
         if (isPartitionable(meta) == false) {
             return null;
         }
+        if (type == IndexAbstraction.Type.ALIAS) {
+            AliasMetadata aliasMeta = meta.getAliases().get(targetIndex);
+            if (aliasMeta == null || aliasMeta.indexRouting() != null || aliasMeta.searchRouting() != null) {
+                return null;
+            }
+        }
         return meta;
     }
 
     /**
      * Returns {@code true} iff documents in {@code meta} are routed solely by {@code _id}
-     * without routing partitioning, custom routing paths, required routing, TSDB mode, or active resharding.
+     * without routing partitioning, custom routing paths, required routing, alias index routing,
+     * TSDB mode, or active resharding.
      */
     public static boolean isPartitionable(@Nullable IndexMetadata meta) {
         if (meta == null) {
@@ -106,6 +117,11 @@ public final class ShardPartitioner {
         }
         if (meta.mapping() != null && meta.mapping().routingRequired()) {
             return false;
+        }
+        for (AliasMetadata alias : meta.getAliases().values()) {
+            if (alias.indexRouting() != null) {
+                return false;
+            }
         }
         return true;
     }
@@ -217,23 +233,28 @@ public final class ShardPartitioner {
      */
     private static int compactDeduplicated(long[] ids, float[] scores, int sliceStart, int sliceEnd, int outPos) {
         long currentId = ids[sliceStart];
-        float maxScore = scores[sliceStart];
+        float maxScore = sanitizeFiniteNonNegative(scores[sliceStart]);
         for (int i = sliceStart + 1; i < sliceEnd; i++) {
+            float candidateScore = sanitizeFiniteNonNegative(scores[i]);
             if (ids[i] == currentId) {
-                if (scores[i] > maxScore) {
-                    maxScore = scores[i];
+                if (candidateScore > maxScore) {
+                    maxScore = candidateScore;
                 }
             } else {
                 ids[outPos] = currentId;
                 scores[outPos] = maxScore;
                 outPos++;
                 currentId = ids[i];
-                maxScore = scores[i];
+                maxScore = candidateScore;
             }
         }
         ids[outPos] = currentId;
         scores[outPos] = maxScore;
         return outPos + 1;
+    }
+
+    private static float sanitizeFiniteNonNegative(float score) {
+        return Float.isFinite(score) && score > 0.0f ? score : 0.0f;
     }
 
     /**

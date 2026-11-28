@@ -228,15 +228,22 @@ public class RedisKnnClusterPluginSingleNodeTests extends ESSingleNodeTestCase {
         assertThat(replicaFtSearchCount.get(), equalTo(NUM_REDIS_SHARDS));
 
         // Partial degradation test: fail replica 7 (which held top doc 2007) ->
-        // search still succeeds with top 3 from the 7 healthy replicas AND reports phase_failures!
-        redisReplicas.get(7).setHandler(args -> MockRedisServer.errorReply("ERR replica 7 unhealthy"));
-        assertResponse(client().prepareSearch("items").setSource(parseSearchSource(top3Json)), partialResp -> {
-            assertThat(partialResp.getHits().getTotalHits().value(), equalTo(3L));
-            assertThat(partialResp.getHits().getAt(0).getId(), equalTo("2006"));
-            assertThat(partialResp.getPhaseFailures().size(), equalTo(1));
-            assertThat(partialResp.getPhaseFailures().get(0).phase(), equalTo("redis_knn"));
-            assertTrue(partialResp.getPhaseFailures().get(0).cause().getMessage().contains("1/8 shard(s) failed"));
-        });
+        // search still succeeds with top 3 from the 7 healthy replicas AND reports sanitized phase_failures!
+        redisReplicas.get(7).setHandler(args -> MockRedisServer.errorReply("ERR 10.99.0.7:6379 replica 7 unhealthy"));
+        try {
+            assertResponse(client().prepareSearch("items").setSource(parseSearchSource(top3Json)), partialResp -> {
+                assertThat(partialResp.getHits().getTotalHits().value(), equalTo(3L));
+                assertThat(partialResp.getHits().getAt(0).getId(), equalTo("2006"));
+                assertThat(partialResp.getPhaseFailures().size(), equalTo(1));
+                assertThat(partialResp.getPhaseFailures().get(0).phase(), equalTo("redis_knn"));
+                String reason = partialResp.getPhaseFailures().get(0).cause().getMessage();
+                assertTrue("Expected sanitized partial failure notice: " + reason, reason.contains("partial shard failure"));
+                assertFalse("Must not leak internal IP in partial phase_failure: " + reason, reason.contains("10.99.0.7"));
+            });
+        } finally {
+            redisReplicas.get(7)
+                .setHandler(args -> MockRedisServer.encodeFtSearchReply("ext_id", new long[] { 2007L }, new float[] { 0.10f }));
+        }
     }
 
     private SearchSourceBuilder parseSearchSource(String json) throws Exception {

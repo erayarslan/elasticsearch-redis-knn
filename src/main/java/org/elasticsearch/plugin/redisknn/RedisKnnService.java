@@ -158,16 +158,18 @@ public class RedisKnnService extends AbstractLifecycleComponent {
         DistanceMetric metric,
         ActionListener<PartitionResult> listener
     ) {
-        client.searchKnn(index, vectorField, vector, idField, k, redisFilter, metric, ActionListener.wrap(hits -> {
+        client.searchKnn(index, vectorField, vector, idField, k, redisFilter, metric, listener.delegateFailure((l, hits) -> {
             String partialMsg = hits != null ? hits.partialFailureMessage() : null;
+            PartitionResult result;
             if (hits == null || hits.isEmpty()) {
-                listener.onResponse(new PartitionResult(RedisScoreQueryBuilder.empty(idField), partialMsg));
-                return;
+                result = new PartitionResult(RedisScoreQueryBuilder.empty(idField), partialMsg);
+            } else {
+                ClusterState state = clusterStateSupplier.get();
+                ShardPartitioner.PartitionedHits partitioned = ShardPartitioner.partition(hits, state, targetIndex);
+                result = new PartitionResult(RedisScoreQueryBuilder.fromPartitionedHits(idField, partitioned), partialMsg);
             }
-            ClusterState state = clusterStateSupplier.get();
-            ShardPartitioner.PartitionedHits partitioned = ShardPartitioner.partition(hits, state, targetIndex);
-            listener.onResponse(new PartitionResult(RedisScoreQueryBuilder.fromPartitionedHits(idField, partitioned), partialMsg));
-        }, listener::onFailure));
+            l.onResponse(result);
+        }));
     }
 
     /**

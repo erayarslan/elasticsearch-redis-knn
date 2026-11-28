@@ -49,9 +49,14 @@ public final class HitGatherer {
             return RedisHitList.EMPTY;
         }
 
-        // Fast path: single responsive shard with <= k hits needs no cross-shard merge
+        // Single responsive shard: still deduplicate by ext_id keeping max score to satisfy contract
         if (nonEmptyLists == 1 && singleNonEmpty.size() <= k) {
-            return singleNonEmpty;
+            ShardPartitioner.PartitionedHits deduped = ShardPartitioner.sortAndDeduplicate(
+                singleNonEmpty.ids(),
+                singleNonEmpty.scores(),
+                singleNonEmpty.size()
+            );
+            return new RedisHitList(deduped.ids(), deduped.scores(), deduped.ids().length);
         }
 
         // Concatenate all hits into primitive arrays
@@ -105,8 +110,11 @@ public final class HitGatherer {
      * higher score wins; exact score ties break by smaller {@code ext_id}.
      */
     private static boolean isBetter(float scoreA, long idA, float scoreB, long idB) {
-        if (scoreA != scoreB) {
-            return scoreA > scoreB;
+        float sa = Float.isFinite(scoreA) && scoreA > 0.0f ? scoreA : 0.0f;
+        float sb = Float.isFinite(scoreB) && scoreB > 0.0f ? scoreB : 0.0f;
+        int cmp = Float.compare(sa, sb);
+        if (cmp != 0) {
+            return cmp > 0;
         }
         return idA < idB;
     }

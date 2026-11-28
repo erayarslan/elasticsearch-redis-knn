@@ -343,6 +343,160 @@ public class RedisSliceQueryTests extends ESTestCase {
         assertTrue(RedisSliceQuery.hasTargetInRange(ids, 1, 2, 20L, 20L));
     }
 
+    public void testLargeMatchSetHeapsortMultiValuedDedupWandBlockMaxAndExtremeBoost() throws Exception {
+        try (Directory dir = new ByteBuffersDirectory()) {
+            try (IndexWriter writer = new IndexWriter(dir, new IndexWriterConfig())) {
+                // Index 200 docs with out-of-order ext_ids (exercises heapsort > 32, ArrayUtil.grow, and 64-doc WAND blocks).
+                // Doc 0 also has two ext_id values (both matched) to test multi-valued dedup keeping max score.
+                for (int d = 0; d < 200; d++) {
+                    Document doc = new Document();
+                    long extId = (199L - d) * 10L;
+                    doc.add(new LongPoint("ext_id", extId));
+                    if (d == 0) {
+                        doc.add(new LongPoint("ext_id", 5L)); // second value in same doc
+                    }
+                    doc.add(new StoredField("doc_num", d));
+                    writer.addDocument(doc);
+                }
+                writer.forceMerge(1);
+                writer.commit();
+            }
+
+            try (DirectoryReader reader = DirectoryReader.open(dir)) {
+                // 151 sorted targets (0, 5, 10, 20, ..., 1490) matching 150 distinct docs (doc 0 matches both 5 and 1990? Wait: doc 199=0,
+                // doc 0=1990)
+                int count = 151;
+                long[] ids = new long[count];
+                float[] scores = new float[count];
+                ids[0] = 5L;
+                scores[0] = 0.99f; // higher score for doc 0
+                for (int i = 1; i < count; i++) {
+                    ids[i] = (i - 1) * 10L;
+                    scores[i] = (i % 70) / 100.0f + 0.05f;
+                }
+                // Also include 1990L (doc 0's first value) with a lower score 0.10f to verify dedup keeps 0.99f
+                long[] idsWithDoc0 = new long[count + 1];
+                float[] scoresWithDoc0 = new float[count + 1];
+                System.arraycopy(ids, 0, idsWithDoc0, 0, count);
+                System.arraycopy(scores, 0, scoresWithDoc0, 0, count);
+                idsWithDoc0[count] = 1990L;
+                scoresWithDoc0[count] = 0.10f;
+                // Re-sort because 0L < 5L
+                ShardPartitioner.PartitionedHits sorted = ShardPartitioner.sortAndDeduplicate(idsWithDoc0, scoresWithDoc0);
+
+                RedisSliceQuery query = new RedisSliceQuery("ext_id", sorted.ids(), sorted.scores(), 0, sorted.ids().length);
+                IndexSearcher searcher = new IndexSearcher(reader);
+                Weight weight = searcher.createWeight(query, ScoreMode.TOP_SCORES, 1.0f);
+                Scorer scorer = weight.scorer(reader.leaves().get(0));
+                assertNotNull(scorer);
+
+                // Verify strictly increasing docIDs and doc 0 keeps max score 0.99f
+                int prevDoc = -1;
+                int seen = 0;
+                float doc0Score = -1.0f;
+                int blockEnd = scorer.advanceShallow(0);
+                assertTrue(blockEnd >= 0);
+                float firstBlockMax = scorer.getMaxScore(blockEnd);
+                assertTrue(firstBlockMax >= 0.99f - 1e-6f);
+
+                for (int d = scorer.iterator().nextDoc(); d != DocIdSetIterator.NO_MORE_DOCS; d = scorer.iterator().nextDoc()) {
+                    assertTrue("docIDs must be strictly increasing", d > prevDoc);
+                    float s = scorer.score();
+                    assertTrue(Float.isFinite(s) && s >= 0.0f);
+                    if (d == 0) {
+                        doc0Score = s;
+                    }
+                    // Verify getMaxScore(upTo) is always >= score() for any upTo >= d
+                    assertTrue(scorer.getMaxScore(d) >= s - 1e-6f);
+                    assertTrue(scorer.getMaxScore(d + 50) >= s - 1e-6f);
+                    prevDoc = d;
+                    seen++;
+                }
+                assertThat(seen, equalTo(151));
+                assertThat((double) doc0Score, closeTo(0.99, 1e-6));
+
+                // Verify extreme boost clamps overflow to Float.MAX_VALUE instead of +Inf/NaN
+                RedisSliceQuery hugeBoost = new RedisSliceQuery("ext_id", new long[] { 5L }, new float[] { Float.MAX_VALUE }, 0, 1, 10.0f);
+                TopDocs td = searcher.search(hugeBoost, 5);
+                assertThat(td.totalHits.value(), equalTo(1L));
+                assertTrue(Float.isFinite(td.scoreDocs[0].score));
+                assertThat(td.scoreDocs[0].score, equalTo(Float.MAX_VALUE));
+            }
+        }
+    }
+
+    public void testEmptyPointValuesDoesNotThrowNpe() throws Exception {
+        try (Directory dir = new ByteBuffersDirectory()) {
+            try (IndexWriter writer = new IndexWriter(dir, new IndexWriterConfig())) {
+                Document doc = new Document();
+                doc.add(new LongPoint("ext_id", 1L));
+                writer.addDocument(doc);
+                writer.commit();
+            }
+            try (DirectoryReader reader = DirectoryReader.open(dir)) {
+                LeafReader emptyPointsLeaf = new FilterLeafReader(reader.leaves().get(0).reader()) {
+                    @Override
+                    public PointValues getPointValues(String field) {
+                        return new PointValues() {
+                            @Override
+                            public PointTree getPointTree() {
+                                throw new AssertionError("Should not traverse empty PointValues");
+                            }
+
+                            @Override
+                            public byte[] getMinPackedValue() {
+                                return null;
+                            }
+
+                            @Override
+                            public byte[] getMaxPackedValue() {
+                                return null;
+                            }
+
+                            @Override
+                            public int getNumDimensions() {
+                                return 1;
+                            }
+
+                            @Override
+                            public int getNumIndexDimensions() {
+                                return 1;
+                            }
+
+                            @Override
+                            public int getBytesPerDimension() {
+                                return Long.BYTES;
+                            }
+
+                            @Override
+                            public long size() {
+                                return 0;
+                            }
+
+                            @Override
+                            public int getDocCount() {
+                                return 0;
+                            }
+                        };
+                    }
+
+                    @Override
+                    public CacheHelper getCoreCacheHelper() {
+                        return null;
+                    }
+
+                    @Override
+                    public CacheHelper getReaderCacheHelper() {
+                        return null;
+                    }
+                };
+                RedisSliceQuery q = new RedisSliceQuery("ext_id", new long[] { 1L }, new float[] { 1.0f }, 0, 1);
+                IndexSearcher searcher = new IndexSearcher(emptyPointsLeaf);
+                assertThat(searcher.createWeight(q, ScoreMode.COMPLETE, 1.0f).scorer(emptyPointsLeaf.getContext()), nullValue());
+            }
+        }
+    }
+
     private static int findDocByExtId(DirectoryReader reader, long targetExtId) throws IOException {
         Map<Long, Integer> map = new HashMap<>();
         for (int docId = 0; docId < reader.maxDoc(); docId++) {
