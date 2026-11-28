@@ -619,7 +619,7 @@ if (isRedisKnnDegraded) {
   ```
 - **Alias Rollover Safety:** If `target_index` points to an alias that rolls over between coordinator rewrite and shard execution, each shard verifies `indexUuid` before slicing. On a UUID mismatch, the shard automatically falls back to scanning the globally sorted, deduplicated union of all returned hits so semantic results are never silently dropped.
 - **Query Cache Protection:** `RedisSliceQuery`'s `Weight#isCacheable` unconditionally returns `false` to prevent ephemeral per-query vector hit sets from evicting reusable filter bitsets in `IndicesQueryCache`.
-- **Local Performance Benchmark (ES Native KNN vs. `redis_knn` + Standalone Redis HNSW):** See [benchmark/README.md](benchmark/README.md) for the apples-to-apples benchmark harness, Docker setup, and usage instructions:
+- **Local Performance Benchmark (3-Node ES Native KNN vs. 3-Node ES + `redis_knn` + 3-Master Redis Cluster HNSW):** See [benchmark/README.md](benchmark/README.md) for the CPU-pinned Docker Compose benchmark harness and usage instructions:
   ```bash
   ./benchmark/run-benchmark.sh
   ```

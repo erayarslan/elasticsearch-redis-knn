@@ -1,29 +1,237 @@
+x-es-common: &es-common
+  build:
+    context: ..
+    dockerfile: benchmark/Dockerfile.elasticsearch
+    args:
+      ES_IMAGE: ${ES_IMAGE:-docker.elastic.co/elasticsearch/elasticsearch:9.2.1}
+      PLUGIN_ZIP: build/distributions/redis-knn-9.2.1.zip
+  image: redis-knn-bench-es:9.2.1
+  ulimits:
+    memlock:
+      soft: -1
+      hard: -1
+  cpus: "${CPUS_PER_NODE:-2}"
+  mem_limit: "${ES_MEM_LIMIT:-4g}"
+  environment: &es-env
+    cluster.name: redis-knn-bench
+    discovery.seed_hosts: es-node-1,es-node-2,es-node-3
+    cluster.initial_master_nodes: es-node-1,es-node-2,es-node-3
+    node.processors: "${CPUS_PER_NODE:-2}"
+    xpack.security.enabled: "false"
+    xpack.security.enrollment.enabled: "false"
+    xpack.ml.enabled: "false"
+    cluster.routing.allocation.disk.threshold_enabled: "false"
+    ES_JAVA_OPTS: "-Xms${ES_HEAP_SIZE:-2g} -Xmx${ES_HEAP_SIZE:-2g}"
+    redis_knn.cluster.enabled: "true"
+    redis_knn.nodes: "redis-1:6379,redis-2:6379,redis-3:6379"
+    redis_knn.channels_per_node: "${REDIS_CHANNELS_PER_NODE:-4}"
+    redis_knn.max_in_flight_per_channel: "256"
+    redis_knn.max_connections: "16"
+    redis_knn.timeout: "5s"
+    redis_knn.fallback_on_error: "false"
+    redis_knn.cluster.allow_partial_results: "false"
+  healthcheck:
+    test: ["CMD-SHELL", "curl -sf http://127.0.0.1:9200/_cluster/health >/dev/null || exit 1"]
+    interval: 2s
+    timeout: 5s
+    retries: 45
+  networks:
+    - bench-net
+
+x-redis-common: &redis-common
+  image: ${REDIS_IMAGE:-redis:8.4.0}
+  cpus: "${CPUS_PER_NODE:-2}"
+  mem_limit: "${REDIS_MEM_LIMIT:-2g}"
+  healthcheck:
+    test: ["CMD", "redis-cli", "PING"]
+    interval: 1s
+    timeout: 2s
+    retries: 20
+  networks:
+    - bench-net
+
 services:
-  redis-hnsw:
-    image: ${REDIS_IMAGE:-redis:8.4.0}
-    container_name: ${REDIS_CONTAINER_NAME:-redis-knn-bench}
+  # --- 3-Master Open-Source Redis Cluster (HNSW) ---
+  redis-1:
+    <<: *redis-common
+    container_name: redis-knn-bench-redis-1
+    cpuset: "${REDIS1_CPUSET:-6-7}"
+    ports:
+      - "127.0.0.1:${REDIS1_PORT:-16371}:6379"
     command:
       - redis-server
+      - --port
+      - "6379"
       - --save
       - ""
       - --appendonly
       - "no"
+      - --cluster-enabled
+      - "yes"
+      - --cluster-config-file
+      - /tmp/nodes.conf
+      - --cluster-node-timeout
+      - "5000"
+      - --cluster-preferred-endpoint-type
+      - hostname
+      - --cluster-announce-hostname
+      - redis-1
       - --io-threads
-      - "${REDIS_BENCH_CPUS:-4}"
+      - "${CPUS_PER_NODE:-2}"
       - --search-workers
-      - "${REDIS_BENCH_CPUS:-4}"
-      # Using 'g' (e.g. 4g) is valid for both Docker mem_limit (4 GiB) and Redis --maxmemory (4 GB),
-      # leaving ~280 MiB of container headroom for Redis process overhead.
+      - "${CPUS_PER_NODE:-2}"
+      # Using 'g' (e.g. 2g) is valid for both Docker mem_limit (2 GiB) and Redis --maxmemory (2 GB),
+      # leaving ~140 MiB of container headroom for Redis process overhead.
       - --maxmemory
-      - "${REDIS_BENCH_MEMORY:-4g}"
+      - "${REDIS_MEM_LIMIT:-2g}"
       - --maxmemory-policy
-      - "noeviction"
+      - noeviction
+
+  redis-2:
+    <<: *redis-common
+    container_name: redis-knn-bench-redis-2
+    cpuset: "${REDIS2_CPUSET:-8-9}"
     ports:
-      - "127.0.0.1:${REDIS_BENCH_PORT:-16379}:6379"
-    cpus: "${REDIS_BENCH_CPUS:-4}"
-    mem_limit: "${REDIS_BENCH_MEMORY:-4g}"
-    healthcheck:
-      test: ["CMD", "redis-cli", "PING"]
-      interval: 1s
-      timeout: 2s
-      retries: 15
+      - "127.0.0.1:${REDIS2_PORT:-16372}:6379"
+    command:
+      - redis-server
+      - --port
+      - "6379"
+      - --save
+      - ""
+      - --appendonly
+      - "no"
+      - --cluster-enabled
+      - "yes"
+      - --cluster-config-file
+      - /tmp/nodes.conf
+      - --cluster-node-timeout
+      - "5000"
+      - --cluster-preferred-endpoint-type
+      - hostname
+      - --cluster-announce-hostname
+      - redis-2
+      - --io-threads
+      - "${CPUS_PER_NODE:-2}"
+      - --search-workers
+      - "${CPUS_PER_NODE:-2}"
+      - --maxmemory
+      - "${REDIS_MEM_LIMIT:-2g}"
+      - --maxmemory-policy
+      - noeviction
+
+  redis-3:
+    <<: *redis-common
+    container_name: redis-knn-bench-redis-3
+    cpuset: "${REDIS3_CPUSET:-10-11}"
+    ports:
+      - "127.0.0.1:${REDIS3_PORT:-16373}:6379"
+    command:
+      - redis-server
+      - --port
+      - "6379"
+      - --save
+      - ""
+      - --appendonly
+      - "no"
+      - --cluster-enabled
+      - "yes"
+      - --cluster-config-file
+      - /tmp/nodes.conf
+      - --cluster-node-timeout
+      - "5000"
+      - --cluster-preferred-endpoint-type
+      - hostname
+      - --cluster-announce-hostname
+      - redis-3
+      - --io-threads
+      - "${CPUS_PER_NODE:-2}"
+      - --search-workers
+      - "${CPUS_PER_NODE:-2}"
+      - --maxmemory
+      - "${REDIS_MEM_LIMIT:-2g}"
+      - --maxmemory-policy
+      - noeviction
+
+  redis-cluster-init:
+    image: ${REDIS_IMAGE:-redis:8.4.0}
+    container_name: redis-knn-bench-redis-init
+    depends_on:
+      redis-1:
+        condition: service_healthy
+      redis-2:
+        condition: service_healthy
+      redis-3:
+        condition: service_healthy
+    networks:
+      - bench-net
+    restart: "no"
+    entrypoint:
+      - sh
+      - -ec
+      - |
+        if redis-cli -h redis-1 -p 6379 CLUSTER INFO | grep -q 'cluster_state:ok'; then
+          echo "Redis 3-master cluster already initialized."
+        else
+          echo "Initializing 3-master Redis Cluster (redis-1, redis-2, redis-3)..."
+          redis-cli --cluster create redis-1:6379 redis-2:6379 redis-3:6379 --cluster-replicas 0 --cluster-yes
+        fi
+        for i in 1 2 3; do
+          ready=0
+          for _ in $$(seq 1 30); do
+            if redis-cli -h redis-$$i -p 6379 CLUSTER INFO | grep -q 'cluster_state:ok'; then
+              ready=1
+              break
+            fi
+            sleep 0.5
+          done
+          if [ "$$ready" -ne 1 ]; then
+            echo "ERROR: redis-$$i did not reach cluster_state:ok" >&2
+            exit 1
+          fi
+        done
+        echo "Redis 3-master cluster is healthy."
+
+  # --- 3-Node Elasticsearch 9.2.1 Cluster (3 Shards, redis-knn Pre-Installed) ---
+  es-node-1:
+    <<: *es-common
+    container_name: redis-knn-bench-es-1
+    cpuset: "${ES1_CPUSET:-0-1}"
+    ports:
+      - "127.0.0.1:${ES1_PORT:-19201}:9200"
+    environment:
+      <<: *es-env
+      node.name: es-node-1
+    depends_on:
+      redis-cluster-init:
+        condition: service_completed_successfully
+
+  es-node-2:
+    <<: *es-common
+    container_name: redis-knn-bench-es-2
+    cpuset: "${ES2_CPUSET:-2-3}"
+    ports:
+      - "127.0.0.1:${ES2_PORT:-19202}:9200"
+    environment:
+      <<: *es-env
+      node.name: es-node-2
+    depends_on:
+      redis-cluster-init:
+        condition: service_completed_successfully
+
+  es-node-3:
+    <<: *es-common
+    container_name: redis-knn-bench-es-3
+    cpuset: "${ES3_CPUSET:-4-5}"
+    ports:
+      - "127.0.0.1:${ES3_PORT:-19203}:9200"
+    environment:
+      <<: *es-env
+      node.name: es-node-3
+    depends_on:
+      redis-cluster-init:
+        condition: service_completed_successfully
+
+networks:
+  bench-net:
+    driver: bridge

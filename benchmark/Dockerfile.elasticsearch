@@ -1,0 +1,7 @@
+ARG ES_IMAGE=docker.elastic.co/elasticsearch/elasticsearch:9.2.1
+FROM ${ES_IMAGE}
+
+ARG PLUGIN_ZIP=build/distributions/redis-knn-9.2.1.zip
+COPY --chown=elasticsearch:root ${PLUGIN_ZIP} /tmp/redis-knn.zip
+RUN bin/elasticsearch-plugin install --batch file:///tmp/redis-knn.zip \
+    && rm -f /tmp/redis-knn.zip
