@@ -26,12 +26,19 @@ import java.util.List;
  */
 public final class RedisKnnSettings {
 
-    public static final Setting<String> REDIS_HOST = Setting.simpleString(
-        "redis_knn.host",
-        "127.0.0.1",
-        Property.NodeScope,
-        Property.Dynamic
-    );
+    public static final Setting<String> REDIS_HOST = new Setting<>("redis_knn.host", "127.0.0.1", value -> {
+        if (value == null || value.isBlank()) {
+            throw new IllegalArgumentException("redis_knn.host must not be blank");
+        }
+        String trimmed = value.trim();
+        for (int i = 0; i < trimmed.length(); i++) {
+            char c = trimmed.charAt(i);
+            if (c <= 0x20 || c == 0x7f) {
+                throw new IllegalArgumentException("redis_knn.host must not contain whitespace or control characters");
+            }
+        }
+        return trimmed;
+    }, Property.NodeScope, Property.Dynamic);
 
     public static final Setting<Integer> REDIS_PORT = Setting.intSetting(
         "redis_knn.port",
@@ -56,9 +63,11 @@ public final class RedisKnnSettings {
 
     public static final Setting<SecureString> REDIS_PASSWORD = SecureSetting.secureString("redis_knn.password", null);
 
-    public static final Setting<TimeValue> REDIS_TIMEOUT = Setting.positiveTimeSetting(
+    public static final Setting<TimeValue> REDIS_TIMEOUT = Setting.timeSetting(
         "redis_knn.timeout",
         TimeValue.timeValueMillis(50),
+        TimeValue.timeValueMillis(1),
+        TimeValue.timeValueSeconds(60),
         Property.NodeScope,
         Property.Dynamic
     );
@@ -125,9 +134,11 @@ public final class RedisKnnSettings {
     /**
      * How long discovered Redis Cluster or Sentinel topology is cached before refreshing.
      */
-    public static final Setting<TimeValue> CLUSTER_TOPOLOGY_REFRESH_INTERVAL = Setting.positiveTimeSetting(
+    public static final Setting<TimeValue> CLUSTER_TOPOLOGY_REFRESH_INTERVAL = Setting.timeSetting(
         "redis_knn.cluster.topology_refresh_interval",
         TimeValue.timeValueSeconds(30),
+        TimeValue.timeValueMillis(100),
+        TimeValue.timeValueHours(24),
         Property.NodeScope,
         Property.Dynamic
     );

@@ -55,6 +55,7 @@ public class RedisKnnService extends AbstractLifecycleComponent {
         ) {
             this.client = new AsyncRedisKnnClient(
                 threadPool.executor(RedisKnnPlugin.EXECUTOR_NAME),
+                threadPool.getThreadContext(),
                 RedisKnnSettings.REDIS_HOST.get(settings),
                 RedisKnnSettings.REDIS_PORT.get(settings),
                 RedisKnnSettings.REDIS_NODES.get(settings),
@@ -84,14 +85,22 @@ public class RedisKnnService extends AbstractLifecycleComponent {
         clusterSettings.addSettingsUpdateConsumer(RedisKnnSettings.REDIS_NODES, client::updateNodes);
         clusterSettings.addSettingsUpdateConsumer(RedisKnnSettings.REDIS_TIMEOUT, client::updateTimeout);
         clusterSettings.addSettingsUpdateConsumer(RedisKnnSettings.FALLBACK_ON_ERROR, fallbackOnError::set);
-        clusterSettings.addSettingsUpdateConsumer(RedisKnnSettings.CLUSTER_ENABLED, client::updateClusterEnabled);
+        clusterSettings.addSettingsUpdateConsumer(
+            RedisKnnSettings.CLUSTER_ENABLED,
+            RedisKnnSettings.SENTINEL_ENABLED,
+            client::updateTopologyMode,
+            (cluster, sentinel) -> {
+                if (cluster && sentinel) {
+                    throw new IllegalArgumentException("redis_knn.cluster.enabled and redis_knn.sentinel.enabled cannot both be true");
+                }
+            }
+        );
         clusterSettings.addSettingsUpdateConsumer(
             RedisKnnSettings.CLUSTER_TOPOLOGY_REFRESH_INTERVAL,
             client::updateTopologyRefreshInterval
         );
         clusterSettings.addSettingsUpdateConsumer(RedisKnnSettings.CLUSTER_ALLOW_PARTIAL_RESULTS, client::updateAllowPartialResults);
         clusterSettings.addSettingsUpdateConsumer(RedisKnnSettings.CLUSTER_READ_FROM, client::updateReadFrom);
-        clusterSettings.addSettingsUpdateConsumer(RedisKnnSettings.SENTINEL_ENABLED, client::updateSentinelEnabled);
         clusterSettings.addSettingsUpdateConsumer(RedisKnnSettings.SENTINEL_MASTER, client::updateSentinelMaster);
         clusterSettings.addSettingsUpdateConsumer(RedisKnnSettings.SENTINEL_MASTERS, client::updateSentinelMasters);
         clusterSettings.addSettingsUpdateConsumer(RedisKnnSettings.SENTINEL_NODES, client::updateSentinelNodes);
@@ -184,8 +193,7 @@ public class RedisKnnService extends AbstractLifecycleComponent {
             SecureString sentinelUsername = RedisKnnSettings.SENTINEL_USERNAME.get(settingsToLoad);
             SecureString sentinelPassword = RedisKnnSettings.SENTINEL_PASSWORD.get(settingsToLoad)
         ) {
-            client.updateCredentials(username, password);
-            client.updateSentinelCredentials(sentinelUsername, sentinelPassword);
+            client.reloadCredentials(username, password, sentinelUsername, sentinelPassword);
         }
     }
 

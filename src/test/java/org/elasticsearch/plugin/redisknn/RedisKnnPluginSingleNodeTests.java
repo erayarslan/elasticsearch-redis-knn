@@ -263,6 +263,42 @@ public class RedisKnnPluginSingleNodeTests extends ESSingleNodeTestCase {
                 .setTransientSettings(Settings.builder().putNull("redis_knn.fallback_on_error"))
                 .get();
         }
+
+        // 6. Dynamic cluster settings validation: cluster.enabled + sentinel.enabled conflict rejected;
+        // atomic switch between modes succeeds cleanly in a single update!
+        expectThrows(
+            IllegalArgumentException.class,
+            () -> client().admin()
+                .cluster()
+                .prepareUpdateSettings(timeout, timeout)
+                .setTransientSettings(Settings.builder().put("redis_knn.cluster.enabled", true).put("redis_knn.sentinel.enabled", true))
+                .get()
+        );
+        try {
+            client().admin()
+                .cluster()
+                .prepareUpdateSettings(timeout, timeout)
+                .setTransientSettings(Settings.builder().put("redis_knn.cluster.enabled", true).put("redis_knn.sentinel.enabled", false))
+                .get();
+            // Atomic switch from Cluster -> Sentinel in one request must succeed!
+            client().admin()
+                .cluster()
+                .prepareUpdateSettings(timeout, timeout)
+                .setTransientSettings(Settings.builder().put("redis_knn.cluster.enabled", false).put("redis_knn.sentinel.enabled", true))
+                .get();
+            // Atomic switch back Sentinel -> Cluster must also succeed!
+            client().admin()
+                .cluster()
+                .prepareUpdateSettings(timeout, timeout)
+                .setTransientSettings(Settings.builder().put("redis_knn.cluster.enabled", true).put("redis_knn.sentinel.enabled", false))
+                .get();
+        } finally {
+            client().admin()
+                .cluster()
+                .prepareUpdateSettings(timeout, timeout)
+                .setTransientSettings(Settings.builder().putNull("redis_knn.cluster.enabled").putNull("redis_knn.sentinel.enabled"))
+                .get();
+        }
     }
 
     private SearchSourceBuilder parseSearchSource(String json) throws Exception {

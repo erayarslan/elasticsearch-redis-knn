@@ -23,6 +23,12 @@ public record RedisEndpoint(String host, int port) {
         if (host == null || host.isBlank()) {
             throw new IllegalArgumentException("Redis endpoint host must not be blank");
         }
+        for (int i = 0; i < host.length(); i++) {
+            char c = host.charAt(i);
+            if (c <= 0x20 || c == 0x7f) {
+                throw new IllegalArgumentException("Redis endpoint host must not contain whitespace or control characters");
+            }
+        }
         if (port < 1 || port > 65535) {
             throw new IllegalArgumentException("Redis endpoint port must be between 1 and 65535, got [" + port + "]");
         }
@@ -52,6 +58,9 @@ public record RedisEndpoint(String host, int port) {
                 throw new IllegalArgumentException("Invalid Redis endpoint [" + spec + "]; expected host:port");
             }
             host = trimmed.substring(0, colon);
+            if (host.indexOf(':') >= 0) {
+                throw new IllegalArgumentException("Invalid IPv6 Redis endpoint [" + spec + "]; bracket IPv6 host as [host]:port");
+            }
             portStr = trimmed.substring(colon + 1);
         }
         final int port;

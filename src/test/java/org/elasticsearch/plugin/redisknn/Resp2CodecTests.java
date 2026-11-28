@@ -322,6 +322,72 @@ public class Resp2CodecTests extends ESTestCase {
         expectThrows(IllegalArgumentException.class, () -> RedisEndpoint.parse("no-port"));
         expectThrows(IllegalArgumentException.class, () -> RedisEndpoint.parse("127.0.0.1:99999"));
         expectThrows(IllegalArgumentException.class, () -> RedisEndpoint.parse(":6379"));
+        expectThrows(IllegalArgumentException.class, () -> RedisEndpoint.parse("::1"));
+        expectThrows(IllegalArgumentException.class, () -> new RedisEndpoint("127.0.0.1 ", 6379));
+        expectThrows(IllegalArgumentException.class, () -> new RedisEndpoint("bad host", 6379));
+    }
+
+    public void testDecoderHardeningMalformedFramesAndEdgeCases() throws Exception {
+        // 1. Truncated even-length FT.SEARCH reply rejected
+        Resp2Codec.IncrementalDecoder dec = new Resp2Codec.IncrementalDecoder();
+        byte[] truncatedFt = "*2\r\n:1\r\n$5\r\ndoc:1\r\n".getBytes(StandardCharsets.UTF_8);
+        dec.append(truncatedFt, 0, truncatedFt.length);
+        Object decodedTrunc = dec.tryDecode();
+        expectThrows(
+            Resp2Codec.RedisProtocolException.class,
+            () -> Resp2Codec.parseFtSearchResponse(decodedTrunc, "ext_id", DistanceMetric.COSINE)
+        );
+
+        // 2. CLUSTER SLOTS port > Integer.MAX_VALUE throws RedisProtocolException (not ArithmeticException!)
+        String hugePortSlots = "*1\r\n*3\r\n:0\r\n:16383\r\n*2\r\n$9\r\n10.0.0.10\r\n:9999999999999\r\n";
+        dec.reset();
+        byte[] hugePortBytes = hugePortSlots.getBytes(StandardCharsets.UTF_8);
+        dec.append(hugePortBytes, 0, hugePortBytes.length);
+        Object hugePortDecoded = dec.tryDecode();
+        expectThrows(Resp2Codec.RedisProtocolException.class, () -> Resp2Codec.parseClusterSlotsResponse(hugePortDecoded, "10.0.0.1"));
+
+        // 3. IPv6 unspecified host "::" falls back to seed host, bracketed "[::1]" strips brackets
+        String ipv6Slots = "*2\r\n*3\r\n:0\r\n:8191\r\n*2\r\n$2\r\n::\r\n:7001\r\n*3\r\n:8192\r\n:16383\r\n*2\r\n$5\r\n[::1]\r\n:7002\r\n";
+        dec.reset();
+        byte[] ipv6Bytes = ipv6Slots.getBytes(StandardCharsets.UTF_8);
+        dec.append(ipv6Bytes, 0, ipv6Bytes.length);
+        List<ClusterShard> ipv6Shards = Resp2Codec.parseClusterSlotsResponse(dec.tryDecode(), "2001:db8::1");
+        assertThat(ipv6Shards.get(0).master(), equalTo(new RedisEndpoint("2001:db8::1", 7001)));
+        assertThat(ipv6Shards.get(1).master(), equalTo(new RedisEndpoint("::1", 7002)));
+
+        // 4. Empty array & null array decode cleanly
+        dec.reset();
+        byte[] emptyAndNull = "*0\r\n*-1\r\n".getBytes(StandardCharsets.UTF_8);
+        dec.append(emptyAndNull, 0, emptyAndNull.length);
+        assertThat(dec.tryDecode(), equalTo(List.of()));
+        assertThat(dec.tryDecode(), nullValue());
+
+        // 5. Deep nesting (> 16) throws RedisProtocolException
+        dec.reset();
+        StringBuilder deep = new StringBuilder();
+        for (int i = 0; i < 18; i++) {
+            deep.append("*1\r\n");
+        }
+        deep.append(":1\r\n");
+        byte[] deepBytes = deep.toString().getBytes(StandardCharsets.UTF_8);
+        dec.append(deepBytes, 0, deepBytes.length);
+        expectThrows(Resp2Codec.RedisProtocolException.class, dec::tryDecode);
+
+        // 6. Bad prefix & missing bulk CRLF rejected
+        dec.reset();
+        byte[] badPrefix = "!oops\r\n".getBytes(StandardCharsets.UTF_8);
+        dec.append(badPrefix, 0, badPrefix.length);
+        expectThrows(Resp2Codec.RedisProtocolException.class, dec::tryDecode);
+
+        dec.reset();
+        byte[] badBulk = "$3\r\nabcXX".getBytes(StandardCharsets.UTF_8);
+        dec.append(badBulk, 0, badBulk.length);
+        expectThrows(Resp2Codec.RedisProtocolException.class, dec::tryDecode);
+
+        // 7. DistanceMetric clamping for negative cosine rounding & IP overflow
+        assertThat(DistanceMetric.COSINE.distanceToScore(-0.0001f), equalTo(1.0f));
+        assertThat(DistanceMetric.DOT_PRODUCT.distanceToScore(-0.5f), equalTo(1.0f));
+        assertThat(DistanceMetric.IP.distanceToScore(-Float.MAX_VALUE), equalTo(Float.MAX_VALUE));
     }
 
     private static String str(byte[] b) {

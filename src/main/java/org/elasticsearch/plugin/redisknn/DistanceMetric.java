@@ -39,7 +39,10 @@ public enum DistanceMetric implements Writeable {
                 return 0.0f;
             }
             float score = 1.0f - (distance / 2.0f);
-            return Float.isFinite(score) && score > 0.0f ? score : 0.0f;
+            if (Float.isFinite(score) == false || score <= 0.0f) {
+                return 0.0f;
+            }
+            return Math.min(1.0f, score);
         }
     },
     L2("l2") {
@@ -61,10 +64,13 @@ public enum DistanceMetric implements Writeable {
             }
             float dot = 1.0f - distance;
             if (Float.isFinite(dot) == false) {
-                return 0.0f;
+                return distance < 0.0f ? Float.MAX_VALUE : 0.0f;
             }
             float score = VectorUtil.scaleMaxInnerProductScore(dot);
-            return Float.isFinite(score) && score > 0.0f ? score : 0.0f;
+            if (Float.isFinite(score)) {
+                return score > 0.0f ? score : 0.0f;
+            }
+            return dot > 0.0f ? Float.MAX_VALUE : 0.0f;
         }
     },
     DOT_PRODUCT("dot_product") {
@@ -74,7 +80,10 @@ public enum DistanceMetric implements Writeable {
                 return 0.0f;
             }
             float score = 1.0f - (distance / 2.0f);
-            return Float.isFinite(score) && score > 0.0f ? score : 0.0f;
+            if (Float.isFinite(score) == false || score <= 0.0f) {
+                return 0.0f;
+            }
+            return Math.min(1.0f, score);
         }
     };
 
@@ -104,7 +113,9 @@ public enum DistanceMetric implements Writeable {
             case "ip", "max_inner_product" -> IP;
             case "dot_product" -> DOT_PRODUCT;
             default -> throw new IllegalArgumentException(
-                "invalid distance_metric [" + value + "]; supported values are [cosine, l2, l2_norm, ip, max_inner_product, dot_product]"
+                "invalid distance_metric ["
+                    + value
+                    + "]; supported values are [cosine, l2, l2_norm, euclidean, ip, max_inner_product, dot_product]"
             );
         };
     }

@@ -11,6 +11,7 @@ package org.elasticsearch.plugin.redisknn;
 
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.common.settings.SecureString;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.logging.LogManager;
@@ -25,15 +26,19 @@ import java.nio.ByteBuffer;
 import java.nio.CharBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.Executor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -48,8 +53,7 @@ import java.util.concurrent.atomic.AtomicReference;
  *       and global top-k merge via {@link HitGatherer}.</li>
  *   <li>Redis Sentinel ({@code redis_knn.sentinel.enabled=true}): singleflight
  *       {@code SENTINEL GET-MASTER-ADDR-BY-NAME} / {@code SENTINEL REPLICAS} discovery with
- *       separate optional Sentinel credentials, healthy replica filtering, and automatic
- *       failover refresh.</li>
+ *       separate optional Sentinel credentials, healthy replica filtering, and failover refresh.</li>
  *   <li>Static multi-node scatter-gather ({@code redis_knn.nodes}).</li>
  *   <li>Single-node Redis ({@code redis_knn.host} / {@code redis_knn.port}).</li>
  * </ul>
@@ -58,17 +62,31 @@ public class AsyncRedisKnnClient implements Closeable {
 
     private static final Logger logger = LogManager.getLogger(AsyncRedisKnnClient.class);
 
+    private static final long MIN_ATTEMPT_TIMEOUT_NANOS = TimeUnit.MILLISECONDS.toNanos(10);
+    private static final long MIN_TOPOLOGY_REFRESH_COOLDOWN_NANOS = TimeUnit.MILLISECONDS.toNanos(500);
+
+    enum TopologyMode {
+        STATIC,
+        CLUSTER,
+        SENTINEL
+    }
+
     private final RedisEventLoop eventLoop;
     private final int maxConnectionsPerNode;
     private final int channelsPerNode;
     private final int maxInFlightPerChannel;
     private final AtomicBoolean closed = new AtomicBoolean(false);
     private final AtomicBoolean topologyRefreshRequested = new AtomicBoolean(false);
+    private final AtomicLong topologyGeneration = new AtomicLong(0L);
+    private final AtomicLong lastRefreshRequestNanos = new AtomicLong(0L);
     private final AtomicInteger roundRobinCounter = new AtomicInteger(0);
+    private final AtomicInteger seedRotationCounter = new AtomicInteger(0);
+    private final AtomicInteger sentinelRotationCounter = new AtomicInteger(0);
 
     private final Object discoveryLock = new Object();
     private boolean discoveryInFlight = false;
-    private final List<ActionListener<List<ClusterShard>>> discoveryWaiters = new ArrayList<>();
+    private long discoveryInFlightGen = -1L;
+    private final List<ActionListener<TopologySnapshot>> discoveryWaiters = new ArrayList<>();
 
     private volatile AuthCredentials dataCredentials;
     private volatile AuthCredentials sentinelCredentials;
@@ -78,12 +96,11 @@ public class AsyncRedisKnnClient implements Closeable {
     private volatile List<String> configuredNodeSpecs;
     private volatile List<RedisEndpoint> seedEndpoints;
     private volatile long timeoutNanos;
-    private volatile boolean clusterEnabled;
+    private volatile TopologyMode topologyMode;
     private volatile long topologyRefreshIntervalNanos;
     private volatile boolean allowPartialResults;
     private volatile RedisReadFrom readFrom;
 
-    private volatile boolean sentinelEnabled;
     private volatile String sentinelMaster;
     private volatile List<String> sentinelMasters;
     private volatile List<String> sentinelNodeSpecs;
@@ -107,6 +124,7 @@ public class AsyncRedisKnnClient implements Closeable {
     ) {
         this(
             executor,
+            null,
             host,
             port,
             List.of(),
@@ -147,6 +165,7 @@ public class AsyncRedisKnnClient implements Closeable {
     ) {
         this(
             executor,
+            null,
             host,
             port,
             nodeSpecs,
@@ -188,6 +207,7 @@ public class AsyncRedisKnnClient implements Closeable {
     ) {
         this(
             executor,
+            null,
             host,
             port,
             nodeSpecs,
@@ -235,6 +255,7 @@ public class AsyncRedisKnnClient implements Closeable {
     ) {
         this(
             executor,
+            null,
             host,
             port,
             nodeSpecs,
@@ -258,11 +279,62 @@ public class AsyncRedisKnnClient implements Closeable {
     }
 
     /**
-     * Full constructor supporting Redis Cluster, Redis Sentinel, static multi-node, and single-node
-     * deployments with explicit multiplexing stripe and pipeline backpressure configuration.
+     * Full constructor without explicit {@link ThreadContext} (convenience overload for unit tests).
      */
     public AsyncRedisKnnClient(
         Executor executor,
+        String host,
+        int port,
+        List<String> nodeSpecs,
+        @Nullable SecureString username,
+        @Nullable SecureString password,
+        TimeValue timeout,
+        int maxConnectionsPerNode,
+        int channelsPerNode,
+        int maxInFlightPerChannel,
+        boolean clusterEnabled,
+        TimeValue topologyRefreshInterval,
+        boolean allowPartialResults,
+        RedisReadFrom readFrom,
+        boolean sentinelEnabled,
+        @Nullable String sentinelMaster,
+        List<String> sentinelMasters,
+        List<String> sentinelNodeSpecs,
+        @Nullable SecureString sentinelUsername,
+        @Nullable SecureString sentinelPassword
+    ) {
+        this(
+            executor,
+            null,
+            host,
+            port,
+            nodeSpecs,
+            username,
+            password,
+            timeout,
+            maxConnectionsPerNode,
+            channelsPerNode,
+            maxInFlightPerChannel,
+            clusterEnabled,
+            topologyRefreshInterval,
+            allowPartialResults,
+            readFrom,
+            sentinelEnabled,
+            sentinelMaster,
+            sentinelMasters,
+            sentinelNodeSpecs,
+            sentinelUsername,
+            sentinelPassword
+        );
+    }
+
+    /**
+     * Full constructor supporting Redis Cluster, Redis Sentinel, static multi-node, and single-node
+     * deployments with explicit {@link ThreadContext}, multiplexing stripe, and backpressure configuration.
+     */
+    public AsyncRedisKnnClient(
+        Executor executor,
+        @Nullable ThreadContext threadContext,
         String host,
         int port,
         List<String> nodeSpecs,
@@ -293,9 +365,7 @@ public class AsyncRedisKnnClient implements Closeable {
         if (maxInFlightPerChannel < 1) {
             throw new IllegalArgumentException("maxInFlightPerChannel must be >= 1, got [" + maxInFlightPerChannel + "]");
         }
-        if (clusterEnabled && sentinelEnabled) {
-            throw new IllegalArgumentException("redis_knn.cluster.enabled and redis_knn.sentinel.enabled cannot both be true");
-        }
+        this.topologyMode = resolveTopologyMode(clusterEnabled, sentinelEnabled);
         this.maxConnectionsPerNode = maxConnectionsPerNode;
         this.channelsPerNode = Math.min(channelsPerNode, maxConnectionsPerNode);
         this.maxInFlightPerChannel = maxInFlightPerChannel;
@@ -304,7 +374,6 @@ public class AsyncRedisKnnClient implements Closeable {
         this.configuredNodeSpecs = nodeSpecs == null ? List.of() : List.copyOf(nodeSpecs);
         this.seedEndpoints = RedisKnnSettings.resolveConfiguredEndpoints(this.configuredNodeSpecs, this.singleHost, this.singlePort);
         this.timeoutNanos = Math.max(1L, Objects.requireNonNull(timeout, "timeout must not be null").nanos());
-        this.clusterEnabled = clusterEnabled;
         this.topologyRefreshIntervalNanos = Math.max(
             1L,
             Objects.requireNonNull(topologyRefreshInterval, "topologyRefreshInterval must not be null").nanos()
@@ -312,7 +381,6 @@ public class AsyncRedisKnnClient implements Closeable {
         this.allowPartialResults = allowPartialResults;
         this.readFrom = Objects.requireNonNull(readFrom, "readFrom must not be null");
 
-        this.sentinelEnabled = sentinelEnabled;
         this.sentinelMaster = sentinelMaster == null ? "" : sentinelMaster;
         this.sentinelMasters = sentinelMasters == null ? List.of() : List.copyOf(sentinelMasters);
         this.sentinelNodeSpecs = sentinelNodeSpecs == null ? List.of() : List.copyOf(sentinelNodeSpecs);
@@ -337,11 +405,67 @@ public class AsyncRedisKnnClient implements Closeable {
             RedisKnnSettings.SENTINEL_PASSWORD.getKey()
         );
 
-        this.eventLoop = new RedisEventLoop(executor, this.channelsPerNode, this.maxInFlightPerChannel, this::credentialsFor);
+        this.eventLoop = new RedisEventLoop(
+            executor,
+            threadContext,
+            this.channelsPerNode,
+            this.maxInFlightPerChannel,
+            this::credentialsFor
+        );
+    }
+
+    private static TopologyMode resolveTopologyMode(boolean clusterEnabled, boolean sentinelEnabled) {
+        if (clusterEnabled && sentinelEnabled) {
+            throw new IllegalArgumentException("redis_knn.cluster.enabled and redis_knn.sentinel.enabled cannot both be true");
+        }
+        if (clusterEnabled) {
+            return TopologyMode.CLUSTER;
+        }
+        if (sentinelEnabled) {
+            return TopologyMode.SENTINEL;
+        }
+        return TopologyMode.STATIC;
     }
 
     /**
-     * Atomically updates Redis data-node credentials (e.g. on keystore reload) and resets pooled data connections.
+     * Atomically validates and updates both data-node and Sentinel credentials (used during keystore reload).
+     * Neither credential set is mutated if either fails validation.
+     */
+    public void reloadCredentials(
+        @Nullable SecureString username,
+        @Nullable SecureString password,
+        @Nullable SecureString sentinelUsername,
+        @Nullable SecureString sentinelPassword
+    ) {
+        AuthCredentials nextData = buildCredentials(
+            username,
+            password,
+            RedisKnnSettings.REDIS_USERNAME.getKey(),
+            RedisKnnSettings.REDIS_PASSWORD.getKey()
+        );
+        AuthCredentials nextSentinel = buildCredentials(
+            sentinelUsername,
+            sentinelPassword,
+            RedisKnnSettings.SENTINEL_USERNAME.getKey(),
+            RedisKnnSettings.SENTINEL_PASSWORD.getKey()
+        );
+        boolean dataChanged = nextData.equals(this.dataCredentials) == false;
+        boolean sentinelChanged = nextSentinel.equals(this.sentinelCredentials) == false;
+        if (dataChanged) {
+            this.dataCredentials = nextData;
+            eventLoop.resetDataConnections("Redis credentials rotated");
+        }
+        if (sentinelChanged) {
+            this.sentinelCredentials = nextSentinel;
+            eventLoop.resetRoleConnections(ConnectionRole.SENTINEL, "Redis Sentinel credentials rotated");
+        }
+        if (dataChanged || sentinelChanged) {
+            invalidateTopology();
+        }
+    }
+
+    /**
+     * Atomically updates Redis data-node credentials and resets pooled data-plane connections.
      */
     public void updateCredentials(@Nullable SecureString username, @Nullable SecureString password) {
         AuthCredentials next = buildCredentials(
@@ -352,13 +476,13 @@ public class AsyncRedisKnnClient implements Closeable {
         );
         if (next.equals(this.dataCredentials) == false) {
             this.dataCredentials = next;
-            eventLoop.resetAllConnections("Redis credentials rotated");
+            eventLoop.resetDataConnections("Redis credentials rotated");
             invalidateTopology();
         }
     }
 
     /**
-     * Atomically updates Redis Sentinel credentials (e.g. on keystore reload) and resets pooled Sentinel connections.
+     * Atomically updates Redis Sentinel credentials and resets pooled Sentinel connections.
      */
     public void updateSentinelCredentials(@Nullable SecureString sentinelUsername, @Nullable SecureString sentinelPassword) {
         AuthCredentials next = buildCredentials(
@@ -401,23 +525,29 @@ public class AsyncRedisKnnClient implements Closeable {
         this.timeoutNanos = Math.max(1L, Objects.requireNonNull(newTimeout, "timeout must not be null").nanos());
     }
 
-    public void updateClusterEnabled(boolean enabled) {
-        if (enabled && this.sentinelEnabled) {
-            throw new IllegalArgumentException("redis_knn.cluster.enabled and redis_knn.sentinel.enabled cannot both be true");
+    /**
+     * Atomically updates cluster and Sentinel enablement together so transitions between
+     * Cluster and Sentinel modes succeed in a single dynamic cluster settings update.
+     */
+    public void updateTopologyMode(boolean clusterEnabled, boolean sentinelEnabled) {
+        TopologyMode nextMode = resolveTopologyMode(clusterEnabled, sentinelEnabled);
+        synchronized (discoveryLock) {
+            if (this.topologyMode != nextMode) {
+                this.topologyMode = nextMode;
+                invalidateTopology();
+            }
         }
-        if (this.clusterEnabled != enabled) {
-            this.clusterEnabled = enabled;
-            invalidateTopology();
+    }
+
+    public void updateClusterEnabled(boolean enabled) {
+        synchronized (discoveryLock) {
+            updateTopologyMode(enabled, this.topologyMode == TopologyMode.SENTINEL);
         }
     }
 
     public void updateSentinelEnabled(boolean enabled) {
-        if (enabled && this.clusterEnabled) {
-            throw new IllegalArgumentException("redis_knn.cluster.enabled and redis_knn.sentinel.enabled cannot both be true");
-        }
-        if (this.sentinelEnabled != enabled) {
-            this.sentinelEnabled = enabled;
-            invalidateTopology();
+        synchronized (discoveryLock) {
+            updateTopologyMode(this.topologyMode == TopologyMode.CLUSTER, enabled);
         }
     }
 
@@ -466,7 +596,7 @@ public class AsyncRedisKnnClient implements Closeable {
         Objects.requireNonNull(newReadFrom, "readFrom must not be null");
         RedisReadFrom prev = this.readFrom;
         this.readFrom = newReadFrom;
-        if (this.sentinelEnabled && prev == RedisReadFrom.MASTER && newReadFrom != RedisReadFrom.MASTER) {
+        if (this.topologyMode == TopologyMode.SENTINEL && prev == RedisReadFrom.MASTER && newReadFrom != RedisReadFrom.MASTER) {
             invalidateTopology();
         }
     }
@@ -480,10 +610,13 @@ public class AsyncRedisKnnClient implements Closeable {
             this.singlePort
         );
         invalidateTopology();
-        evictUnusedConnections(Set.of());
+        if (this.topologyMode == TopologyMode.STATIC) {
+            evictUnusedConnections(Set.of());
+        }
     }
 
     void invalidateTopology() {
+        this.topologyGeneration.incrementAndGet();
         this.cachedTopology = null;
         this.topologyRefreshRequested.set(true);
     }
@@ -537,95 +670,164 @@ public class AsyncRedisKnnClient implements Closeable {
         }
         final ByteBuffer commandBuffer = Resp2Codec.encodeFtSearchCommand(index, vectorField, vector, idField, k, redisFilter);
         final long deadlineNanos = System.nanoTime() + timeoutNanos;
+        final TopologyMode mode = this.topologyMode;
 
-        if (clusterEnabled == false && sentinelEnabled == false) {
+        if (mode == TopologyMode.STATIC) {
             List<RedisEndpoint> staticNodes = this.seedEndpoints;
             List<PoolKey> targets = new ArrayList<>(staticNodes.size());
             for (RedisEndpoint ep : staticNodes) {
                 targets.add(new PoolKey(ep, ConnectionRole.DATA_MASTER));
             }
-            scatterAndGather(new TargetSelection(targets, 0, null), commandBuffer, idField, k, metric, deadlineNanos, listener);
+            scatterAndGather(new TargetSelection(targets, 0, null), mode, commandBuffer, idField, k, metric, deadlineNanos, listener);
             return;
         }
 
-        final boolean isClusterMode = this.clusterEnabled;
-        resolveShardsAsync(isClusterMode, deadlineNanos, ActionListener.wrap(shards -> {
-            ConnectionRole replicaRole = isClusterMode ? ConnectionRole.DATA_REPLICA : ConnectionRole.SENTINEL_REPLICA;
-            TargetSelection selection = selectShardTargets(shards, this.readFrom, replicaRole);
-            scatterAndGather(selection, commandBuffer, idField, k, metric, deadlineNanos, listener);
-        }, listener::onFailure));
+        resolveShardsAsync(mode, deadlineNanos, listener.delegateFailure((l, snapshot) -> {
+            ConnectionRole replicaRole = mode == TopologyMode.CLUSTER ? ConnectionRole.DATA_REPLICA : ConnectionRole.SENTINEL_REPLICA;
+            TargetSelection selection = selectShardTargets(
+                snapshot.shards(),
+                this.readFrom,
+                replicaRole,
+                snapshot.failedDiscoveryCount(),
+                snapshot.discoveryError()
+            );
+            scatterAndGather(selection, mode, commandBuffer, idField, k, metric, deadlineNanos, l);
+        }));
     }
 
     /**
-     * Non-blocking singleflight topology resolution: when cache is warm, completes synchronously
-     * on the caller thread with zero thread hops; when cold/dirty, coalesces concurrent callers
-     * onto a single async discovery flight.
+     * Non-blocking singleflight topology resolution: when cache is warm and matches the current
+     * topology generation, completes synchronously outside the lock; when cold/dirty, coalesces
+     * concurrent callers onto a single async discovery flight.
      */
-    private void resolveShardsAsync(boolean isClusterMode, long deadlineNanos, ActionListener<List<ClusterShard>> listener) {
+    private void resolveShardsAsync(TopologyMode mode, long deadlineNanos, ActionListener<TopologySnapshot> listener) {
+        if (closed.get()) {
+            listener.onFailure(new IOException("Redis KNN client is closed"));
+            return;
+        }
         long now = System.nanoTime();
+        long currentGen = topologyGeneration.get();
         TopologySnapshot snapshot = cachedTopology;
-        if (snapshot != null && now < snapshot.expiresAtNanos() && topologyRefreshRequested.get() == false) {
-            listener.onResponse(snapshot.shards());
+        if (snapshot != null
+            && snapshot.generation() == currentGen
+            && snapshot.mode() == mode
+            && RedisEventLoop.isExpired(now, snapshot.expiresAtNanos()) == false
+            && topologyRefreshRequested.get() == false) {
+            listener.onResponse(snapshot);
             return;
         }
 
+        TopologySnapshot warmSnapshot = null;
         boolean startDiscovery = false;
+        long launchGen = -1L;
+        TopologySnapshot previousSnapshot = null;
+
         synchronized (discoveryLock) {
-            now = System.nanoTime();
-            snapshot = cachedTopology;
-            if (snapshot != null && now < snapshot.expiresAtNanos() && topologyRefreshRequested.get() == false) {
-                listener.onResponse(snapshot.shards());
+            if (closed.get()) {
+                listener.onFailure(new IOException("Redis KNN client is closed"));
                 return;
             }
-            discoveryWaiters.add(listener);
-            if (discoveryInFlight == false) {
-                discoveryInFlight = true;
-                startDiscovery = true;
+            now = System.nanoTime();
+            currentGen = topologyGeneration.get();
+            snapshot = cachedTopology;
+            if (snapshot != null
+                && snapshot.generation() == currentGen
+                && snapshot.mode() == mode
+                && RedisEventLoop.isExpired(now, snapshot.expiresAtNanos()) == false
+                && topologyRefreshRequested.get() == false) {
+                warmSnapshot = snapshot;
+            } else {
+                discoveryWaiters.add(listener);
+                if (discoveryInFlight == false || discoveryInFlightGen != currentGen) {
+                    discoveryInFlight = true;
+                    discoveryInFlightGen = currentGen;
+                    startDiscovery = true;
+                    launchGen = currentGen;
+                    previousSnapshot = (snapshot != null && snapshot.mode() == mode) ? snapshot : null;
+                }
             }
         }
 
-        if (startDiscovery) {
-            final TopologySnapshot previous = snapshot;
-            ActionListener<List<ClusterShard>> completion = ActionListener.wrap(discovered -> {
-                long expiresAt = System.nanoTime() + topologyRefreshIntervalNanos;
-                cachedTopology = new TopologySnapshot(discovered, expiresAt);
-                topologyRefreshRequested.set(false);
-                ConnectionRole replicaRole = isClusterMode ? ConnectionRole.DATA_REPLICA : ConnectionRole.SENTINEL_REPLICA;
-                evictUnusedConnections(collectActivePoolKeys(discovered, replicaRole));
-                completeDiscoveryWaiters(discovered, null);
-            }, err -> {
-                if (previous != null && previous.shards().isEmpty() == false) {
-                    logger.warn(
-                        "Failed to refresh Redis topology ({}); retaining previous [{}] shard(s)",
-                        err.getMessage(),
-                        previous.shards().size()
-                    );
-                    completeDiscoveryWaiters(previous.shards(), null);
-                } else {
-                    completeDiscoveryWaiters(null, err);
-                }
-            });
+        // Invoke outside discoveryLock to prevent lock-inversion or re-entrant deadlock.
+        if (warmSnapshot != null) {
+            listener.onResponse(warmSnapshot);
+            return;
+        }
 
-            if (isClusterMode) {
-                discoverClusterShardsAsync(previous, deadlineNanos, completion);
-            } else {
-                discoverSentinelShardsAsync(deadlineNanos, completion);
+        if (startDiscovery) {
+            final long expectedGen = launchGen;
+            final TopologySnapshot previous = previousSnapshot;
+            ActionListener<DiscoveryResult> completion = new ActionListener<>() {
+                @Override
+                public void onResponse(DiscoveryResult discovered) {
+                    long expiresAt = System.nanoTime() + topologyRefreshIntervalNanos;
+                    TopologySnapshot fresh = new TopologySnapshot(
+                        discovered.shards(),
+                        expiresAt,
+                        expectedGen,
+                        mode,
+                        discovered.failedDiscoveryCount(),
+                        discovered.firstError()
+                    );
+                    if (closed.get() == false && topologyGeneration.get() == expectedGen) {
+                        cachedTopology = fresh;
+                        topologyRefreshRequested.set(false);
+                        ConnectionRole replicaRole = mode == TopologyMode.CLUSTER
+                            ? ConnectionRole.DATA_REPLICA
+                            : ConnectionRole.SENTINEL_REPLICA;
+                        evictUnusedConnections(collectActivePoolKeys(discovered.shards(), replicaRole, mode));
+                    }
+                    completeDiscoveryWaiters(expectedGen, fresh, null);
+                }
+
+                @Override
+                public void onFailure(Exception err) {
+                    if (closed.get() == false
+                        && topologyGeneration.get() == expectedGen
+                        && previous != null
+                        && previous.shards().isEmpty() == false) {
+                        logger.warn(
+                            "Failed to refresh Redis topology ({}); retaining previous [{}] shard(s)",
+                            err.getMessage(),
+                            previous.shards().size()
+                        );
+                        completeDiscoveryWaiters(expectedGen, previous, null);
+                    } else {
+                        completeDiscoveryWaiters(expectedGen, null, err);
+                    }
+                }
+            };
+
+            try {
+                if (mode == TopologyMode.CLUSTER) {
+                    discoverClusterShardsAsync(previous, deadlineNanos, completion);
+                } else {
+                    discoverSentinelShardsAsync(deadlineNanos, completion);
+                }
+            } catch (Exception e) {
+                completion.onFailure(e);
             }
         }
     }
 
-    private void completeDiscoveryWaiters(@Nullable List<ClusterShard> shards, @Nullable Exception error) {
-        List<ActionListener<List<ClusterShard>>> waiters;
+    private void completeDiscoveryWaiters(long completedGen, @Nullable TopologySnapshot snapshot, @Nullable Exception error) {
+        List<ActionListener<TopologySnapshot>> waiters;
         synchronized (discoveryLock) {
-            discoveryInFlight = false;
+            if (completedGen < 0L || discoveryInFlightGen == completedGen) {
+                discoveryInFlight = false;
+            }
             waiters = new ArrayList<>(discoveryWaiters);
             discoveryWaiters.clear();
         }
-        for (ActionListener<List<ClusterShard>> waiter : waiters) {
-            if (error != null) {
-                waiter.onFailure(error);
-            } else {
-                waiter.onResponse(shards);
+        for (ActionListener<TopologySnapshot> waiter : waiters) {
+            try {
+                if (error != null) {
+                    waiter.onFailure(error);
+                } else {
+                    waiter.onResponse(snapshot);
+                }
+            } catch (Exception e) {
+                logger.warn("Unexpected exception completing Redis topology discovery waiter", e);
             }
         }
     }
@@ -633,7 +835,7 @@ public class AsyncRedisKnnClient implements Closeable {
     private void discoverClusterShardsAsync(
         @Nullable TopologySnapshot previous,
         long deadlineNanos,
-        ActionListener<List<ClusterShard>> listener
+        ActionListener<DiscoveryResult> listener
     ) {
         LinkedHashSet<RedisEndpoint> candidateSet = new LinkedHashSet<>(seedEndpoints);
         if (previous != null) {
@@ -647,43 +849,62 @@ public class AsyncRedisKnnClient implements Closeable {
             listener.onFailure(new IOException("No Redis Cluster seed endpoints configured"));
             return;
         }
-        tryClusterSeed(candidates, 0, Resp2Codec.encodeClusterSlotsCommand(), deadlineNanos, null, listener);
+        int startOffset = Math.floorMod(seedRotationCounter.get(), candidates.size());
+        tryClusterSeed(candidates, startOffset, 0, Resp2Codec.encodeClusterSlotsCommand(), deadlineNanos, null, listener);
     }
 
     private void tryClusterSeed(
         List<RedisEndpoint> candidates,
-        int index,
+        int startOffset,
+        int attemptIndex,
         ByteBuffer clusterSlotsCmd,
-        long deadlineNanos,
+        long overallDeadlineNanos,
         @Nullable Exception lastError,
-        ActionListener<List<ClusterShard>> listener
+        ActionListener<DiscoveryResult> listener
     ) {
-        if (index >= candidates.size()) {
+        int totalCandidates = candidates.size();
+        if (attemptIndex >= totalCandidates) {
             listener.onFailure(lastError != null ? lastError : new IOException("Failed to discover Redis Cluster shards"));
             return;
         }
-        if (System.nanoTime() >= deadlineNanos) {
+        long now = System.nanoTime();
+        if (RedisEventLoop.isExpired(now, overallDeadlineNanos)) {
             listener.onFailure(lastError != null ? lastError : new TimeoutException("Timed out discovering Redis Cluster topology"));
             return;
         }
-        RedisEndpoint candidate = candidates.get(index);
+        int remainingCandidates = totalCandidates - attemptIndex;
+        long attemptDeadlineNanos = computeAttemptDeadline(now, overallDeadlineNanos, remainingCandidates);
+        RedisEndpoint candidate = candidates.get((startOffset + attemptIndex) % totalCandidates);
+
         eventLoop.send(
             new PoolKey(candidate, ConnectionRole.DATA_MASTER),
             clusterSlotsCmd.duplicate(),
-            deadlineNanos,
-            ActionListener.wrap(reply -> {
-                try {
-                    List<ClusterShard> shards = Resp2Codec.parseClusterSlotsResponse(reply, candidate.host());
+            attemptDeadlineNanos,
+            new ActionListener<>() {
+                @Override
+                public void onResponse(Object reply) {
+                    List<ClusterShard> shards;
+                    try {
+                        shards = Resp2Codec.parseClusterSlotsResponse(reply, candidate.host());
+                    } catch (Exception e) {
+                        seedRotationCounter.incrementAndGet();
+                        tryClusterSeed(candidates, startOffset, attemptIndex + 1, clusterSlotsCmd, overallDeadlineNanos, e, listener);
+                        return;
+                    }
                     logger.debug("Discovered [{}] Redis Cluster shard(s) via seed [{}]: {}", shards.size(), candidate, shards);
-                    listener.onResponse(shards);
-                } catch (Resp2Codec.RedisProtocolException e) {
-                    tryClusterSeed(candidates, index + 1, clusterSlotsCmd, deadlineNanos, e, listener);
+                    listener.onResponse(new DiscoveryResult(shards, 0, null));
                 }
-            }, err -> tryClusterSeed(candidates, index + 1, clusterSlotsCmd, deadlineNanos, err, listener))
+
+                @Override
+                public void onFailure(Exception err) {
+                    seedRotationCounter.incrementAndGet();
+                    tryClusterSeed(candidates, startOffset, attemptIndex + 1, clusterSlotsCmd, overallDeadlineNanos, err, listener);
+                }
+            }
         );
     }
 
-    private void discoverSentinelShardsAsync(long deadlineNanos, ActionListener<List<ClusterShard>> listener) {
+    private void discoverSentinelShardsAsync(long deadlineNanos, ActionListener<DiscoveryResult> listener) {
         List<String> masterNames = this.resolvedSentinelMasterNames;
         if (masterNames.isEmpty()) {
             listener.onFailure(
@@ -704,17 +925,24 @@ public class AsyncRedisKnnClient implements Closeable {
         ClusterShard[] resolvedSlots = new ClusterShard[totalMasters];
         AtomicReference<Exception> firstError = new AtomicReference<>();
         AtomicInteger remaining = new AtomicInteger(totalMasters);
+        int startOffset = Math.floorMod(sentinelRotationCounter.get(), sentinels.size());
 
         for (int i = 0; i < totalMasters; i++) {
             final int slotIdx = i;
             String masterName = masterNames.get(i);
-            resolveSingleSentinelMaster(masterName, sentinels, 0, fetchReplicas, deadlineNanos, null, ActionListener.wrap(shard -> {
-                resolvedSlots[slotIdx] = shard;
-                finishSentinelSlot(resolvedSlots, firstError, remaining, listener);
-            }, err -> {
-                firstError.compareAndSet(null, err);
-                finishSentinelSlot(resolvedSlots, firstError, remaining, listener);
-            }));
+            resolveSingleSentinelMaster(masterName, sentinels, startOffset, 0, fetchReplicas, deadlineNanos, null, new ActionListener<>() {
+                @Override
+                public void onResponse(ClusterShard shard) {
+                    resolvedSlots[slotIdx] = shard;
+                    finishSentinelSlot(resolvedSlots, firstError, remaining, listener);
+                }
+
+                @Override
+                public void onFailure(Exception err) {
+                    firstError.compareAndSet(null, err);
+                    finishSentinelSlot(resolvedSlots, firstError, remaining, listener);
+                }
+            });
         }
     }
 
@@ -722,19 +950,22 @@ public class AsyncRedisKnnClient implements Closeable {
         ClusterShard[] resolvedSlots,
         AtomicReference<Exception> firstError,
         AtomicInteger remaining,
-        ActionListener<List<ClusterShard>> listener
+        ActionListener<DiscoveryResult> listener
     ) {
         if (remaining.decrementAndGet() != 0) {
             return;
         }
         List<ClusterShard> resolved = new ArrayList<>(resolvedSlots.length);
+        int failedCount = 0;
         for (ClusterShard shard : resolvedSlots) {
             if (shard != null) {
                 resolved.add(shard);
+            } else {
+                failedCount++;
             }
         }
-        if (resolved.isEmpty() == false && (resolved.size() == resolvedSlots.length || allowPartialResults)) {
-            listener.onResponse(List.copyOf(resolved));
+        if (resolved.isEmpty() == false && (failedCount == 0 || allowPartialResults)) {
+            listener.onResponse(new DiscoveryResult(List.copyOf(resolved), failedCount, firstError.get()));
         } else {
             Exception err = firstError.get();
             listener.onFailure(err != null ? err : new IOException("Failed to resolve Redis master(s) via Sentinel"));
@@ -744,56 +975,119 @@ public class AsyncRedisKnnClient implements Closeable {
     private void resolveSingleSentinelMaster(
         String masterName,
         List<RedisEndpoint> sentinels,
-        int sentinelIndex,
+        int startOffset,
+        int attemptIndex,
         boolean fetchReplicas,
-        long deadlineNanos,
+        long overallDeadlineNanos,
         @Nullable Exception lastError,
         ActionListener<ClusterShard> listener
     ) {
-        if (sentinelIndex >= sentinels.size()) {
+        int totalSentinels = sentinels.size();
+        if (attemptIndex >= totalSentinels) {
             listener.onFailure(lastError != null ? lastError : new IOException("Failed to resolve Sentinel master [" + masterName + "]"));
             return;
         }
-        if (System.nanoTime() >= deadlineNanos) {
+        long now = System.nanoTime();
+        if (RedisEventLoop.isExpired(now, overallDeadlineNanos)) {
             listener.onFailure(
                 lastError != null ? lastError : new TimeoutException("Timed out resolving Sentinel master [" + masterName + "]")
             );
             return;
         }
-        RedisEndpoint sentinel = sentinels.get(sentinelIndex);
+        int remainingSentinels = totalSentinels - attemptIndex;
+        long attemptDeadlineNanos = computeAttemptDeadline(now, overallDeadlineNanos, remainingSentinels);
+        RedisEndpoint sentinel = sentinels.get((startOffset + attemptIndex) % totalSentinels);
         PoolKey sentinelKey = new PoolKey(sentinel, ConnectionRole.SENTINEL);
         ByteBuffer masterCmd = Resp2Codec.encodeSentinelGetMasterAddrByNameCommand(masterName);
 
-        eventLoop.send(sentinelKey, masterCmd, deadlineNanos, ActionListener.wrap(reply -> {
-            final RedisEndpoint masterEp;
-            try {
-                masterEp = Resp2Codec.parseSentinelMasterAddrResponse(reply, sentinel.host());
-            } catch (Resp2Codec.RedisProtocolException e) {
-                resolveSingleSentinelMaster(masterName, sentinels, sentinelIndex + 1, fetchReplicas, deadlineNanos, e, listener);
-                return;
-            }
-            if (fetchReplicas == false || System.nanoTime() >= deadlineNanos) {
-                listener.onResponse(new ClusterShard(masterEp, List.of()));
-                return;
-            }
-            ByteBuffer replicasCmd = Resp2Codec.encodeSentinelReplicasCommand(masterName);
-            eventLoop.send(sentinelKey, replicasCmd, deadlineNanos, ActionListener.wrap(repReply -> {
-                List<RedisEndpoint> replicas = List.of();
+        eventLoop.send(sentinelKey, masterCmd, attemptDeadlineNanos, new ActionListener<>() {
+            @Override
+            public void onResponse(Object reply) {
+                final RedisEndpoint masterEp;
                 try {
-                    replicas = Resp2Codec.parseSentinelReplicasResponse(repReply, sentinel.host());
-                } catch (Resp2Codec.RedisProtocolException e) {
-                    logger.debug("Failed to parse SENTINEL REPLICAS for master [{}] from [{}]: {}", masterName, sentinel, e.getMessage());
+                    masterEp = Resp2Codec.parseSentinelMasterAddrResponse(reply, sentinel.host());
+                } catch (Exception e) {
+                    sentinelRotationCounter.incrementAndGet();
+                    resolveSingleSentinelMaster(
+                        masterName,
+                        sentinels,
+                        startOffset,
+                        attemptIndex + 1,
+                        fetchReplicas,
+                        overallDeadlineNanos,
+                        e,
+                        listener
+                    );
+                    return;
                 }
-                listener.onResponse(new ClusterShard(masterEp, replicas));
-            }, repErr -> {
-                logger.debug("SENTINEL REPLICAS failed for master [{}] on [{}]: {}", masterName, sentinel, repErr.getMessage());
-                listener.onResponse(new ClusterShard(masterEp, List.of()));
-            }));
-        }, err -> resolveSingleSentinelMaster(masterName, sentinels, sentinelIndex + 1, fetchReplicas, deadlineNanos, err, listener)));
+                if (fetchReplicas == false || RedisEventLoop.isExpired(System.nanoTime(), overallDeadlineNanos)) {
+                    listener.onResponse(new ClusterShard(masterEp, List.of()));
+                    return;
+                }
+                ByteBuffer replicasCmd = Resp2Codec.encodeSentinelReplicasCommand(masterName);
+                eventLoop.send(sentinelKey, replicasCmd, overallDeadlineNanos, new ActionListener<>() {
+                    @Override
+                    public void onResponse(Object repReply) {
+                        List<RedisEndpoint> replicas = List.of();
+                        try {
+                            List<RedisEndpoint> parsed = Resp2Codec.parseSentinelReplicasResponse(repReply, sentinel.host());
+                            if (parsed.isEmpty() == false) {
+                                List<RedisEndpoint> filtered = new ArrayList<>(parsed.size());
+                                for (RedisEndpoint ep : parsed) {
+                                    if (ep.equals(masterEp) == false) {
+                                        filtered.add(ep);
+                                    }
+                                }
+                                replicas = List.copyOf(filtered);
+                            }
+                        } catch (Exception e) {
+                            logger.debug(
+                                "Failed to parse SENTINEL REPLICAS for master [{}] from [{}]: {}",
+                                masterName,
+                                sentinel,
+                                e.getMessage()
+                            );
+                        }
+                        listener.onResponse(new ClusterShard(masterEp, replicas));
+                    }
+
+                    @Override
+                    public void onFailure(Exception repErr) {
+                        logger.debug("SENTINEL REPLICAS failed for master [{}] on [{}]: {}", masterName, sentinel, repErr.getMessage());
+                        listener.onResponse(new ClusterShard(masterEp, List.of()));
+                    }
+                });
+            }
+
+            @Override
+            public void onFailure(Exception err) {
+                sentinelRotationCounter.incrementAndGet();
+                resolveSingleSentinelMaster(
+                    masterName,
+                    sentinels,
+                    startOffset,
+                    attemptIndex + 1,
+                    fetchReplicas,
+                    overallDeadlineNanos,
+                    err,
+                    listener
+                );
+            }
+        });
+    }
+
+    private static long computeAttemptDeadline(long nowNanos, long overallDeadlineNanos, int remainingAttempts) {
+        long remainingNanos = overallDeadlineNanos - nowNanos;
+        if (remainingAttempts <= 1 || remainingNanos <= MIN_ATTEMPT_TIMEOUT_NANOS) {
+            return overallDeadlineNanos;
+        }
+        long budgeted = Math.max(MIN_ATTEMPT_TIMEOUT_NANOS, remainingNanos / remainingAttempts);
+        return nowNanos + Math.min(remainingNanos, budgeted);
     }
 
     private void scatterAndGather(
         TargetSelection selection,
+        TopologyMode mode,
         ByteBuffer commandBuffer,
         String idField,
         int k,
@@ -813,8 +1107,9 @@ public class AsyncRedisKnnClient implements Closeable {
         final int numTargets = targets.size();
         final RedisHitList[] shardHits = new RedisHitList[numTargets];
         final AtomicInteger remaining = new AtomicInteger(numTargets);
-        final AtomicInteger failures = new AtomicInteger(selection.missingReplicaCount());
+        final AtomicInteger failures = new AtomicInteger(selection.preExistingFailureCount());
         final AtomicReference<Exception> firstError = new AtomicReference<>(selection.missingReplicaError());
+        final AtomicBoolean sawTopologyTriggerError = new AtomicBoolean(isTopologyTriggeringError(selection.missingReplicaError()));
 
         for (int i = 0; i < numTargets; i++) {
             final int idx = i;
@@ -824,17 +1119,24 @@ public class AsyncRedisKnnClient implements Closeable {
                 public void onResponse(Object reply) {
                     try {
                         shardHits[idx] = Resp2Codec.parseFtSearchResponse(reply, idField, metric);
-                    } catch (Resp2Codec.RedisProtocolException e) {
+                    } catch (Exception e) {
                         failures.incrementAndGet();
                         firstError.compareAndSet(null, e);
+                        if (isTopologyTriggeringError(e)) {
+                            sawTopologyTriggerError.set(true);
+                        }
+                    } finally {
+                        onShardDone();
                     }
-                    onShardDone();
                 }
 
                 @Override
                 public void onFailure(Exception e) {
                     failures.incrementAndGet();
                     firstError.compareAndSet(null, e);
+                    if (isTopologyTriggeringError(e)) {
+                        sawTopologyTriggerError.set(true);
+                    }
                     onShardDone();
                 }
 
@@ -842,7 +1144,16 @@ public class AsyncRedisKnnClient implements Closeable {
                     if (remaining.decrementAndGet() != 0) {
                         return;
                     }
-                    finalizeGather(shardHits, failures.get(), selection.missingReplicaCount(), firstError.get(), k, listener);
+                    finalizeGather(
+                        shardHits,
+                        failures.get(),
+                        selection.preExistingFailureCount(),
+                        firstError.get(),
+                        sawTopologyTriggerError.get(),
+                        mode,
+                        k,
+                        listener
+                    );
                 }
             });
         }
@@ -851,14 +1162,17 @@ public class AsyncRedisKnnClient implements Closeable {
     private void finalizeGather(
         RedisHitList[] shardHits,
         int failureCount,
-        int missingReplicaCount,
+        int preExistingFailureCount,
         @Nullable Exception firstError,
+        boolean sawTopologyTriggerError,
+        TopologyMode mode,
         int k,
         ActionListener<RedisHitList> listener
     ) {
+        final RedisHitList gathered;
         try {
-            if (failureCount > 0 && (clusterEnabled || sentinelEnabled)) {
-                topologyRefreshRequested.set(true);
+            if (failureCount > 0 && sawTopologyTriggerError && mode != TopologyMode.STATIC) {
+                requestTopologyRefreshWithCooldown();
             }
 
             List<RedisHitList> successfulHits = new ArrayList<>(shardHits.length);
@@ -874,7 +1188,7 @@ public class AsyncRedisKnnClient implements Closeable {
                     listener.onFailure(firstError != null ? firstError : new IOException("All Redis KNN shard requests failed"));
                     return;
                 }
-                int totalShards = shardHits.length + missingReplicaCount;
+                int totalShards = shardHits.length + preExistingFailureCount;
                 String errSummary = firstError != null ? firstError.getMessage() : "unknown";
                 partialFailureMessage = "partial Redis KNN results: "
                     + failureCount
@@ -893,18 +1207,59 @@ public class AsyncRedisKnnClient implements Closeable {
                 );
             }
 
-            RedisHitList gathered = HitGatherer.gatherTopK(successfulHits, k).withPartialFailureMessage(partialFailureMessage);
-            listener.onResponse(gathered);
+            gathered = HitGatherer.gatherTopK(successfulHits, k).withPartialFailureMessage(partialFailureMessage);
         } catch (Exception e) {
             listener.onFailure(e);
+            return;
+        }
+        // Complete listener OUTSIDE try/catch so downstream exceptions never cause double completion.
+        listener.onResponse(gathered);
+    }
+
+    private void requestTopologyRefreshWithCooldown() {
+        long now = System.nanoTime();
+        long prev = lastRefreshRequestNanos.get();
+        if (prev == 0L || (now - prev) >= MIN_TOPOLOGY_REFRESH_COOLDOWN_NANOS) {
+            if (lastRefreshRequestNanos.compareAndSet(prev, now)) {
+                topologyRefreshRequested.set(true);
+            }
         }
     }
 
-    private TargetSelection selectShardTargets(List<ClusterShard> shards, RedisReadFrom policy, ConnectionRole replicaRole) {
+    static boolean isTopologyTriggeringError(@Nullable Exception e) {
+        if (e == null) {
+            return false;
+        }
+        if (e instanceof TimeoutException) {
+            return true;
+        }
+        if (e instanceof Resp2Codec.RedisProtocolException) {
+            String msg = e.getMessage();
+            if (msg == null) {
+                return false;
+            }
+            String upper = msg.toUpperCase(Locale.ROOT);
+            return upper.contains("MOVED ")
+                || upper.contains("ASK ")
+                || upper.contains("CLUSTERDOWN")
+                || upper.contains("LOADING")
+                || upper.contains("READONLY")
+                || upper.contains("TRYAGAIN");
+        }
+        return e instanceof IOException;
+    }
+
+    private TargetSelection selectShardTargets(
+        List<ClusterShard> shards,
+        RedisReadFrom policy,
+        ConnectionRole replicaRole,
+        int failedDiscoveryCount,
+        @Nullable Exception discoveryError
+    ) {
         int ticket = Math.floorMod(roundRobinCounter.getAndIncrement(), Integer.MAX_VALUE);
         List<PoolKey> targets = new ArrayList<>(shards.size());
-        int missingReplicas = 0;
-        Exception missingReplicaError = null;
+        int preExistingFailures = failedDiscoveryCount;
+        Exception preExistingError = discoveryError;
 
         for (int i = 0; i < shards.size(); i++) {
             ClusterShard shard = shards.get(i);
@@ -934,9 +1289,9 @@ public class AsyncRedisKnnClient implements Closeable {
                         RedisEndpoint chosen = replicas.get(Math.floorMod(shardSeed, replicas.size()));
                         targets.add(new PoolKey(chosen, replicaRole));
                     } else {
-                        missingReplicas++;
-                        if (missingReplicaError == null) {
-                            missingReplicaError = new IOException(
+                        preExistingFailures++;
+                        if (preExistingError == null) {
+                            preExistingError = new IOException(
                                 "No replica available for Redis shard mastered by [" + shard.master() + "] with read_from=replica_only"
                             );
                         }
@@ -944,10 +1299,10 @@ public class AsyncRedisKnnClient implements Closeable {
                 }
             }
         }
-        return new TargetSelection(targets, missingReplicas, missingReplicaError);
+        return new TargetSelection(targets, preExistingFailures, preExistingError);
     }
 
-    private Set<PoolKey> collectActivePoolKeys(List<ClusterShard> shards, ConnectionRole replicaRole) {
+    private Set<PoolKey> collectActivePoolKeys(List<ClusterShard> shards, ConnectionRole replicaRole, TopologyMode mode) {
         Set<PoolKey> active = new HashSet<>();
         for (ClusterShard shard : shards) {
             active.add(new PoolKey(shard.master(), ConnectionRole.DATA_MASTER));
@@ -955,7 +1310,7 @@ public class AsyncRedisKnnClient implements Closeable {
                 active.add(new PoolKey(replica, replicaRole));
             }
         }
-        if (sentinelEnabled) {
+        if (mode == TopologyMode.SENTINEL) {
             for (RedisEndpoint sentinel : sentinelEndpoints) {
                 active.add(new PoolKey(sentinel, ConnectionRole.SENTINEL));
             }
@@ -968,7 +1323,7 @@ public class AsyncRedisKnnClient implements Closeable {
         for (RedisEndpoint seed : seedEndpoints) {
             keep.add(new PoolKey(seed, ConnectionRole.DATA_MASTER));
         }
-        if (sentinelEnabled) {
+        if (this.topologyMode == TopologyMode.SENTINEL) {
             for (RedisEndpoint sentinel : sentinelEndpoints) {
                 keep.add(new PoolKey(sentinel, ConnectionRole.SENTINEL));
             }
@@ -983,10 +1338,16 @@ public class AsyncRedisKnnClient implements Closeable {
     @Override
     public void close() {
         if (closed.compareAndSet(false, true)) {
-            completeDiscoveryWaiters(null, new IOException("Redis KNN client is closed"));
+            this.topologyGeneration.incrementAndGet();
+            this.cachedTopology = null;
+            completeDiscoveryWaiters(-1L, null, new IOException("Redis KNN client is closed"));
             eventLoop.close();
+            AuthCredentials prevData = this.dataCredentials;
+            AuthCredentials prevSentinel = this.sentinelCredentials;
             this.dataCredentials = AuthCredentials.NONE;
             this.sentinelCredentials = AuthCredentials.NONE;
+            prevData.clear();
+            prevSentinel.clear();
         }
     }
 
@@ -1000,6 +1361,7 @@ public class AsyncRedisKnnClient implements Closeable {
         byte[] passBytes = toUtf8Bytes(password);
         if (passBytes == null || passBytes.length == 0) {
             if (userBytes != null && userBytes.length > 0) {
+                Arrays.fill(userBytes, (byte) 0);
                 throw new IllegalArgumentException("[" + usernameSettingKey + "] cannot be set without [" + passwordSettingKey + "]");
             }
             return AuthCredentials.NONE;
@@ -1014,10 +1376,22 @@ public class AsyncRedisKnnClient implements Closeable {
         ByteBuffer encoded = StandardCharsets.UTF_8.encode(CharBuffer.wrap(secret.getChars()));
         byte[] bytes = new byte[encoded.remaining()];
         encoded.get(bytes);
+        if (encoded.hasArray()) {
+            Arrays.fill(encoded.array(), (byte) 0);
+        }
         return bytes;
     }
 
-    private record TargetSelection(List<PoolKey> targets, int missingReplicaCount, @Nullable Exception missingReplicaError) {}
+    private record TargetSelection(List<PoolKey> targets, int preExistingFailureCount, @Nullable Exception missingReplicaError) {}
 
-    private record TopologySnapshot(List<ClusterShard> shards, long expiresAtNanos) {}
+    private record DiscoveryResult(List<ClusterShard> shards, int failedDiscoveryCount, @Nullable Exception firstError) {}
+
+    private record TopologySnapshot(
+        List<ClusterShard> shards,
+        long expiresAtNanos,
+        long generation,
+        TopologyMode mode,
+        int failedDiscoveryCount,
+        @Nullable Exception discoveryError
+    ) {}
 }

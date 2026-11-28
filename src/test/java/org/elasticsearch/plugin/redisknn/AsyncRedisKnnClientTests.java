@@ -11,15 +11,20 @@ package org.elasticsearch.plugin.redisknn;
 
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.common.settings.SecureString;
+import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.test.ESTestCase;
 
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.hamcrest.Matchers.closeTo;
@@ -172,7 +177,198 @@ public class AsyncRedisKnnClientTests extends ESTestCase {
             assertThat(ex, instanceOf(Resp2Codec.RedisProtocolException.class));
             assertTrue(ex.getMessage().contains("index not found"));
         } finally {
-            executor.shutdownNow();
+            terminate(executor);
+        }
+    }
+
+    public void testThreadContextIsolationAcrossConcurrentUsers() throws Exception {
+        ThreadContext threadContext = new ThreadContext(Settings.EMPTY);
+        ExecutorService rawExecutor = Executors.newFixedThreadPool(4);
+        // Simulate ES EsThreadPoolExecutor context preservation on submit!
+        java.util.concurrent.Executor esLikeExecutor = cmd -> rawExecutor.execute(threadContext.preserveContext(cmd));
+
+        try (
+            MockRedisServer server = new MockRedisServer(
+                args -> MockRedisServer.encodeFtSearchReply("ext_id", new long[] { 1L }, new float[] { 0.2f })
+            );
+            AsyncRedisKnnClient client = new AsyncRedisKnnClient(
+                esLikeExecutor,
+                threadContext,
+                "127.0.0.1",
+                server.port(),
+                List.of(),
+                null,
+                null,
+                TimeValue.timeValueSeconds(2),
+                2,
+                2,
+                128,
+                false,
+                TimeValue.timeValueSeconds(30),
+                true,
+                RedisReadFrom.MASTER,
+                false,
+                "",
+                List.of(),
+                List.of(),
+                null,
+                null
+            )
+        ) {
+            // Request 1 starts the lazy event loop while ThreadContext carries admin header
+            AtomicReference<String> user1Seen = new AtomicReference<>();
+            CountDownLatch latch1 = new CountDownLatch(1);
+            try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
+                threadContext.putHeader("x-test-user", "admin");
+                client.searchKnn("idx", "v", new float[] { 1.0f }, "ext_id", 5, "*", DistanceMetric.COSINE, new ActionListener<>() {
+                    @Override
+                    public void onResponse(RedisHitList hits) {
+                        user1Seen.set(threadContext.getHeader("x-test-user"));
+                        latch1.countDown();
+                    }
+
+                    @Override
+                    public void onFailure(Exception e) {
+                        latch1.countDown();
+                    }
+                });
+            }
+            assertTrue(latch1.await(5, TimeUnit.SECONDS));
+            assertThat(user1Seen.get(), equalTo("admin"));
+
+            // Request 2 carries guest header -> must see "guest", never leaked "admin" from event loop thread!
+            AtomicReference<String> user2Seen = new AtomicReference<>();
+            CountDownLatch latch2 = new CountDownLatch(1);
+            try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
+                threadContext.putHeader("x-test-user", "guest");
+                client.searchKnn("idx", "v", new float[] { 1.0f }, "ext_id", 5, "*", DistanceMetric.COSINE, new ActionListener<>() {
+                    @Override
+                    public void onResponse(RedisHitList hits) {
+                        user2Seen.set(threadContext.getHeader("x-test-user"));
+                        latch2.countDown();
+                    }
+
+                    @Override
+                    public void onFailure(Exception e) {
+                        latch2.countDown();
+                    }
+                });
+            }
+            assertTrue(latch2.await(5, TimeUnit.SECONDS));
+            assertThat(user2Seen.get(), equalTo("guest"));
+
+            // Request 3 has empty context -> must see null, never leaked "admin"!
+            AtomicReference<String> user3Seen = new AtomicReference<>("UNSET");
+            CountDownLatch latch3 = new CountDownLatch(1);
+            try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
+                client.searchKnn("idx", "v", new float[] { 1.0f }, "ext_id", 5, "*", DistanceMetric.COSINE, new ActionListener<>() {
+                    @Override
+                    public void onResponse(RedisHitList hits) {
+                        user3Seen.set(threadContext.getHeader("x-test-user"));
+                        latch3.countDown();
+                    }
+
+                    @Override
+                    public void onFailure(Exception e) {
+                        latch3.countDown();
+                    }
+                });
+            }
+            assertTrue(latch3.await(5, TimeUnit.SECONDS));
+            assertNull("Must not leak prior user's ThreadContext header", user3Seen.get());
+        } finally {
+            terminate(rawExecutor);
+        }
+    }
+
+    public void testCloseWhileRequestsInFlightCompletesAllListeners() throws Exception {
+        ExecutorService executor = Executors.newFixedThreadPool(4);
+        CountDownLatch serverReceived = new CountDownLatch(2);
+        CountDownLatch releaseServer = new CountDownLatch(1);
+        try (MockRedisServer server = new MockRedisServer(args -> {
+            serverReceived.countDown();
+            try {
+                releaseServer.await(5, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            return MockRedisServer.encodeFtSearchReply("ext_id", new long[] { 1L }, new float[] { 0.1f });
+        });
+            AsyncRedisKnnClient client = new AsyncRedisKnnClient(
+                executor,
+                "127.0.0.1",
+                server.port(),
+                null,
+                null,
+                TimeValue.timeValueSeconds(5),
+                4
+            )
+        ) {
+            int numRequests = 6;
+            CountDownLatch done = new CountDownLatch(numRequests);
+            AtomicInteger failures = new AtomicInteger();
+            for (int i = 0; i < numRequests; i++) {
+                client.searchKnn("idx", "v", new float[] { 1.0f }, "ext_id", 5, "*", DistanceMetric.COSINE, new ActionListener<>() {
+                    @Override
+                    public void onResponse(RedisHitList hits) {
+                        done.countDown();
+                    }
+
+                    @Override
+                    public void onFailure(Exception e) {
+                        failures.incrementAndGet();
+                        done.countDown();
+                    }
+                });
+            }
+            assertTrue(serverReceived.await(3, TimeUnit.SECONDS));
+            client.close();
+            releaseServer.countDown();
+            assertTrue("All in-flight listeners must complete on close()", done.await(5, TimeUnit.SECONDS));
+            assertTrue("Expected in-flight requests to fail on close", failures.get() > 0);
+        } finally {
+            releaseServer.countDown();
+            terminate(executor);
+        }
+    }
+
+    public void testAsyncDnsFailureAndAtomicCredentialReload() throws Exception {
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try (
+            MockRedisServer server = new MockRedisServer(
+                args -> MockRedisServer.encodeFtSearchReply("ext_id", new long[] { 42L }, new float[] { 0.2f })
+            );
+            AsyncRedisKnnClient client = new AsyncRedisKnnClient(
+                executor,
+                "nonexistent.invalid",
+                6379,
+                null,
+                null,
+                TimeValue.timeValueSeconds(2),
+                2
+            )
+        ) {
+            Exception dnsErr = searchExpectFailure(client);
+            assertThat(dnsErr, instanceOf(IOException.class));
+
+            // Switch to healthy endpoint -> must recover cleanly
+            client.updateHost("127.0.0.1");
+            client.updatePort(server.port());
+            RedisHitList hits = searchSync(client, "idx", "v", new float[] { 1.0f }, "ext_id", 5, "*", DistanceMetric.COSINE);
+            assertThat(hits.size(), equalTo(1));
+
+            // Atomic reloadCredentials: invalid Sentinel creds (user without pass) must reject without mutating data creds
+            try (
+                SecureString dataPass = new SecureString("new-pass".toCharArray());
+                SecureString badSentinelUser = new SecureString("sentinel-user-only".toCharArray())
+            ) {
+                expectThrows(IllegalArgumentException.class, () -> client.reloadCredentials(null, dataPass, badSentinelUser, null));
+            }
+            // Server still accepts unauthenticated search because dataCredentials were NOT partially mutated
+            RedisHitList afterFailedReload = searchSync(client, "idx", "v", new float[] { 1.0f }, "ext_id", 5, "*", DistanceMetric.COSINE);
+            assertThat(afterFailedReload.size(), equalTo(1));
+        } finally {
+            terminate(executor);
         }
     }
 

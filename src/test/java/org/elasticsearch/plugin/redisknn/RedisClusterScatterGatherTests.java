@@ -199,8 +199,8 @@ public class RedisClusterScatterGatherTests extends ESTestCase {
             }
             activeEndpointsRef.set(List.copyOf(initialEndpoints));
 
-            // Make master 7 return a protocol error while masters 0..6 stay healthy
-            masters.get(7).setHandler(args -> MockRedisServer.errorReply("ERR shard unavailable"));
+            // Make master 7 return a cluster topology error while masters 0..6 stay healthy
+            masters.get(7).setHandler(args -> MockRedisServer.errorReply("CLUSTERDOWN Hash slot not served"));
 
             // 1. allowPartialResults = true -> gathers hits from the 7 healthy masters
             try (
@@ -254,7 +254,7 @@ public class RedisClusterScatterGatherTests extends ESTestCase {
                 )
             ) {
                 Exception failure = searchExpectFailure(strictClient, 10);
-                assertTrue(failure.getMessage().contains("shard unavailable"));
+                assertTrue(failure.getMessage().contains("CLUSTERDOWN"));
             }
         } finally {
             if (replacementMaster != null) {

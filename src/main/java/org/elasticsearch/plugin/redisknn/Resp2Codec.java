@@ -17,8 +17,10 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -35,7 +37,9 @@ public final class Resp2Codec {
     public static final String VECTOR_DISTANCE_FIELD = "__vec_dist";
     private static final byte[] CRLF = new byte[] { '\r', '\n' };
     private static final int MAX_NESTING_DEPTH = 16;
-    private static final int MAX_BULK_STRING_BYTES = 64 * 1024 * 1024;
+    private static final int MAX_LINE_BYTES = 64 * 1024;
+    private static final int MAX_BULK_STRING_BYTES = 16 * 1024 * 1024;
+    private static final int MAX_FRAME_BYTES = 32 * 1024 * 1024;
     private static final int MAX_ARRAY_ELEMENTS = 1_000_000;
 
     /** Sentinel returned by {@link IncrementalDecoder#tryDecode()} when more bytes are required. */
@@ -139,10 +143,7 @@ public final class Resp2Codec {
                 "Expected 2-element RESP2 array for SENTINEL GET-MASTER-ADDR-BY-NAME, got [" + typeOf(resp) + "]"
             );
         }
-        String host = asUtf8String(pair.get(0));
-        if (host == null || host.isBlank() || "0.0.0.0".equals(host)) {
-            host = sentinelHost;
-        }
+        String host = normalizeReportedHost(asUtf8String(pair.get(0)), sentinelHost);
         String portStr = asUtf8String(pair.get(1));
         if (portStr == null) {
             throw new RedisProtocolException("Missing port in SENTINEL GET-MASTER-ADDR-BY-NAME reply");
@@ -184,6 +185,7 @@ public final class Resp2Codec {
             String portStr = null;
             String flags = null;
             String masterLinkStatus = null;
+            String roleReported = null;
             for (int i = 0; i + 1 < fields.size(); i += 2) {
                 String key = asUtf8String(fields.get(i));
                 if (key == null) {
@@ -194,16 +196,15 @@ public final class Resp2Codec {
                     case "port" -> portStr = asUtf8String(fields.get(i + 1));
                     case "flags" -> flags = asUtf8String(fields.get(i + 1));
                     case "master-link-status" -> masterLinkStatus = asUtf8String(fields.get(i + 1));
+                    case "role-reported" -> roleReported = asUtf8String(fields.get(i + 1));
                     default -> {
                     }
                 }
             }
-            if (isUnhealthySentinelReplica(flags, masterLinkStatus)) {
+            if (isUnhealthySentinelReplica(flags, masterLinkStatus, roleReported)) {
                 continue;
             }
-            if (ip == null || ip.isBlank() || "0.0.0.0".equals(ip)) {
-                ip = sentinelHost;
-            }
+            ip = normalizeReportedHost(ip, sentinelHost);
             if (portStr == null) {
                 continue;
             }
@@ -217,7 +218,7 @@ public final class Resp2Codec {
         return List.copyOf(new ArrayList<>(healthyReplicas));
     }
 
-    private static boolean isUnhealthySentinelReplica(String flags, String masterLinkStatus) {
+    private static boolean isUnhealthySentinelReplica(String flags, String masterLinkStatus, String roleReported) {
         if (flags != null) {
             for (String flag : flags.split(",")) {
                 String trimmed = flag.trim();
@@ -229,7 +230,24 @@ public final class Resp2Codec {
         if (masterLinkStatus != null && "ok".equalsIgnoreCase(masterLinkStatus.trim()) == false) {
             return true;
         }
+        if (roleReported != null && "slave".equalsIgnoreCase(roleReported.trim()) == false) {
+            return true;
+        }
         return false;
+    }
+
+    private static String normalizeReportedHost(String host, String fallbackHost) {
+        if (host == null) {
+            return fallbackHost;
+        }
+        String trimmed = host.trim();
+        if (trimmed.startsWith("[") && trimmed.endsWith("]") && trimmed.length() > 2) {
+            trimmed = trimmed.substring(1, trimmed.length() - 1).trim();
+        }
+        if (trimmed.isEmpty() || "0.0.0.0".equals(trimmed) || "::".equals(trimmed) || "0:0:0:0:0:0:0:0".equals(trimmed)) {
+            return fallbackHost;
+        }
+        return trimmed;
     }
 
     /**
@@ -283,14 +301,14 @@ public final class Resp2Codec {
         if (!(nodeObj instanceof List<?> nodeInfo) || nodeInfo.size() < 2) {
             throw new RedisProtocolException("Malformed " + role + " info in CLUSTER SLOTS entry");
         }
-        String host = asUtf8String(nodeInfo.get(0));
-        if (host == null || host.isBlank() || "0.0.0.0".equals(host)) {
-            host = seedHost;
-        }
+        String host = normalizeReportedHost(asUtf8String(nodeInfo.get(0)), seedHost);
         Object portObj = nodeInfo.get(1);
         final int port;
         if (portObj instanceof Long portLong) {
-            port = Math.toIntExact(portLong);
+            if (portLong < 1L || portLong > 65535L) {
+                throw new RedisProtocolException("Invalid " + role + " port [" + portLong + "] in CLUSTER SLOTS entry");
+            }
+            port = portLong.intValue();
         } else {
             String portStr = asUtf8String(portObj);
             if (portStr == null) {
@@ -375,15 +393,25 @@ public final class Resp2Codec {
         if (array.size() == 1) {
             return RedisHitList.EMPTY;
         }
+        if (((array.size() - 1) & 1) != 0) {
+            throw new RedisProtocolException(
+                "Truncated FT.SEARCH reply: expected odd array length [total, key1, fields1, ...], got [" + array.size() + "]"
+            );
+        }
         int expectedHits = (array.size() - 1) / 2;
         long[] ids = new long[expectedHits];
         float[] scores = new float[expectedHits];
         int count = 0;
+        int skippedCount = 0;
+        String firstSkipReason = null;
 
         for (int i = 1; i + 1 < array.size(); i += 2) {
             Object fieldsObj = array.get(i + 1);
             if (!(fieldsObj instanceof List<?> fields)) {
-                logger.warn("Skipping FT.SEARCH hit at index [{}]: expected field array but got [{}]", i, typeOf(fieldsObj));
+                skippedCount++;
+                if (firstSkipReason == null) {
+                    firstSkipReason = "expected field array at index [" + i + "] but got [" + typeOf(fieldsObj) + "]";
+                }
                 continue;
             }
             String idStr = null;
@@ -400,29 +428,44 @@ public final class Resp2Codec {
                 }
             }
             if (idStr == null || distStr == null) {
-                logger.debug("Skipping FT.SEARCH hit missing [{}] or [{}]", idField, VECTOR_DISTANCE_FIELD);
+                skippedCount++;
+                if (firstSkipReason == null) {
+                    firstSkipReason = "missing [" + idField + "] or [" + VECTOR_DISTANCE_FIELD + "]";
+                }
                 continue;
             }
             final long extId;
             try {
                 extId = Long.parseLong(idStr);
             } catch (NumberFormatException e) {
-                logger.warn("Skipping FT.SEARCH hit with non-numeric [{}] value [{}]", idField, idStr);
+                skippedCount++;
+                if (firstSkipReason == null) {
+                    firstSkipReason = "non-numeric [" + idField + "] value";
+                }
                 continue;
             }
             if (extId < 0L) {
-                logger.warn("Skipping FT.SEARCH hit with negative [{}] value [{}]", idField, extId);
+                skippedCount++;
+                if (firstSkipReason == null) {
+                    firstSkipReason = "negative [" + idField + "] value [" + extId + "]";
+                }
                 continue;
             }
             final float dist;
             try {
                 dist = Float.parseFloat(distStr);
             } catch (NumberFormatException e) {
-                logger.warn("Skipping FT.SEARCH hit for ext_id [{}] with invalid distance [{}]", extId, distStr);
+                skippedCount++;
+                if (firstSkipReason == null) {
+                    firstSkipReason = "invalid distance for ext_id [" + extId + "]";
+                }
                 continue;
             }
             if (Float.isFinite(dist) == false) {
-                logger.warn("Skipping FT.SEARCH hit for ext_id [{}] with non-finite distance [{}]", extId, dist);
+                skippedCount++;
+                if (firstSkipReason == null) {
+                    firstSkipReason = "non-finite distance [" + dist + "] for ext_id [" + extId + "]";
+                }
                 continue;
             }
             float score = metric.distanceToScore(dist);
@@ -434,6 +477,9 @@ public final class Resp2Codec {
             ids[count] = extId;
             scores[count] = score;
             count++;
+        }
+        if (skippedCount > 0) {
+            logger.warn("Skipped [{}] malformed FT.SEARCH hit(s) on field [{}] (first reason: {})", skippedCount, idField, firstSkipReason);
         }
         return count == 0 ? RedisHitList.EMPTY : new RedisHitList(ids, scores, count);
     }
@@ -468,26 +514,44 @@ public final class Resp2Codec {
     }
 
     /**
-     * Incremental RESP2 decoder supporting arbitrary TCP chunk boundaries.
+     * Stateful, single-pass O(N) incremental RESP2 decoder supporting arbitrary TCP chunk boundaries
+     * with cumulative frame size, nesting depth, and element count caps.
      */
     public static final class IncrementalDecoder {
 
+        private static final class ArrayFrame {
+            final List<Object> items;
+            final int expectedCount;
+
+            ArrayFrame(int expectedCount) {
+                this.items = new ArrayList<>(Math.min(expectedCount, 1024));
+                this.expectedCount = expectedCount;
+            }
+        }
+
+        private final int initialCapacity;
         private byte[] buf;
         private int readPos;
         private int writePos;
+
+        private final ArrayDeque<ArrayFrame> stack = new ArrayDeque<>();
+        private int pendingBulkLen = -1;
+        private long currentFrameBytes;
+        private int currentFrameElements;
 
         public IncrementalDecoder() {
             this(8192);
         }
 
         public IncrementalDecoder(int initialCapacity) {
-            this.buf = new byte[Math.max(256, initialCapacity)];
+            this.initialCapacity = Math.max(256, initialCapacity);
+            this.buf = new byte[this.initialCapacity];
         }
 
         /**
          * Appends readable bytes from {@code src} into the internal buffer.
          */
-        public void append(ByteBuffer src) {
+        public void append(ByteBuffer src) throws RedisProtocolException {
             int len = src.remaining();
             if (len == 0) {
                 return;
@@ -500,7 +564,7 @@ public final class Resp2Codec {
         /**
          * Appends raw bytes into the internal buffer.
          */
-        public void append(byte[] data, int offset, int length) {
+        public void append(byte[] data, int offset, int length) throws RedisProtocolException {
             if (length == 0) {
                 return;
             }
@@ -510,131 +574,180 @@ public final class Resp2Codec {
         }
 
         /**
-         * Resets the decoder buffer, discarding any unread data.
+         * Resets the decoder buffer and parser state, shrinking oversized buffers back to initial capacity.
          */
         public void reset() {
             readPos = 0;
             writePos = 0;
+            stack.clear();
+            pendingBulkLen = -1;
+            currentFrameBytes = 0L;
+            currentFrameElements = 0;
+            if (buf.length > initialCapacity * 4) {
+                buf = new byte[initialCapacity];
+            }
         }
 
         /**
-         * Attempts to decode one complete RESP2 frame.
+         * Attempts to decode one complete RESP2 frame in linear time across arbitrary TCP chunks.
          *
          * @return the decoded object ({@link String}, {@link RespError}, {@link Long}, {@code byte[]},
          *         {@link List}, or {@code null} for RESP2 null bulk/array), or {@link #INCOMPLETE} if
          *         more bytes are required.
          */
         public Object tryDecode() throws RedisProtocolException {
-            if (readPos >= writePos) {
-                return INCOMPLETE;
+            while (true) {
+                final Object value;
+                if (pendingBulkLen >= 0) {
+                    if (writePos - readPos < pendingBulkLen + 2) {
+                        compactIfHalfConsumed();
+                        return INCOMPLETE;
+                    }
+                    if (buf[readPos + pendingBulkLen] != '\r' || buf[readPos + pendingBulkLen + 1] != '\n') {
+                        throw new RedisProtocolException("Missing CRLF terminator after RESP2 bulk string");
+                    }
+                    value = Arrays.copyOfRange(buf, readPos, readPos + pendingBulkLen);
+                    readPos += pendingBulkLen + 2;
+                    pendingBulkLen = -1;
+                } else {
+                    if (readPos >= writePos) {
+                        compactIfEmpty();
+                        return INCOMPLETE;
+                    }
+                    byte prefix = buf[readPos];
+                    int lineStart = readPos + 1;
+                    int crlfIdx = findCrlf(lineStart);
+                    if (crlfIdx < 0) {
+                        if (writePos - readPos > MAX_LINE_BYTES) {
+                            throw new RedisProtocolException("RESP2 line exceeded maximum length [" + MAX_LINE_BYTES + "]");
+                        }
+                        compactIfHalfConsumed();
+                        return INCOMPLETE;
+                    }
+                    int headerBytes = (crlfIdx + 2) - readPos;
+                    accountFrameBytes(headerBytes);
+                    switch (prefix) {
+                        case '+' -> {
+                            value = new String(buf, lineStart, crlfIdx - lineStart, StandardCharsets.UTF_8);
+                            readPos = crlfIdx + 2;
+                        }
+                        case '-' -> {
+                            value = new RespError(new String(buf, lineStart, crlfIdx - lineStart, StandardCharsets.UTF_8));
+                            readPos = crlfIdx + 2;
+                        }
+                        case ':' -> {
+                            value = parseLong(lineStart, crlfIdx);
+                            readPos = crlfIdx + 2;
+                        }
+                        case '$' -> {
+                            long lenLong = parseLong(lineStart, crlfIdx);
+                            readPos = crlfIdx + 2;
+                            if (lenLong == -1L) {
+                                value = null;
+                            } else {
+                                if (lenLong < 0L || lenLong > MAX_BULK_STRING_BYTES) {
+                                    throw new RedisProtocolException("Invalid RESP2 bulk string length [" + lenLong + "]");
+                                }
+                                int len = (int) lenLong;
+                                accountFrameBytes((long) len + 2L);
+                                if (writePos - readPos < len + 2) {
+                                    pendingBulkLen = len;
+                                    compactIfHalfConsumed();
+                                    return INCOMPLETE;
+                                }
+                                if (buf[readPos + len] != '\r' || buf[readPos + len + 1] != '\n') {
+                                    throw new RedisProtocolException("Missing CRLF terminator after RESP2 bulk string");
+                                }
+                                value = Arrays.copyOfRange(buf, readPos, readPos + len);
+                                readPos += len + 2;
+                            }
+                        }
+                        case '*' -> {
+                            long countLong = parseLong(lineStart, crlfIdx);
+                            readPos = crlfIdx + 2;
+                            if (countLong == -1L) {
+                                value = null;
+                            } else {
+                                if (countLong < 0L || countLong > MAX_ARRAY_ELEMENTS) {
+                                    throw new RedisProtocolException("Invalid RESP2 array length [" + countLong + "]");
+                                }
+                                int count = (int) countLong;
+                                if (count == 0) {
+                                    value = Collections.emptyList();
+                                } else {
+                                    if (stack.size() + 1 > MAX_NESTING_DEPTH) {
+                                        throw new RedisProtocolException("RESP2 nesting depth exceeded limit [" + MAX_NESTING_DEPTH + "]");
+                                    }
+                                    stack.push(new ArrayFrame(count));
+                                    continue;
+                                }
+                            }
+                        }
+                        default -> throw new RedisProtocolException("Unexpected RESP2 type prefix byte [" + (char) prefix + "]");
+                    }
+                }
+
+                accountElement();
+                Object completed = value;
+                while (stack.isEmpty() == false) {
+                    ArrayFrame top = stack.peek();
+                    top.items.add(completed);
+                    if (top.items.size() < top.expectedCount) {
+                        completed = INCOMPLETE;
+                        break;
+                    }
+                    stack.pop();
+                    completed = top.items;
+                }
+                if (completed != INCOMPLETE) {
+                    finishTopLevelFrame();
+                    return completed;
+                }
             }
-            int[] cursor = new int[] { readPos };
-            Object result = decodeValue(cursor, 0);
-            if (result == INCOMPLETE) {
-                return INCOMPLETE;
+        }
+
+        private void accountFrameBytes(long bytes) throws RedisProtocolException {
+            currentFrameBytes += bytes;
+            if (currentFrameBytes > MAX_FRAME_BYTES) {
+                throw new RedisProtocolException("RESP2 frame exceeded maximum size [" + MAX_FRAME_BYTES + "] bytes");
             }
-            readPos = cursor[0];
+        }
+
+        private void accountElement() throws RedisProtocolException {
+            currentFrameElements++;
+            if (currentFrameElements > MAX_ARRAY_ELEMENTS) {
+                throw new RedisProtocolException("RESP2 frame exceeded maximum element count [" + MAX_ARRAY_ELEMENTS + "]");
+            }
+        }
+
+        private void finishTopLevelFrame() {
+            currentFrameBytes = 0L;
+            currentFrameElements = 0;
+            if (readPos == writePos) {
+                readPos = 0;
+                writePos = 0;
+                if (buf.length > initialCapacity * 4) {
+                    buf = new byte[initialCapacity];
+                }
+            } else if (readPos > buf.length / 2) {
+                compact();
+            }
+        }
+
+        private void compactIfEmpty() {
+            if (readPos == writePos) {
+                readPos = 0;
+                writePos = 0;
+            }
+        }
+
+        private void compactIfHalfConsumed() {
             if (readPos == writePos) {
                 readPos = 0;
                 writePos = 0;
             } else if (readPos > buf.length / 2) {
                 compact();
             }
-            return result;
-        }
-
-        private Object decodeValue(int[] cursor, int depth) throws RedisProtocolException {
-            if (depth > MAX_NESTING_DEPTH) {
-                throw new RedisProtocolException("RESP2 nesting depth exceeded limit [" + MAX_NESTING_DEPTH + "]");
-            }
-            int pos = cursor[0];
-            if (pos >= writePos) {
-                return INCOMPLETE;
-            }
-            byte prefix = buf[pos++];
-            cursor[0] = pos;
-            return switch (prefix) {
-                case '+' -> readLineString(cursor);
-                case '-' -> {
-                    Object line = readLineString(cursor);
-                    yield line == INCOMPLETE ? INCOMPLETE : new RespError((String) line);
-                }
-                case ':' -> readLineLong(cursor);
-                case '$' -> readBulkString(cursor);
-                case '*' -> readArray(cursor, depth + 1);
-                default -> throw new RedisProtocolException("Unexpected RESP2 type prefix byte [" + (char) prefix + "]");
-            };
-        }
-
-        private Object readLineString(int[] cursor) throws RedisProtocolException {
-            int crlfIdx = findCrlf(cursor[0]);
-            if (crlfIdx < 0) {
-                return INCOMPLETE;
-            }
-            String s = new String(buf, cursor[0], crlfIdx - cursor[0], StandardCharsets.UTF_8);
-            cursor[0] = crlfIdx + 2;
-            return s;
-        }
-
-        private Object readLineLong(int[] cursor) throws RedisProtocolException {
-            int crlfIdx = findCrlf(cursor[0]);
-            if (crlfIdx < 0) {
-                return INCOMPLETE;
-            }
-            long value = parseLong(cursor[0], crlfIdx);
-            cursor[0] = crlfIdx + 2;
-            return value;
-        }
-
-        private Object readBulkString(int[] cursor) throws RedisProtocolException {
-            int crlfIdx = findCrlf(cursor[0]);
-            if (crlfIdx < 0) {
-                return INCOMPLETE;
-            }
-            long lenLong = parseLong(cursor[0], crlfIdx);
-            int dataStart = crlfIdx + 2;
-            if (lenLong == -1L) {
-                cursor[0] = dataStart;
-                return null;
-            }
-            if (lenLong < 0L || lenLong > MAX_BULK_STRING_BYTES) {
-                throw new RedisProtocolException("Invalid RESP2 bulk string length [" + lenLong + "]");
-            }
-            int len = (int) lenLong;
-            if (writePos - dataStart < len + 2) {
-                return INCOMPLETE;
-            }
-            if (buf[dataStart + len] != '\r' || buf[dataStart + len + 1] != '\n') {
-                throw new RedisProtocolException("Missing CRLF terminator after RESP2 bulk string");
-            }
-            byte[] data = Arrays.copyOfRange(buf, dataStart, dataStart + len);
-            cursor[0] = dataStart + len + 2;
-            return data;
-        }
-
-        private Object readArray(int[] cursor, int nextDepth) throws RedisProtocolException {
-            int crlfIdx = findCrlf(cursor[0]);
-            if (crlfIdx < 0) {
-                return INCOMPLETE;
-            }
-            long countLong = parseLong(cursor[0], crlfIdx);
-            cursor[0] = crlfIdx + 2;
-            if (countLong == -1L) {
-                return null;
-            }
-            if (countLong < 0L || countLong > MAX_ARRAY_ELEMENTS) {
-                throw new RedisProtocolException("Invalid RESP2 array length [" + countLong + "]");
-            }
-            int count = (int) countLong;
-            List<Object> list = new ArrayList<>(Math.min(count, 1024));
-            for (int i = 0; i < count; i++) {
-                Object elem = decodeValue(cursor, nextDepth);
-                if (elem == INCOMPLETE) {
-                    return INCOMPLETE;
-                }
-                list.add(elem);
-            }
-            return list;
         }
 
         private int findCrlf(int from) {
@@ -658,7 +771,7 @@ public final class Resp2Codec {
             }
         }
 
-        private void ensureWritable(int needed) {
+        private void ensureWritable(int needed) throws RedisProtocolException {
             if (buf.length - writePos >= needed) {
                 return;
             }
@@ -666,7 +779,12 @@ public final class Resp2Codec {
             if (buf.length - writePos >= needed) {
                 return;
             }
-            int newSize = Math.max(buf.length * 2, writePos + needed);
+            long required = (long) writePos + needed;
+            if (required > MAX_FRAME_BYTES) {
+                throw new RedisProtocolException("RESP2 buffer exceeded maximum size [" + MAX_FRAME_BYTES + "] bytes");
+            }
+            long doubled = (long) buf.length * 2L;
+            int newSize = (int) Math.min(MAX_FRAME_BYTES, Math.max(doubled, required));
             buf = Arrays.copyOf(buf, newSize);
         }
 
