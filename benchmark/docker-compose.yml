@@ -1,0 +1,27 @@
+services:
+  redis-hnsw:
+    image: ${REDIS_IMAGE:-redis:8.4.0}
+    container_name: ${REDIS_CONTAINER_NAME:-redis-knn-bench}
+    command:
+      - redis-server
+      - --save
+      - ""
+      - --appendonly
+      - "no"
+      - --io-threads
+      - "${REDIS_BENCH_CPUS:-4}"
+      - --search-workers
+      - "${REDIS_BENCH_CPUS:-4}"
+      - --maxmemory
+      - "${REDIS_BENCH_MEMORY:-4gb}"
+      - --maxmemory-policy
+      - "noeviction"
+    ports:
+      - "127.0.0.1:${REDIS_BENCH_PORT:-16379}:6379"
+    cpus: "${REDIS_BENCH_CPUS:-4}"
+    mem_limit: "${REDIS_BENCH_MEMORY:-4g}"
+    healthcheck:
+      test: ["CMD", "redis-cli", "PING"]
+      interval: 1s
+      timeout: 2s
+      retries: 15

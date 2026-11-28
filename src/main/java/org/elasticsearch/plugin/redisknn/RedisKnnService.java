@@ -1,0 +1,204 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the "Elastic License
+ * 2.0", the "GNU Affero General Public License v3.0 only", and the "Server Side
+ * Public License v 1"; you may not use this file except in compliance with, at
+ * your election, the "Elastic License 2.0", the "GNU Affero General Public
+ * License v3.0 only", or the "Server Side Public License, v 1".
+ */
+
+package org.elasticsearch.plugin.redisknn;
+
+import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.cluster.ClusterState;
+import org.elasticsearch.cluster.service.ClusterService;
+import org.elasticsearch.common.component.AbstractLifecycleComponent;
+import org.elasticsearch.common.settings.ClusterSettings;
+import org.elasticsearch.common.settings.SecureString;
+import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.core.Nullable;
+import org.elasticsearch.threadpool.ThreadPool;
+
+import java.util.Objects;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Supplier;
+
+/**
+ * Node-level lifecycle component coordinating async Redis KNN scatter-gather queries
+ * (Redis Cluster, Redis Sentinel, static multi-node, or standalone) and Option 2 Murmur3
+ * shard partitioning using {@link ClusterService}.
+ */
+public class RedisKnnService extends AbstractLifecycleComponent {
+
+    private final AsyncRedisKnnClient client;
+    private final Supplier<ClusterState> clusterStateSupplier;
+    private final AtomicBoolean fallbackOnError;
+
+    /**
+     * Result of searching Redis and partitioning into {@link RedisScoreQueryBuilder}, including
+     * an optional partial-failure message when some Redis shards failed while partial results were allowed.
+     */
+    public record PartitionResult(RedisScoreQueryBuilder scoreQuery, @Nullable String partialFailureMessage) {}
+
+    public RedisKnnService(Settings settings, ClusterService clusterService, ThreadPool threadPool) {
+        Objects.requireNonNull(settings, "settings must not be null");
+        Objects.requireNonNull(clusterService, "clusterService must not be null");
+        Objects.requireNonNull(threadPool, "threadPool must not be null");
+
+        this.fallbackOnError = new AtomicBoolean(RedisKnnSettings.FALLBACK_ON_ERROR.get(settings));
+
+        try (
+            SecureString username = RedisKnnSettings.REDIS_USERNAME.get(settings);
+            SecureString password = RedisKnnSettings.REDIS_PASSWORD.get(settings);
+            SecureString sentinelUsername = RedisKnnSettings.SENTINEL_USERNAME.get(settings);
+            SecureString sentinelPassword = RedisKnnSettings.SENTINEL_PASSWORD.get(settings)
+        ) {
+            this.client = new AsyncRedisKnnClient(
+                threadPool.executor(RedisKnnPlugin.EXECUTOR_NAME),
+                RedisKnnSettings.REDIS_HOST.get(settings),
+                RedisKnnSettings.REDIS_PORT.get(settings),
+                RedisKnnSettings.REDIS_NODES.get(settings),
+                username,
+                password,
+                RedisKnnSettings.REDIS_TIMEOUT.get(settings),
+                RedisKnnSettings.REDIS_MAX_CONNECTIONS.get(settings),
+                RedisKnnSettings.CHANNELS_PER_NODE.get(settings),
+                RedisKnnSettings.MAX_IN_FLIGHT_PER_CHANNEL.get(settings),
+                RedisKnnSettings.CLUSTER_ENABLED.get(settings),
+                RedisKnnSettings.CLUSTER_TOPOLOGY_REFRESH_INTERVAL.get(settings),
+                RedisKnnSettings.CLUSTER_ALLOW_PARTIAL_RESULTS.get(settings),
+                RedisKnnSettings.CLUSTER_READ_FROM.get(settings),
+                RedisKnnSettings.SENTINEL_ENABLED.get(settings),
+                RedisKnnSettings.SENTINEL_MASTER.get(settings),
+                RedisKnnSettings.SENTINEL_MASTERS.get(settings),
+                RedisKnnSettings.SENTINEL_NODES.get(settings),
+                sentinelUsername,
+                sentinelPassword
+            );
+        }
+        this.clusterStateSupplier = clusterService::state;
+
+        ClusterSettings clusterSettings = clusterService.getClusterSettings();
+        clusterSettings.addSettingsUpdateConsumer(RedisKnnSettings.REDIS_HOST, client::updateHost);
+        clusterSettings.addSettingsUpdateConsumer(RedisKnnSettings.REDIS_PORT, client::updatePort);
+        clusterSettings.addSettingsUpdateConsumer(RedisKnnSettings.REDIS_NODES, client::updateNodes);
+        clusterSettings.addSettingsUpdateConsumer(RedisKnnSettings.REDIS_TIMEOUT, client::updateTimeout);
+        clusterSettings.addSettingsUpdateConsumer(RedisKnnSettings.FALLBACK_ON_ERROR, fallbackOnError::set);
+        clusterSettings.addSettingsUpdateConsumer(RedisKnnSettings.CLUSTER_ENABLED, client::updateClusterEnabled);
+        clusterSettings.addSettingsUpdateConsumer(
+            RedisKnnSettings.CLUSTER_TOPOLOGY_REFRESH_INTERVAL,
+            client::updateTopologyRefreshInterval
+        );
+        clusterSettings.addSettingsUpdateConsumer(RedisKnnSettings.CLUSTER_ALLOW_PARTIAL_RESULTS, client::updateAllowPartialResults);
+        clusterSettings.addSettingsUpdateConsumer(RedisKnnSettings.CLUSTER_READ_FROM, client::updateReadFrom);
+        clusterSettings.addSettingsUpdateConsumer(RedisKnnSettings.SENTINEL_ENABLED, client::updateSentinelEnabled);
+        clusterSettings.addSettingsUpdateConsumer(RedisKnnSettings.SENTINEL_MASTER, client::updateSentinelMaster);
+        clusterSettings.addSettingsUpdateConsumer(RedisKnnSettings.SENTINEL_MASTERS, client::updateSentinelMasters);
+        clusterSettings.addSettingsUpdateConsumer(RedisKnnSettings.SENTINEL_NODES, client::updateSentinelNodes);
+    }
+
+    /**
+     * Package-private constructor for unit tests with custom client and cluster state supplier.
+     */
+    RedisKnnService(AsyncRedisKnnClient client, Supplier<ClusterState> clusterStateSupplier) {
+        this.client = Objects.requireNonNull(client, "client must not be null");
+        this.clusterStateSupplier = Objects.requireNonNull(clusterStateSupplier, "clusterStateSupplier must not be null");
+        this.fallbackOnError = new AtomicBoolean(true);
+    }
+
+    public boolean fallbackOnError() {
+        return fallbackOnError.get();
+    }
+
+    public void setFallbackOnError(boolean fallbackOnError) {
+        this.fallbackOnError.set(fallbackOnError);
+    }
+
+    /**
+     * Asynchronously queries Redis (or scatters across all discovered Redis Cluster / Sentinel
+     * shards and gathers the global top-k) and partitions results into a {@link RedisScoreQueryBuilder}
+     * using Option 2 Murmur3 shard offsets when applicable.
+     */
+    public void searchAndPartition(
+        String index,
+        String vectorField,
+        float[] vector,
+        String idField,
+        int k,
+        @Nullable String targetIndex,
+        String redisFilter,
+        DistanceMetric metric,
+        ActionListener<RedisScoreQueryBuilder> listener
+    ) {
+        searchAndPartitionWithDiagnostics(
+            index,
+            vectorField,
+            vector,
+            idField,
+            k,
+            targetIndex,
+            redisFilter,
+            metric,
+            listener.map(PartitionResult::scoreQuery)
+        );
+    }
+
+    /**
+     * Variant of {@link #searchAndPartition} that also surfaces any partial shard failure message
+     * so the coordinator can attach a {@code SearchPhaseFailure} to the search response.
+     */
+    public void searchAndPartitionWithDiagnostics(
+        String index,
+        String vectorField,
+        float[] vector,
+        String idField,
+        int k,
+        @Nullable String targetIndex,
+        String redisFilter,
+        DistanceMetric metric,
+        ActionListener<PartitionResult> listener
+    ) {
+        client.searchKnn(index, vectorField, vector, idField, k, redisFilter, metric, ActionListener.wrap(hits -> {
+            String partialMsg = hits != null ? hits.partialFailureMessage() : null;
+            if (hits == null || hits.isEmpty()) {
+                listener.onResponse(new PartitionResult(RedisScoreQueryBuilder.empty(idField), partialMsg));
+                return;
+            }
+            ClusterState state = clusterStateSupplier.get();
+            ShardPartitioner.PartitionedHits partitioned = ShardPartitioner.partition(hits, state, targetIndex);
+            listener.onResponse(new PartitionResult(RedisScoreQueryBuilder.fromPartitionedHits(idField, partitioned), partialMsg));
+        }, listener::onFailure));
+    }
+
+    /**
+     * Reloads secure Redis data-node and Sentinel credentials from the updated node keystore
+     * settings and invalidates existing pooled connections.
+     */
+    public void reloadCredentials(Settings settingsToLoad) {
+        Objects.requireNonNull(settingsToLoad, "settingsToLoad must not be null");
+        try (
+            SecureString username = RedisKnnSettings.REDIS_USERNAME.get(settingsToLoad);
+            SecureString password = RedisKnnSettings.REDIS_PASSWORD.get(settingsToLoad);
+            SecureString sentinelUsername = RedisKnnSettings.SENTINEL_USERNAME.get(settingsToLoad);
+            SecureString sentinelPassword = RedisKnnSettings.SENTINEL_PASSWORD.get(settingsToLoad)
+        ) {
+            client.updateCredentials(username, password);
+            client.updateSentinelCredentials(sentinelUsername, sentinelPassword);
+        }
+    }
+
+    AsyncRedisKnnClient client() {
+        return client;
+    }
+
+    @Override
+    protected void doStart() {}
+
+    @Override
+    protected void doStop() {}
+
+    @Override
+    protected void doClose() {
+        client.close();
+    }
+}

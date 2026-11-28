@@ -1,0 +1,636 @@
+# elasticsearch-redis-knn
+
+An Elasticsearch `SearchPlugin` that offloads HNSW vector search to an external **open-source Redis (RediSearch / Redis Search & Query)** deployment—supporting **Redis Cluster**, **Redis Sentinel**, **static multi-master**, and **standalone** topologies—while keeping Elasticsearch's native lexical search (`BM25`), shard-level aggregations, and `rescore` phase intact.
+
+---
+
+## Key Features
+
+- **Zero Third-Party Dependencies:** Implements a lightweight, non-blocking RESP2 client over JDK NIO (`Selector` + `SocketChannel`) running on an Elasticsearch-managed `redis_knn` thread pool. Requires only the `outbound_network` plugin entitlement.
+- **Striped Multiplexing & Auto-Pipelining:** Maintains persistent TCP channels per Redis endpoint (`channels_per_node`, default `2`), coalescing concurrent in-flight `FT.SEARCH` commands into single OS `writev` gathering syscalls with per-channel backpressure (`max_in_flight_per_channel`, default `128`).
+- **Open-Source Redis Topologies & Replica Reads:**
+  - **Redis Cluster:** Auto-discovers all shards (masters + replicas) via `CLUSTER SLOTS`, scatters `FT.SEARCH` across every shard in parallel, issues `READONLY` automatically on replica channels, and merges the global top-`k` inside the plugin.
+  - **Redis Sentinel:** Resolves master(s) and healthy replicas via `SENTINEL GET-MASTER-ADDR-BY-NAME` and `SENTINEL REPLICAS` (single master or multi-shard `sentinel.masters`) with separate optional Sentinel keystore auth and automatic failover refresh.
+  - **Static Multi-Master & Standalone:** Direct scatter-gather across a fixed list of Redis nodes or a single Redis host.
+- **Option 2 Coordinator Partitioning + `writeVLong` Delta Encoding:** On the coordinator node, vector hits are bucketed by Elasticsearch's exact Murmur3 routing formula (`IndexRouting`) into contiguous per-shard slices and serialized over Elasticsearch binary transport using per-slice `writeVLong` delta encoding.
+- **Native Lucene BKD Scorer (`RedisSliceQuery`):** On each data shard, only that shard's slice is intersected against the `long` `id_field` BKD tree (`PointValues.intersect`) with binary-search `CELL_OUTSIDE_QUERY` subtree pruning. `Weight.isCacheable` always returns `false` so dynamic per-query vector hits never pollute `IndicesQueryCache`.
+- **Exact Elasticsearch KNN Score Equivalence:** Converts RediSearch `__vec_dist` values into the exact same finite, non-negative scores produced by Elasticsearch / Lucene `VectorSimilarityFunction` (`cosine`, `l2_norm`, `max_inner_product`, `dot_product`).
+- **Graceful Degradation (`fallback_on_error`):** When Redis is unhealthy or times out, Elasticsearch searches continue executing lexical queries normally and surface a `"phase_failures"` entry (`"phase": "redis_knn"`) in the HTTP `200 OK` response so callers know vector search degraded.
+
+---
+
+## Architecture & Elasticsearch Request Flow
+
+The plugin runs in two distinct phases: an **asynchronous coordinator rewrite** (`redis_knn` → `redis_score`) that performs all network I/O to Redis, followed by **purely local shard execution** (`RedisSliceQuery`) with zero outbound network traffic from data nodes.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Client as Client Application
+    participant Coord as ES Coordinator Node
+    participant Loop as RedisEventLoop (Multiplexed NIO)
+    participant Redis as Redis Cluster / Sentinel / Standalone
+    participant Shard0 as ES Data Shard 0
+    participant ShardN as ES Data Shard N
+
+    Client->>Coord: POST /catalog/_search (bool.should: match + redis_knn, aggs, rescore)
+
+    Note over Coord: Rewrite Pass 1: RedisKnnQueryBuilder.doRewrite()
+    Coord->>Loop: registerAsyncAction() -> scatter FT.SEARCH (non-blocking)
+    Note over Loop: Striped channels + writev auto-pipelining
+    Loop->>Redis: Parallel FT.SEARCH to every shard master/replica (KNN k @vec)
+    Redis-->>Loop: Per-shard top-k (ext_id, __vec_dist)
+    Loop->>Coord: HitGatherer global top-k merge + ES score conversion
+
+    alt Redis healthy (or partial results allowed)
+        Note over Coord: Option 2 ShardPartitioner (Murmur3 routing)
+        Note over Coord: Bucket hits by ES shard, sort each slice asc by ext_id
+        Note over Coord: Rewrite Pass 2 -> RedisScoreQueryBuilder (writeVLong delta-encoded)
+    else Redis error & fallback_on_error = true
+        Note over Coord: Attach SearchPhaseFailure(phase="redis_knn")
+        Note over Coord: Rewrite Pass 2 -> MatchNoneQueryBuilder (lexical search continues)
+    else Redis error & fallback_on_error = false
+        Coord-->>Client: HTTP 500 Search Error (fail fast)
+    end
+
+    par Broadcast delta-encoded redis_score over ES Transport
+        Coord->>Shard0: Search Request (redis_score + match + aggs + rescore)
+        Note over Shard0: Slice [shardOffsets[0]..shardOffsets[1])
+        Note over Shard0: RedisSliceQuery -> BKD PointValues.intersect (isCacheable=false)
+        Note over Shard0: Native BM25 match + shard-level aggs + rescore
+        Shard0-->>Coord: Top hits + shard aggs
+    and
+        Coord->>ShardN: Search Request (redis_score + match + aggs + rescore)
+        Note over ShardN: Slice [shardOffsets[N]..shardOffsets[N+1])
+        Note over ShardN: If empty slice -> MatchNoDocsQuery (0 Lucene I/O)
+        Note over ShardN: Native BM25 match + shard-level aggs + rescore
+        ShardN-->>Coord: Top hits + shard aggs
+    end
+
+    Coord-->>Client: HTTP 200 OK (merged hits, aggs, optional phase_failures)
+```
+
+### How Option 2 Partitioning & Safety Fallback Work
+
+```mermaid
+flowchart TD
+    A["Redis Global Top-k Hits (ext_id, es_score)"] --> B{"target_index resolves to single non-partitioned ES index?"}
+    B -- "Yes" --> C["Compute shard = IndexRouting.getShard(Long.toString(ext_id))"]
+    C --> D["Build shardOffsets[numShards + 1], sort & dedup each slice asc by ext_id"]
+    D --> E["Serialize per-slice writeVLong deltas (prev resets to 0 per slice)"]
+    B -- "No (omitted, multi-index, custom routing)" --> F["Sort & dedup globally asc by ext_id (shardOffsets = null)"]
+    F --> G["Serialize single writeVLong delta stream"]
+
+    E --> H{"On Data Shard: indexUuid == local shard indexUUID?"}
+    H -- "Match & slice non-empty" --> I["Scan only [shardOffsets[s]..shardOffsets[s+1]) via RedisSliceQuery"]
+    H -- "Match & slice empty" --> J["Return MatchNoDocsQuery immediately (skip Lucene)"]
+    H -- "Mismatch (e.g. alias rollover)" --> K["Safety fallback: globally sort/dedup all IDs and scan full set"]
+    G --> I2["Scan full sorted slice via RedisSliceQuery"]
+```
+
+---
+
+## Build & Installation
+
+### Build from Source
+
+From the Elasticsearch repository root (requires JDK 25):
+
+```bash
+./gradlew :plugins:redis-knn:bundlePlugin
+```
+
+The plugin ZIP archive is produced at:
+
+```text
+plugins/redis-knn/build/distributions/redis-knn-<version>.zip
+```
+
+### Install on Every Elasticsearch Node
+
+Install the plugin on all coordinator and data nodes (both node roles must have `redis_score` registered for binary transport deserialization; only coordinator nodes ever open outbound Redis connections):
+
+```bash
+bin/elasticsearch-plugin install file:///path/to/redis-knn-<version>.zip
+```
+
+### Security Entitlements
+
+The plugin ships with `entitlement-policy.yaml` declaring only:
+
+```yaml
+versions:
+  ALL-UNNAMED:
+    - outbound_network
+```
+
+No `manage_threads`, filesystem, or reflection entitlements are required.
+
+### Authentication (Elasticsearch Keystore)
+
+Redis credentials are stored securely in the Elasticsearch keystore and support live reload without restarting nodes:
+
+```bash
+# Data-node credentials (Cluster, Sentinel data nodes, static, or standalone)
+bin/elasticsearch-keystore add redis_knn.username   # optional for Redis 6+ ACLs; omit for legacy requirepass
+bin/elasticsearch-keystore add redis_knn.password
+
+# Optional separate credentials for Sentinel nodes (only if Sentinel uses different auth)
+bin/elasticsearch-keystore add redis_knn.sentinel.username
+bin/elasticsearch-keystore add redis_knn.sentinel.password
+```
+
+To rotate credentials with zero downtime after updating the keystore on all nodes:
+
+```bash
+curl -X POST "https://localhost:9200/_nodes/reload_secure_settings"
+```
+
+---
+
+## Connection Configuration
+
+All topology settings can be placed in `config/elasticsearch.yml` or updated dynamically at runtime via `PUT /_cluster/settings`.
+
+> **Note:** `redis_knn.cluster.enabled` and `redis_knn.sentinel.enabled` are mutually exclusive.
+
+### 1. Open-Source Redis Cluster (Recommended for Sharded Vector Search)
+
+Discovers all cluster masters and replicas via `CLUSTER SLOTS`, scatters `FT.SEARCH` across every shard in parallel, automatically sends `READONLY` once per replica connection, and merges the global top-`k` inside the plugin.
+
+```yaml
+# config/elasticsearch.yml
+redis_knn.cluster.enabled: true
+redis_knn.nodes:
+  - "10.0.1.11:6379"
+  - "10.0.1.12:6379"
+  - "10.0.1.13:6379"
+redis_knn.cluster.read_from: replica_preferred   # master | replica_preferred | any | replica_only
+redis_knn.cluster.allow_partial_results: true
+redis_knn.cluster.topology_refresh_interval: 30s
+redis_knn.timeout: 50ms
+redis_knn.fallback_on_error: true
+redis_knn.channels_per_node: 2
+redis_knn.max_in_flight_per_channel: 128
+```
+
+### 2. Redis Sentinel
+
+Resolves the current master and healthy replicas via `SENTINEL GET-MASTER-ADDR-BY-NAME` and `SENTINEL REPLICAS` (automatically excluding replicas flagged `s_down`, `o_down`, `disconnected`, or with `master-link-status != ok`), and triggers an immediate topology refresh on failover or shard errors.
+
+#### Single Sentinel-Monitored Master
+
+```yaml
+# config/elasticsearch.yml
+redis_knn.sentinel.enabled: true
+redis_knn.sentinel.master: "mymaster"
+redis_knn.sentinel.nodes:
+  - "10.0.2.10:26379"
+  - "10.0.2.11:26379"
+  - "10.0.2.12:26379"
+redis_knn.cluster.read_from: replica_preferred   # master | replica_preferred | any | replica_only
+redis_knn.cluster.topology_refresh_interval: 30s
+redis_knn.timeout: 50ms
+redis_knn.fallback_on_error: true
+```
+
+#### Multi-Shard Sentinel (Independent Monitored Masters)
+
+If you shard vectors across multiple independent Sentinel-monitored master groups, configure `redis_knn.sentinel.masters` instead of `redis_knn.sentinel.master`. The plugin discovers all masters/replicas and scatters `FT.SEARCH` across all shards in parallel:
+
+```yaml
+# config/elasticsearch.yml
+redis_knn.sentinel.enabled: true
+redis_knn.sentinel.masters:
+  - "vec-shard-0"
+  - "vec-shard-1"
+  - "vec-shard-2"
+  - "vec-shard-3"
+redis_knn.sentinel.nodes:
+  - "10.0.2.10:26379"
+  - "10.0.2.11:26379"
+  - "10.0.2.12:26379"
+redis_knn.cluster.read_from: any
+redis_knn.cluster.allow_partial_results: true
+```
+
+### 3. Static Multi-Master Scatter-Gather
+
+Use when running multiple independent RediSearch instances behind static endpoints without Redis Cluster or Sentinel:
+
+```yaml
+# config/elasticsearch.yml
+redis_knn.cluster.enabled: false
+redis_knn.sentinel.enabled: false
+redis_knn.nodes:
+  - "10.0.3.1:6379"
+  - "10.0.3.2:6379"
+  - "10.0.3.3:6379"
+  - "10.0.3.4:6379"
+redis_knn.cluster.allow_partial_results: true
+redis_knn.timeout: 50ms
+```
+
+### 4. Standalone Redis
+
+```yaml
+# config/elasticsearch.yml
+redis_knn.host: "127.0.0.1"
+redis_knn.port: 6379
+redis_knn.timeout: 50ms
+redis_knn.fallback_on_error: true
+```
+
+### Updating Connection Settings Dynamically
+
+Dynamic settings can be updated cluster-wide without restarting Elasticsearch:
+
+```http
+PUT /_cluster/settings
+{
+  "persistent": {
+    "redis_knn.cluster.read_from": "any",
+    "redis_knn.timeout": "100ms",
+    "redis_knn.fallback_on_error": true
+  }
+}
+```
+
+### Complete Settings Reference
+
+| Setting | Type | Default | Dynamic / Keystore | Description |
+|---|---|---|---|---|
+| `redis_knn.host` | String | `127.0.0.1` | Dynamic | Standalone Redis hostname (used when `nodes` is empty). |
+| `redis_knn.port` | Integer | `6379` | Dynamic | Standalone Redis port (`1`–`65535`). |
+| `redis_knn.nodes` | List (`host:port`) | `[]` | Dynamic | Seed nodes in Cluster mode, or target shards in static multi-node scatter-gather mode. |
+| `redis_knn.username` | SecureString | *(none)* | Keystore (reloadable) | Optional Redis 6+ ACL username for data nodes. |
+| `redis_knn.password` | SecureString | *(none)* | Keystore (reloadable) | Optional password for data nodes (`AUTH <user> <pass>` or `AUTH <pass>`). |
+| `redis_knn.timeout` | TimeValue | `50ms` | Dynamic | End-to-end async timeout for Redis discovery + `FT.SEARCH` scatter-gather. |
+| `redis_knn.fallback_on_error` | Boolean | `true` | Dynamic | When `true`, Redis errors degrade `redis_knn` to `match_none` and record a `phase_failures` entry instead of failing the ES search. |
+| `redis_knn.max_connections` | Integer | `16` | Static | Upper bound (`1`–`1024`) on worker pool sizing and channels per node. |
+| `redis_knn.channels_per_node` | Integer | `2` | Static | Number of striped persistent multiplexed TCP channels per Redis endpoint (`1`–`32`). |
+| `redis_knn.max_in_flight_per_channel` | Integer | `128` | Static | Maximum pipelined in-flight commands per channel before backpressure (`1`–`4096`). |
+| `redis_knn.cluster.enabled` | Boolean | `false` | Dynamic | Enable open-source Redis Cluster discovery (`CLUSTER SLOTS`) and parallel scatter-gather. |
+| `redis_knn.cluster.read_from` | Enum | `master` | Dynamic | Per-shard node selection: `master`, `replica_preferred`, `any`, or `replica_only`. |
+| `redis_knn.cluster.allow_partial_results` | Boolean | `true` | Dynamic | When `true`, return gathered hits from responsive shards if a subset of shards fail (recording a `phase_failures` entry). |
+| `redis_knn.cluster.topology_refresh_interval` | TimeValue | `30s` | Dynamic | Cache TTL for discovered Redis Cluster or Sentinel topology. |
+| `redis_knn.sentinel.enabled` | Boolean | `false` | Dynamic | Enable Redis Sentinel discovery (mutually exclusive with `cluster.enabled`). |
+| `redis_knn.sentinel.master` | String | `""` | Dynamic | Single Sentinel-monitored master name (e.g. `mymaster`). |
+| `redis_knn.sentinel.masters` | List (String) | `[]` | Dynamic | List of Sentinel-monitored master names for multi-shard Sentinel scatter-gather (overrides `sentinel.master`). |
+| `redis_knn.sentinel.nodes` | List (`host:port`) | `[]` | Dynamic | Sentinel endpoints (falls back to `redis_knn.nodes` or `host:port` if empty). |
+| `redis_knn.sentinel.username` | SecureString | *(none)* | Keystore (reloadable) | Optional ACL username for authenticating to Sentinel nodes. |
+| `redis_knn.sentinel.password` | SecureString | *(none)* | Keystore (reloadable) | Optional password for authenticating to Sentinel nodes. |
+
+---
+
+## Example Usages
+
+### Step 1: Create the RediSearch Vector Index
+
+Store a non-negative `long` `ext_id` field matching Elasticsearch's `_id` string (`Long.toString(ext_id)`), any coarse filter fields (e.g., `category`, `in_stock`), and your HNSW `VECTOR` field:
+
+```redis
+FT.CREATE redis_catalog ON HASH PREFIX 1 doc:
+  SCHEMA
+    ext_id NUMERIC
+    category TAG
+    in_stock TAG
+    embedding VECTOR HNSW 6 TYPE FLOAT32 DIM 768 DISTANCE_METRIC COSINE
+```
+
+### Step 2: Create the Elasticsearch Index
+
+Map `ext_id` as a `long` field (indexed in Lucene's BKD tree via `PointValues`) and index documents with `_id = Long.toString(ext_id)`:
+
+```http
+PUT /catalog
+{
+  "settings": {
+    "number_of_shards": 6,
+    "number_of_replicas": 1
+  },
+  "mappings": {
+    "properties": {
+      "ext_id":   { "type": "long" },
+      "title":    { "type": "text" },
+      "category": { "type": "keyword" },
+      "price":    { "type": "double" }
+    }
+  }
+}
+```
+
+Index a sample document (`_id` = `"1001"`, `ext_id` = `1001`):
+
+```http
+PUT /catalog/_doc/1001
+{
+  "ext_id": 1001,
+  "title": "Lightweight trail running shoes",
+  "category": "footwear",
+  "price": 129.99
+}
+```
+
+### Step 3: Pure Vector Search (`redis_knn`)
+
+Specify `target_index` (a concrete index name or a single-target alias) to activate Option 2 Murmur3 shard partitioning so each Elasticsearch shard only scans its own subset of vector hits:
+
+```http
+POST /catalog/_search
+{
+  "size": 10,
+  "query": {
+    "redis_knn": {
+      "index": "redis_catalog",
+      "vector_field": "embedding",
+      "vector": [0.12, -0.04, 0.88],
+      "id_field": "ext_id",
+      "k": 1000,
+      "target_index": "catalog",
+      "distance_metric": "cosine"
+    }
+  }
+}
+```
+
+### Step 4: Hybrid Search (Lexical + `redis_knn`) with Pre-Filter, Aggregations, and `rescore`
+
+Because `redis_knn` rewrites into a native Lucene `Query` (`RedisSliceQuery`), it composes seamlessly with `bool` queries, shard-level aggregations, and `rescore`:
+
+```http
+POST /catalog/_search
+{
+  "size": 20,
+  "query": {
+    "bool": {
+      "filter": [
+        { "term": { "category": "footwear" } }
+      ],
+      "should": [
+        {
+          "match": {
+            "title": {
+              "query": "trail running shoes",
+              "boost": 1.0
+            }
+          }
+        },
+        {
+          "redis_knn": {
+            "index": "redis_catalog",
+            "vector_field": "embedding",
+            "vector": [0.12, -0.04, 0.88],
+            "id_field": "ext_id",
+            "k": 500,
+            "target_index": "catalog",
+            "redis_filter": "@category:{footwear}",
+            "distance_metric": "cosine",
+            "boost": 2.0,
+            "_name": "semantic_knn"
+          }
+        }
+      ],
+      "minimum_should_match": 1
+    }
+  },
+  "aggs": {
+    "by_category": {
+      "terms": { "field": "category" }
+    },
+    "avg_price": {
+      "avg": { "field": "price" }
+    }
+  },
+  "rescore": {
+    "window_size": 100,
+    "query": {
+      "rescore_query": {
+        "match_phrase": { "title": "trail running" }
+      },
+      "query_weight": 0.7,
+      "rescore_query_weight": 1.5
+    }
+  }
+}
+```
+
+### `redis_knn` Query Parameters
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `index` | String | Yes | — | RediSearch index name passed to `FT.SEARCH`. |
+| `vector_field` | String | Yes | — | Vector field name in the RediSearch schema. |
+| `vector` | `float[]` | Yes | — | Query embedding (non-empty array of finite floats, encoded as little-endian IEEE-754 `FLOAT32`). |
+| `id_field` | String | Yes | — | Elasticsearch `long` field holding the non-negative document ID (`ext_id >= 0`), also returned from Redis. |
+| `k` | Integer | No | `1000` | Top-`k` neighbors to retrieve (`1 <= k <= 10000`). |
+| `target_index` | String | No | *(none)* | Concrete ES index or single-target alias for Option 2 Murmur3 shard bucketing. If omitted, resolves to multiple indices, or uses custom routing partitioning, falls back cleanly to unpartitioned global broadcast. |
+| `redis_filter` | String | No | `"*"` | Coarse RediSearch pre-filter inserted into `(<redis_filter>)=>[KNN ...]`. |
+| `distance_metric` | String | No | `"cosine"` | Distance-to-score conversion mode (`cosine`, `l2` / `l2_norm` / `euclidean`, `ip` / `max_inner_product`, `dot_product`). |
+| `fallback_on_error` | Boolean | No | *(cluster setting)* | Per-query override of `redis_knn.fallback_on_error`. |
+| `boost` | Float | No | `1.0` | Standard Elasticsearch query boost multiplier. |
+| `_name` | String | No | *(none)* | Standard Elasticsearch named query tag (`matched_queries`). |
+
+### Distance Metric & Elasticsearch KNN Score Equivalence
+
+RediSearch returns a vector distance `__vec_dist` (`d`). The plugin converts `d` into the **exact** Lucene / Elasticsearch `VectorSimilarityFunction` score so scores are directly comparable to native Elasticsearch `knn` search:
+
+| `distance_metric` (aliases) | RediSearch `DISTANCE_METRIC` | RediSearch `__vec_dist` (`d`) | Elasticsearch `dense_vector` Similarity | Plugin Score Formula |
+|---|---|---|---|---|
+| `cosine` | `COSINE` | $1 - \cos(q, v)$ | `cosine` | $\max\left(0,\ 1 - \frac{d}{2}\right)$ |
+| `l2` (`l2_norm`, `euclidean`) | `L2` | $\|q - v\|^2$ | `l2_norm` | $\frac{1}{1 + \max(0,\ d)}$ |
+| `ip` (`max_inner_product`) | `IP` | $1 - (q \cdot v)$ | `max_inner_product` | With $\text{dot} = 1 - d$: $\frac{1}{1 - \text{dot}}$ if $\text{dot} < 0$, else $\text{dot} + 1$ |
+| `dot_product` | `IP` *(unit-normalized vectors)* | $1 - (q \cdot v)$ | `dot_product` | $\max\left(0,\ 1 - \frac{d}{2}\right)$ |
+
+---
+
+## `fallback_on_error` & Degradation Responses
+
+By default (`redis_knn.fallback_on_error: true`), an unhealthy, timed-out, or misconfigured Redis cluster **never breaks Elasticsearch queries**. Instead:
+
+1. `redis_knn` rewrites to `match_none` (so the lexical `should` clauses, filters, aggregations, and `rescore` continue executing normally).
+2. A warning is logged on the coordinator node.
+3. Elasticsearch attaches a `phase_failures` entry with `"phase": "redis_knn"` to the HTTP `200 OK` response so upstream services, dashboards, or alerts can detect degraded semantic recall immediately.
+
+### Scenario A: Total Redis Outage or Timeout (`fallback_on_error: true`, default)
+
+**Request:** Hybrid `bool.should` query containing `match` + `redis_knn` while Redis is unreachable or exceeds `redis_knn.timeout`.
+
+**Response (`HTTP 200 OK`):**
+
+```json
+{
+  "took": 54,
+  "timed_out": false,
+  "_shards": {
+    "total": 6,
+    "successful": 6,
+    "skipped": 0,
+    "failed": 0
+  },
+  "phase_failures": [
+    {
+      "phase": "redis_knn",
+      "reason": {
+        "type": "exception",
+        "reason": "redis_knn failed for index [redis_catalog], field [embedding]: Redis request timed out after 50ms",
+        "caused_by": {
+          "type": "timeout_exception",
+          "reason": "Redis request timed out after 50ms"
+        }
+      }
+    }
+  ],
+  "hits": {
+    "total": {
+      "value": 2,
+      "relation": "eq"
+    },
+    "max_score": 1.3862944,
+    "hits": [
+      {
+        "_index": "catalog",
+        "_id": "1001",
+        "_score": 1.3862944,
+        "_source": {
+          "ext_id": 1001,
+          "title": "Lightweight trail running shoes",
+          "category": "footwear",
+          "price": 129.99
+        }
+      }
+    ]
+  }
+}
+```
+
+### Scenario B: Partial Redis Cluster Degradation (`allow_partial_results: true`, default)
+
+When scattering across an 8-shard Redis Cluster and 1 shard fails or times out, the plugin gathers the top-`k` results from the 7 healthy shards, triggers an asynchronous background topology refresh, and attaches a `phase_failures` notice to the HTTP `200 OK` response:
+
+```json
+{
+  "took": 52,
+  "timed_out": false,
+  "_shards": {
+    "total": 6,
+    "successful": 6,
+    "skipped": 0,
+    "failed": 0
+  },
+  "phase_failures": [
+    {
+      "phase": "redis_knn",
+      "reason": {
+        "type": "exception",
+        "reason": "redis_knn partial degradation for index [redis_catalog], field [embedding]: partial Redis KNN results: 1/8 shard(s) failed (Connection refused)"
+      }
+    }
+  ],
+  "hits": {
+    "total": {
+      "value": 15,
+      "relation": "eq"
+    },
+    "max_score": 2.914521,
+    "hits": [
+      "... semantic hits from 7 healthy Redis shards + lexical hits ..."
+    ]
+  }
+}
+```
+
+Set `redis_knn.cluster.allow_partial_results: false` if you prefer any single Redis shard failure to fall back completely (or fail fast when `fallback_on_error: false`).
+
+### Scenario C: Strict Fail-Fast Mode (`fallback_on_error: false`)
+
+You can require Redis vector results either globally via cluster settings:
+
+```http
+PUT /_cluster/settings
+{
+  "persistent": {
+    "redis_knn.fallback_on_error": false
+  }
+}
+```
+
+Or selectively on an individual query (overrides the cluster setting in either direction):
+
+```http
+POST /catalog/_search
+{
+  "query": {
+    "bool": {
+      "should": [
+        { "match": { "title": "trail running shoes" } },
+        {
+          "redis_knn": {
+            "index": "redis_catalog",
+            "vector_field": "embedding",
+            "vector": [0.12, -0.04, 0.88],
+            "id_field": "ext_id",
+            "k": 100,
+            "target_index": "catalog",
+            "fallback_on_error": false
+          }
+        }
+      ]
+    }
+  }
+}
+```
+
+**Response (`HTTP 500 Internal Server Error` when Redis is unavailable):**
+
+```json
+{
+  "error": {
+    "root_cause": [
+      {
+        "type": "exception",
+        "reason": "redis_knn failed for index [redis_catalog], field [embedding]: ERR Redis cluster down"
+      }
+    ],
+    "type": "exception",
+    "reason": "redis_knn failed for index [redis_catalog], field [embedding]: ERR Redis cluster down",
+    "caused_by": {
+      "type": "i_o_exception",
+      "reason": "ERR Redis cluster down"
+    }
+  },
+  "status": 500
+}
+```
+
+### Checking Degradation in Client Code
+
+Check the `phase_failures` array on any `200 OK` search response:
+
+```javascript
+const hasRedisKnnFailure = (response.phase_failures ?? []).some(
+  (f) => f.phase === "redis_knn"
+);
+if (hasRedisKnnFailure) {
+  metrics.increment("search.redis_knn.degraded");
+}
+```
+
+---
+
+## Operational Notes
+
+- **Under-the-hood RediSearch command:**
+  ```text
+  FT.SEARCH <index> "(<redis_filter>)=>[KNN <k> @<vector_field> $vec AS __vec_dist]" PARAMS 2 vec <little_endian_float32_bytes> RETURN 2 <id_field> __vec_dist SORTBY __vec_dist ASC LIMIT 0 <k> DIALECT 2
+  ```
+- **Alias Rollover Safety:** If `target_index` points to an alias that rolls over between coordinator rewrite and shard execution, each shard verifies `indexUuid` before slicing. On a UUID mismatch, the shard automatically falls back to scanning the globally sorted, deduplicated union of all returned hits so semantic results are never silently dropped.
+- **Query Cache Protection:** `RedisSliceQuery`'s `Weight#isCacheable` unconditionally returns `false` to prevent ephemeral per-query vector hit sets from evicting reusable filter bitsets in `IndicesQueryCache`.
+- **Local Performance Benchmark (ES Native KNN vs. `redis_knn` + Standalone Redis HNSW):** See [benchmark/README.md](benchmark/README.md) for the apples-to-apples benchmark harness, Docker setup, and usage instructions:
+  ```bash
+  ./plugins/redis-knn/benchmark/run-benchmark.sh
+  ```
+- **Verification & Tests:** Run the full unit and single-node integration test suite with:
+  ```bash
+  ./gradlew :plugins:redis-knn:check
+  ```

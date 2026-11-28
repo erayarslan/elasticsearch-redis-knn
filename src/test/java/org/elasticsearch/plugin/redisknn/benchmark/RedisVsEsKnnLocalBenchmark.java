@@ -1,0 +1,1444 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the "Elastic License
+ * 2.0", the "GNU Affero General Public License v3.0 only", and the "Server Side
+ * Public License v 1"; you may not use this file except in compliance with, at
+ * your election, the "Elastic License 2.0", the "GNU Affero General Public
+ * License v3.0 only", or the "Server Side Public License, v 1".
+ */
+
+package org.elasticsearch.plugin.redisknn.benchmark;
+
+import org.elasticsearch.common.logging.LogConfigurator;
+import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.transport.TransportAddress;
+import org.elasticsearch.core.IOUtils;
+import org.elasticsearch.core.PathUtils;
+import org.elasticsearch.core.SuppressForbidden;
+import org.elasticsearch.env.Environment;
+import org.elasticsearch.http.HttpServerTransport;
+import org.elasticsearch.node.BenchmarkNode;
+import org.elasticsearch.node.Node;
+import org.elasticsearch.plugin.redisknn.RedisKnnPlugin;
+import org.elasticsearch.transport.netty4.Netty4Plugin;
+import org.elasticsearch.xcontent.XContentParser;
+import org.elasticsearch.xcontent.XContentParserConfiguration;
+import org.elasticsearch.xcontent.XContentType;
+
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.EOFException;
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.PriorityQueue;
+import java.util.Random;
+import java.util.Set;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+
+/**
+ * Apples-to-apples local performance benchmark comparing:
+ * <ol>
+ *   <li><b>Elasticsearch Native KNN ({@code es_knn})</b>: {@code dense_vector} ({@code element_type=float},
+ *       {@code index_options.type=hnsw}, {@code similarity=cosine}, {@code m}, {@code ef_construction},
+ *       single forced-merged segment per shard) queried via ES {@code knn} query ({@code num_candidates=ef_search}).</li>
+ *   <li><b>Elasticsearch + {@code redis_knn} Plugin + 1-Node Standalone Redis HNSW ({@code redis_knn})</b>:
+ *       Elasticsearch index without {@code dense_vector} (only {@code ext_id: long} + lexical/filter fields)
+ *       paired with a standalone RediSearch HNSW index ({@code TYPE FLOAT32}, {@code DISTANCE_METRIC COSINE},
+ *       identical {@code M}, {@code EF_CONSTRUCTION}, {@code EF_RUNTIME=ef_search}) queried via {@code redis_knn}.</li>
+ * </ol>
+ * <p>
+ * Both engines execute over real HTTP/1.1 keep-alive against the exact same Elasticsearch node,
+ * identical clustered unit-normalized float32 embeddings, identical {@code _source} projection
+ * (excluding raw vectors from responses), disabled ES request cache, and exact brute-force
+ * Recall@10 and score-parity verification.
+ */
+public final class RedisVsEsKnnLocalBenchmark {
+
+    private static final String ES_KNN_INDEX = "bench_es_knn";
+    private static final String REDIS_KNN_INDEX = "bench_redis_knn";
+    private static final String REDIS_FT_INDEX = "redis_bench";
+    private static final int NUM_CATEGORIES = 10;
+    private static final int BULK_BATCH_SIZE = 500;
+    private static final int REDIS_PIPELINE_BATCH = 500;
+
+    private static final String[] VOCAB = new String[] {
+        "running",
+        "marathon",
+        "trail",
+        "lightweight",
+        "carbon",
+        "cushion",
+        "waterproof",
+        "breathable",
+        "insulated",
+        "durable",
+        "ergonomic",
+        "wireless",
+        "portable",
+        "compact",
+        "precision",
+        "titanium",
+        "ceramic",
+        "organic",
+        "thermal",
+        "modular",
+        "synthetic",
+        "ultralight",
+        "aero",
+        "hybrid",
+        "pro",
+        "elite",
+        "classic",
+        "studio",
+        "urban",
+        "alpine" };
+
+    private static final String[] QUERY_TERMS = new String[] {
+        "running trail",
+        "lightweight carbon",
+        "waterproof durable",
+        "wireless portable",
+        "insulated alpine",
+        "ergonomic studio",
+        "ultralight marathon",
+        "thermal breathable" };
+
+    private static final String[] RESCORE_TERMS = new String[] {
+        "marathon",
+        "carbon",
+        "waterproof",
+        "portable",
+        "alpine",
+        "studio",
+        "trail",
+        "breathable" };
+
+    private RedisVsEsKnnLocalBenchmark() {}
+
+    record Config(
+        int docs,
+        int dims,
+        int clusters,
+        int shards,
+        int hnswM,
+        int efConstruction,
+        int efSearch,
+        int queryCount,
+        int warmupIters,
+        int measureIters,
+        int[] concurrencies,
+        int recallSample,
+        long seed,
+        String redisHost,
+        int redisPort,
+        int channelsPerNode,
+        int esProcessors,
+        String externalEsUrl,
+        boolean skipIndex,
+        Path outputJson
+    ) {
+        static Config parse(String[] args) {
+            int docs = 50_000;
+            int dims = 384;
+            int clusters = 64;
+            int shards = 1;
+            int hnswM = 16;
+            int efConstruction = 200;
+            int efSearch = 100;
+            int queryCount = 200;
+            int warmupIters = 50;
+            int measureIters = 400;
+            int[] concurrencies = new int[] { 1, 8 };
+            int recallSample = 50;
+            long seed = 42L;
+            String redisHost = "127.0.0.1";
+            int redisPort = 16379;
+            int channelsPerNode = 4;
+            int esProcessors = 4;
+            String externalEsUrl = null;
+            boolean skipIndex = false;
+            Path outputJson = null;
+
+            for (int i = 0; i < args.length; i++) {
+                String arg = args[i];
+                String key;
+                String val;
+                int eq = arg.indexOf('=');
+                if (eq > 0) {
+                    key = arg.substring(0, eq);
+                    val = arg.substring(eq + 1);
+                } else if (arg.equals("--skip-index")) {
+                    skipIndex = true;
+                    continue;
+                } else if (i + 1 < args.length) {
+                    key = arg;
+                    val = args[++i];
+                } else {
+                    throw new IllegalArgumentException("Missing value for argument: " + arg);
+                }
+
+                switch (key) {
+                    case "--docs" -> docs = Integer.parseInt(val);
+                    case "--dims" -> dims = Integer.parseInt(val);
+                    case "--clusters" -> clusters = Integer.parseInt(val);
+                    case "--shards" -> shards = Integer.parseInt(val);
+                    case "--m" -> hnswM = Integer.parseInt(val);
+                    case "--ef-construction" -> efConstruction = Integer.parseInt(val);
+                    case "--ef-search" -> efSearch = Integer.parseInt(val);
+                    case "--queries" -> queryCount = Integer.parseInt(val);
+                    case "--warmup-iters" -> warmupIters = Integer.parseInt(val);
+                    case "--measure-iters" -> measureIters = Integer.parseInt(val);
+                    case "--concurrency" -> {
+                        String[] parts = val.split(",");
+                        concurrencies = new int[parts.length];
+                        for (int c = 0; c < parts.length; c++) {
+                            concurrencies[c] = Integer.parseInt(parts[c].trim());
+                        }
+                    }
+                    case "--recall-sample" -> recallSample = Integer.parseInt(val);
+                    case "--seed" -> seed = Long.parseLong(val);
+                    case "--redis-host" -> redisHost = val;
+                    case "--redis-port" -> redisPort = Integer.parseInt(val);
+                    case "--channels-per-node" -> channelsPerNode = Integer.parseInt(val);
+                    case "--es-processors" -> esProcessors = Integer.parseInt(val);
+                    case "--es-url" -> externalEsUrl = val.endsWith("/") ? val.substring(0, val.length() - 1) : val;
+                    case "--output-json" -> outputJson = PathUtils.get(val);
+                    default -> throw new IllegalArgumentException("Unknown argument: " + key);
+                }
+            }
+            return new Config(
+                docs,
+                dims,
+                clusters,
+                shards,
+                hnswM,
+                efConstruction,
+                efSearch,
+                queryCount,
+                warmupIters,
+                measureIters,
+                concurrencies,
+                Math.min(recallSample, queryCount),
+                seed,
+                redisHost,
+                redisPort,
+                channelsPerNode,
+                esProcessors,
+                externalEsUrl,
+                skipIndex,
+                outputJson
+            );
+        }
+    }
+
+    record Dataset(
+        float[][] docVectors,
+        String[] titles,
+        String[] categories,
+        double[] prices,
+        float[][] queryVectors,
+        String[] queryLexical,
+        String[] queryRescore
+    ) {}
+
+    record LatencyStats(
+        String scenario,
+        String engine,
+        int concurrency,
+        int requests,
+        double elapsedSec,
+        double qps,
+        double avgMs,
+        double p50Ms,
+        double p95Ms,
+        double p99Ms,
+        double maxMs
+    ) {}
+
+    record RecallReport(double esRecallAt10, double redisRecallAt10, double maxScoreDelta, int overlappingPairs) {}
+
+    record IndexStats(
+        double esKnnIndexSec,
+        double esKnnForceMergeSec,
+        long esKnnStoreBytes,
+        double esRedisIndexSec,
+        double esRedisForceMergeSec,
+        long esRedisStoreBytes,
+        double redisIndexSec,
+        long redisUsedMemoryBytes,
+        long redisRssMemoryBytes
+    ) {}
+
+    @SuppressForbidden(reason = "CLI benchmark tool writes formatted progress and tables to stdout")
+    public static void main(String[] args) throws Exception {
+        LogConfigurator.configureWithoutConfig(Settings.builder().put("logger.level", "WARN").build());
+        Config cfg = Config.parse(args);
+
+        printBanner(cfg);
+
+        // 1. Verify standalone Redis + RediSearch is reachable before starting ES
+        verifyRedisReady(cfg.redisHost(), cfg.redisPort());
+
+        // 2. Start embedded real ES node (Netty4 HTTP + RedisKnnPlugin) unless --es-url is provided
+        Node embeddedNode = null;
+        Path tempHome = null;
+        String esBaseUrl;
+        try {
+            if (cfg.externalEsUrl() != null && cfg.externalEsUrl().isBlank() == false) {
+                esBaseUrl = cfg.externalEsUrl();
+                System.out.printf(Locale.ROOT, "Using external Elasticsearch endpoint: %s%n", esBaseUrl);
+            } else {
+                tempHome = Files.createTempDirectory("es-redis-knn-bench-");
+                embeddedNode = startEmbeddedNode(tempHome, cfg);
+                TransportAddress httpAddr = embeddedNode.injector().getInstance(HttpServerTransport.class).boundAddress().publishAddress();
+                esBaseUrl = "http://" + httpAddr.getAddress() + ":" + httpAddr.getPort();
+                System.out.printf(
+                    Locale.ROOT,
+                    "Started embedded Elasticsearch node (%s, node.processors=%d, Netty4 HTTP + RedisKnnPlugin)%n",
+                    esBaseUrl,
+                    cfg.esProcessors()
+                );
+            }
+
+            HttpClient http = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).connectTimeout(Duration.ofSeconds(10)).build();
+
+            waitForEsGreen(http, esBaseUrl);
+
+            // 3. Generate deterministic clustered unit-normalized dataset & query pool
+            System.out.printf(
+                Locale.ROOT,
+                "Generating deterministic dataset: %,d docs x %dd float32 (%d Gaussian clusters) + %d unseen queries...%n",
+                cfg.docs(),
+                cfg.dims(),
+                cfg.clusters(),
+                cfg.queryCount()
+            );
+            long genStart = System.nanoTime();
+            Dataset data = generateDataset(cfg);
+            System.out.printf(Locale.ROOT, "Dataset generated in %.2fs%n%n", nanosToSec(System.nanoTime() - genStart));
+
+            // 4. Create indices & load identical data into ES (native KNN), ES (no vectors), and Redis HNSW
+            IndexStats indexStats;
+            if (cfg.skipIndex()) {
+                long esKnnBytes = fetchStoreSizeBytes(http, esBaseUrl, ES_KNN_INDEX);
+                long esRedisBytes = fetchStoreSizeBytes(http, esBaseUrl, REDIS_KNN_INDEX);
+                long[] redisMem = fetchRedisMemoryBytes(cfg.redisHost(), cfg.redisPort());
+                indexStats = new IndexStats(0, 0, esKnnBytes, 0, 0, esRedisBytes, 0, redisMem[0], redisMem[1]);
+                System.out.println("Skipping indexing (--skip-index). Reusing existing indices.");
+            } else {
+                indexStats = buildAndPopulateIndices(http, esBaseUrl, cfg, data);
+            }
+            printIndexSummary(indexStats);
+
+            // 5. Verify exact brute-force ground-truth Recall@10 and ES-vs-Redis score equivalence
+            RecallReport recall = verifyRecallAndScoreParity(http, esBaseUrl, cfg, data);
+            printRecallSummary(recall, cfg.recallSample());
+
+            // 6. Pre-build identical HTTP JSON payloads for all 4 benchmark scenarios
+            int highK = Math.min(100, cfg.docs());
+            int highEf = Math.max(cfg.efSearch(), highK);
+            Map<String, String[]> esPayloads = new LinkedHashMap<>();
+            Map<String, String[]> redisPayloads = new LinkedHashMap<>();
+
+            String s1 = String.format(Locale.ROOT, "1. Pure KNN (k=10, ef=%d)", cfg.efSearch());
+            esPayloads.put(s1, buildEsKnnPayloads(data, 10, cfg.efSearch(), null));
+            redisPayloads.put(s1, buildRedisKnnPayloads(data, 10, null, null));
+
+            String s2 = String.format(Locale.ROOT, "2. High-K KNN (k=%d, ef=%d)", highK, highEf);
+            esPayloads.put(s2, buildEsKnnPayloads(data, highK, highEf, null));
+            redisPayloads.put(s2, buildRedisKnnPayloads(data, highK, null, null));
+
+            String s3 = String.format(Locale.ROOT, "3. Filtered KNN (10%% cat_0, k=10, ef=%d)", cfg.efSearch());
+            esPayloads.put(s3, buildEsKnnPayloads(data, 10, cfg.efSearch(), "cat_0"));
+            redisPayloads.put(s3, buildRedisKnnPayloads(data, 10, "cat_0", "@category:{cat_0}"));
+
+            String s4 = String.format(Locale.ROOT, "4. Hybrid (BM25+KNN+Aggs+Rescore, k=%d)", highK);
+            esPayloads.put(s4, buildEsHybridPayloads(data, highK, highEf));
+            redisPayloads.put(s4, buildRedisHybridPayloads(data, highK));
+
+            // 7. Global JVM/JIT + HNSW page-cache warmup across both engines before timing Scenario 1
+            int globalWarmup = Math.max(100, cfg.warmupIters() * 2);
+            System.out.printf(
+                Locale.ROOT,
+                "%nRunning global JIT & cache warmup (%d requests/engine across pure + hybrid queries)...%n",
+                globalWarmup
+            );
+            runWorkload(http, esBaseUrl + "/" + ES_KNN_INDEX + "/_search", esPayloads.get(s1), 4, globalWarmup, true);
+            runWorkload(http, esBaseUrl + "/" + REDIS_KNN_INDEX + "/_search", redisPayloads.get(s1), 4, globalWarmup, false);
+            runWorkload(http, esBaseUrl + "/" + ES_KNN_INDEX + "/_search", esPayloads.get(s4), 4, globalWarmup / 2, true);
+            runWorkload(http, esBaseUrl + "/" + REDIS_KNN_INDEX + "/_search", redisPayloads.get(s4), 4, globalWarmup / 2, false);
+
+            // 8. Run per-scenario warmup & timed measurements across all scenarios and concurrency levels
+            List<LatencyStats> results = new ArrayList<>();
+            for (String scenario : esPayloads.keySet()) {
+                String[] esBodies = esPayloads.get(scenario);
+                String[] redisBodies = redisPayloads.get(scenario);
+
+                // Warmup both engines before timing this scenario
+                runWorkload(http, esBaseUrl + "/" + ES_KNN_INDEX + "/_search", esBodies, 2, cfg.warmupIters(), true);
+                runWorkload(http, esBaseUrl + "/" + REDIS_KNN_INDEX + "/_search", redisBodies, 2, cfg.warmupIters(), false);
+
+                for (int conc : cfg.concurrencies()) {
+                    LatencyStats esStat = measureWorkload(
+                        scenario,
+                        "es_knn",
+                        http,
+                        esBaseUrl + "/" + ES_KNN_INDEX + "/_search",
+                        esBodies,
+                        conc,
+                        cfg.measureIters(),
+                        true
+                    );
+                    LatencyStats redisStat = measureWorkload(
+                        scenario,
+                        "redis_knn",
+                        http,
+                        esBaseUrl + "/" + REDIS_KNN_INDEX + "/_search",
+                        redisBodies,
+                        conc,
+                        cfg.measureIters(),
+                        false
+                    );
+                    results.add(esStat);
+                    results.add(redisStat);
+                }
+            }
+
+            printComparisonTable(results);
+
+            if (cfg.outputJson() != null) {
+                writeJsonReport(cfg, indexStats, recall, results);
+                System.out.printf(Locale.ROOT, "%nSaved JSON benchmark report to: %s%n", cfg.outputJson().toAbsolutePath());
+            }
+        } finally {
+            if (embeddedNode != null) {
+                IOUtils.closeWhileHandlingException(embeddedNode);
+                embeddedNode.awaitClose(15, TimeUnit.SECONDS);
+            }
+            if (tempHome != null) {
+                deleteRecursively(tempHome);
+            }
+        }
+    }
+
+    private static Node startEmbeddedNode(Path tempHome, Config cfg) throws Exception {
+        Path configDir = tempHome.resolve("config");
+        Files.createDirectories(configDir);
+
+        Settings settings = Settings.builder()
+            .put("cluster.name", "redis-knn-local-benchmark")
+            .put("node.name", "bench-node-0")
+            .put(Environment.PATH_HOME_SETTING.getKey(), tempHome.toAbsolutePath().toString())
+            .put("path.data", tempHome.resolve("data").toAbsolutePath().toString())
+            .put("node.processors", cfg.esProcessors())
+            .put("discovery.type", "single-node")
+            .put("transport.type", "netty4")
+            .put("transport.port", "0")
+            .put("http.type", "netty4")
+            .put("http.host", "127.0.0.1")
+            .put("http.port", "0")
+            .put("cluster.routing.allocation.disk.threshold_enabled", false)
+            .put("indices.breaker.total.use_real_memory", false)
+            .put("redis_knn.host", cfg.redisHost())
+            .put("redis_knn.port", cfg.redisPort())
+            .put("redis_knn.timeout", "5s")
+            .put("redis_knn.channels_per_node", cfg.channelsPerNode())
+            .put("redis_knn.max_in_flight_per_channel", 256)
+            .put("redis_knn.max_connections", Math.max(16, cfg.channelsPerNode() * 2))
+            .put("redis_knn.fallback_on_error", false)
+            .build();
+
+        Node node = new BenchmarkNode(settings, configDir, List.of(Netty4Plugin.class, RedisKnnPlugin.class));
+        node.start();
+        return node;
+    }
+
+    private static Dataset generateDataset(Config cfg) {
+        Random rnd = new Random(cfg.seed());
+        int dims = cfg.dims();
+        int clusters = cfg.clusters();
+
+        float[][] centroids = new float[clusters][dims];
+        for (int c = 0; c < clusters; c++) {
+            for (int d = 0; d < dims; d++) {
+                centroids[c][d] = (float) rnd.nextGaussian();
+            }
+            normalizeInPlace(centroids[c]);
+        }
+
+        float[][] docVectors = new float[cfg.docs()][dims];
+        String[] titles = new String[cfg.docs()];
+        String[] categories = new String[cfg.docs()];
+        double[] prices = new double[cfg.docs()];
+
+        // Dimension-scaled Gaussian noise so intra-cluster cosine similarity stays realistic (~0.75-0.90)
+        // regardless of vector dimension (128d, 384d, 768d, etc.).
+        double noiseSigma = 0.75 / Math.sqrt(dims);
+        for (int i = 0; i < cfg.docs(); i++) {
+            float[] center = centroids[i % clusters];
+            float[] vec = docVectors[i];
+            for (int d = 0; d < dims; d++) {
+                vec[d] = center[d] + (float) (rnd.nextGaussian() * noiseSigma);
+            }
+            normalizeInPlace(vec);
+
+            categories[i] = "cat_" + (i % NUM_CATEGORIES);
+            prices[i] = Math.round((15.0 + rnd.nextDouble() * 485.0) * 100.0) / 100.0;
+            String w1 = VOCAB[rnd.nextInt(VOCAB.length)];
+            String w2 = VOCAB[rnd.nextInt(VOCAB.length)];
+            String w3 = VOCAB[rnd.nextInt(VOCAB.length)];
+            String w4 = VOCAB[rnd.nextInt(VOCAB.length)];
+            titles[i] = w1 + " " + w2 + " " + w3 + " " + w4 + " item " + i;
+        }
+
+        float[][] queryVectors = new float[cfg.queryCount()][dims];
+        String[] queryLexical = new String[cfg.queryCount()];
+        String[] queryRescore = new String[cfg.queryCount()];
+        for (int q = 0; q < cfg.queryCount(); q++) {
+            float[] center = centroids[rnd.nextInt(clusters)];
+            float[] vec = queryVectors[q];
+            for (int d = 0; d < dims; d++) {
+                vec[d] = center[d] + (float) (rnd.nextGaussian() * noiseSigma);
+            }
+            normalizeInPlace(vec);
+            queryLexical[q] = QUERY_TERMS[q % QUERY_TERMS.length];
+            queryRescore[q] = RESCORE_TERMS[q % RESCORE_TERMS.length];
+        }
+
+        return new Dataset(docVectors, titles, categories, prices, queryVectors, queryLexical, queryRescore);
+    }
+
+    private static void normalizeInPlace(float[] v) {
+        double sumSq = 0.0;
+        for (float f : v) {
+            sumSq += (double) f * f;
+        }
+        float invNorm = sumSq > 0.0 ? (float) (1.0 / Math.sqrt(sumSq)) : 1.0f;
+        for (int i = 0; i < v.length; i++) {
+            v[i] *= invNorm;
+        }
+    }
+
+    @SuppressForbidden(reason = "CLI benchmark tool prints indexing progress to stdout")
+    private static IndexStats buildAndPopulateIndices(HttpClient http, String esBaseUrl, Config cfg, Dataset data) throws Exception {
+        // Delete any pre-existing indices cleanly
+        httpRequest(http, "DELETE", esBaseUrl + "/" + ES_KNN_INDEX, null, true);
+        httpRequest(http, "DELETE", esBaseUrl + "/" + REDIS_KNN_INDEX, null, true);
+
+        // 1. Create ES native KNN index (unquantized FLOAT32 HNSW, COSINE, M, ef_construction)
+        String esKnnMapping = String.format(Locale.ROOT, """
+            {
+              "settings": {
+                "index.number_of_shards": %d,
+                "index.number_of_replicas": 0,
+                "index.refresh_interval": "-1",
+                "index.requests.cache.enable": false
+              },
+              "mappings": {
+                "properties": {
+                  "ext_id": { "type": "long" },
+                  "title": { "type": "text" },
+                  "category": { "type": "keyword" },
+                  "price": { "type": "double" },
+                  "embedding": {
+                    "type": "dense_vector",
+                    "dims": %d,
+                    "element_type": "float",
+                    "index": true,
+                    "similarity": "cosine",
+                    "index_options": {
+                      "type": "hnsw",
+                      "m": %d,
+                      "ef_construction": %d
+                    }
+                  }
+                }
+              }
+            }
+            """, cfg.shards(), cfg.dims(), cfg.hnswM(), cfg.efConstruction());
+        httpRequest(http, "PUT", esBaseUrl + "/" + ES_KNN_INDEX, esKnnMapping, false);
+
+        // 2. Create ES index for redis_knn (identical settings & fields, NO dense_vector)
+        String esRedisMapping = String.format(Locale.ROOT, """
+            {
+              "settings": {
+                "index.number_of_shards": %d,
+                "index.number_of_replicas": 0,
+                "index.refresh_interval": "-1",
+                "index.requests.cache.enable": false
+              },
+              "mappings": {
+                "properties": {
+                  "ext_id": { "type": "long" },
+                  "title": { "type": "text" },
+                  "category": { "type": "keyword" },
+                  "price": { "type": "double" }
+                }
+              }
+            }
+            """, cfg.shards());
+        httpRequest(http, "PUT", esBaseUrl + "/" + REDIS_KNN_INDEX, esRedisMapping, false);
+
+        // 3. Bulk index bench_es_knn
+        System.out.printf(Locale.ROOT, "Indexing %,d docs into [%s] (ES native HNSW)...%n", cfg.docs(), ES_KNN_INDEX);
+        long t0 = System.nanoTime();
+        bulkIndexEs(http, esBaseUrl, ES_KNN_INDEX, data, true);
+        httpRequest(http, "POST", esBaseUrl + "/" + ES_KNN_INDEX + "/_refresh", "", false);
+        double esKnnIndexSec = nanosToSec(System.nanoTime() - t0);
+
+        long tFm0 = System.nanoTime();
+        httpRequest(http, "POST", esBaseUrl + "/" + ES_KNN_INDEX + "/_forcemerge?max_num_segments=1", "", false);
+        double esKnnForceMergeSec = nanosToSec(System.nanoTime() - tFm0);
+        long esKnnStoreBytes = fetchStoreSizeBytes(http, esBaseUrl, ES_KNN_INDEX);
+
+        // 4. Bulk index bench_redis_knn (ES lexical + ext_id side)
+        System.out.printf(Locale.ROOT, "Indexing %,d docs into [%s] (ES without vectors)...%n", cfg.docs(), REDIS_KNN_INDEX);
+        long t1 = System.nanoTime();
+        bulkIndexEs(http, esBaseUrl, REDIS_KNN_INDEX, data, false);
+        httpRequest(http, "POST", esBaseUrl + "/" + REDIS_KNN_INDEX + "/_refresh", "", false);
+        double esRedisIndexSec = nanosToSec(System.nanoTime() - t1);
+
+        long tFm1 = System.nanoTime();
+        httpRequest(http, "POST", esBaseUrl + "/" + REDIS_KNN_INDEX + "/_forcemerge?max_num_segments=1", "", false);
+        double esRedisForceMergeSec = nanosToSec(System.nanoTime() - tFm1);
+        long esRedisStoreBytes = fetchStoreSizeBytes(http, esBaseUrl, REDIS_KNN_INDEX);
+
+        // 5. Reset & populate standalone Redis RediSearch HNSW index
+        System.out.printf(
+            Locale.ROOT,
+            "Indexing %,d vectors into standalone Redis [%s] (FLOAT32 HNSW M=%d EF_CONSTRUCTION=%d EF_RUNTIME=%d)...%n",
+            cfg.docs(),
+            REDIS_FT_INDEX,
+            cfg.hnswM(),
+            cfg.efConstruction(),
+            cfg.efSearch()
+        );
+        long t2 = System.nanoTime();
+        populateRedis(cfg, data);
+        double redisIndexSec = nanosToSec(System.nanoTime() - t2);
+        long[] redisMem = fetchRedisMemoryBytes(cfg.redisHost(), cfg.redisPort());
+
+        return new IndexStats(
+            esKnnIndexSec,
+            esKnnForceMergeSec,
+            esKnnStoreBytes,
+            esRedisIndexSec,
+            esRedisForceMergeSec,
+            esRedisStoreBytes,
+            redisIndexSec,
+            redisMem[0],
+            redisMem[1]
+        );
+    }
+
+    private static void bulkIndexEs(HttpClient http, String esBaseUrl, String indexName, Dataset data, boolean includeVectors)
+        throws Exception {
+        int n = data.docVectors().length;
+        StringBuilder sb = new StringBuilder(BULK_BATCH_SIZE * (includeVectors ? 4096 : 256));
+        for (int i = 0; i < n; i++) {
+            sb.append("{\"index\":{\"_index\":\"").append(indexName).append("\",\"_id\":\"").append(i).append("\"}}\n");
+            sb.append("{\"ext_id\":")
+                .append(i)
+                .append(",\"title\":\"")
+                .append(data.titles()[i])
+                .append("\",\"category\":\"")
+                .append(data.categories()[i])
+                .append("\",\"price\":")
+                .append(data.prices()[i]);
+            if (includeVectors) {
+                sb.append(",\"embedding\":");
+                appendFloatArrayJson(sb, data.docVectors()[i]);
+            }
+            sb.append("}\n");
+
+            if ((i + 1) % BULK_BATCH_SIZE == 0 || i == n - 1) {
+                String resp = httpRequest(http, "POST", esBaseUrl + "/_bulk", sb.toString(), false);
+                if (resp.contains("\"errors\":true")) {
+                    throw new IllegalStateException(
+                        "Bulk indexing had errors into " + indexName + ": " + resp.substring(0, Math.min(500, resp.length()))
+                    );
+                }
+                sb.setLength(0);
+            }
+        }
+    }
+
+    private record RespError(String message) {}
+
+    private static byte[] encodeFloatVectorLittleEndian(float[] vector) {
+        ByteBuffer buf = ByteBuffer.allocate(vector.length * Float.BYTES).order(ByteOrder.LITTLE_ENDIAN);
+        for (float v : vector) {
+            buf.putFloat(v);
+        }
+        return buf.array();
+    }
+
+    private static void writeRespCommand(BufferedOutputStream out, byte[]... args) throws IOException {
+        out.write('*');
+        out.write(ascii(Integer.toString(args.length)));
+        out.write('\r');
+        out.write('\n');
+        for (byte[] arg : args) {
+            out.write('$');
+            out.write(ascii(Integer.toString(arg.length)));
+            out.write('\r');
+            out.write('\n');
+            out.write(arg);
+            out.write('\r');
+            out.write('\n');
+        }
+    }
+
+    private static String readRespLine(InputStream in) throws IOException {
+        ByteArrayOutputStream buf = new ByteArrayOutputStream(64);
+        int prev = -1;
+        while (true) {
+            int b = in.read();
+            if (b < 0) {
+                throw new EOFException("Unexpected EOF from Redis");
+            }
+            if (prev == '\r' && b == '\n') {
+                byte[] raw = buf.toByteArray();
+                return new String(raw, 0, raw.length - 1, StandardCharsets.UTF_8);
+            }
+            buf.write(b);
+            prev = b;
+        }
+    }
+
+    private static Object readRespValue(InputStream in) throws IOException {
+        int prefix = in.read();
+        if (prefix < 0) {
+            throw new EOFException("Unexpected EOF from Redis");
+        }
+        return switch (prefix) {
+            case '+' -> readRespLine(in);
+            case '-' -> new RespError(readRespLine(in));
+            case ':' -> Long.parseLong(readRespLine(in));
+            case '$' -> {
+                int len = Integer.parseInt(readRespLine(in));
+                if (len < 0) {
+                    yield null;
+                }
+                byte[] data = in.readNBytes(len);
+                if (data.length != len) {
+                    throw new EOFException("Truncated RESP bulk string");
+                }
+                int cr = in.read();
+                int lf = in.read();
+                if (cr != '\r' || lf != '\n') {
+                    throw new IOException("Expected CRLF after RESP bulk string");
+                }
+                yield data;
+            }
+            case '*' -> {
+                int count = Integer.parseInt(readRespLine(in));
+                if (count < 0) {
+                    yield null;
+                }
+                List<Object> list = new ArrayList<>(count);
+                for (int i = 0; i < count; i++) {
+                    list.add(readRespValue(in));
+                }
+                yield list;
+            }
+            default -> throw new IOException("Unexpected RESP2 prefix byte: " + (char) prefix);
+        };
+    }
+
+    private static Object sendSyncRedis(BufferedOutputStream out, BufferedInputStream in, byte[]... args) throws IOException {
+        writeRespCommand(out, args);
+        out.flush();
+        return readRespValue(in);
+    }
+
+    @SuppressForbidden(reason = "Benchmark bulk loader opens a direct loopback TCP socket to standalone Redis")
+    private static void populateRedis(Config cfg, Dataset data) throws Exception {
+        try (Socket socket = new Socket()) {
+            socket.connect(new InetSocketAddress(InetAddress.getByName(cfg.redisHost()), cfg.redisPort()), 5000);
+            socket.setSoTimeout(30_000);
+            socket.setTcpNoDelay(true);
+
+            BufferedOutputStream out = new BufferedOutputStream(socket.getOutputStream(), 1 << 20);
+            BufferedInputStream in = new BufferedInputStream(socket.getInputStream(), 1 << 20);
+
+            // Clean slate in standalone benchmark Redis
+            sendSyncRedis(out, in, ascii("FLUSHALL"));
+
+            // Create RediSearch HNSW index with exact apples-to-apples HNSW settings
+            Object createReply = sendSyncRedis(
+                out,
+                in,
+                ascii("FT.CREATE"),
+                ascii(REDIS_FT_INDEX),
+                ascii("ON"),
+                ascii("HASH"),
+                ascii("PREFIX"),
+                ascii("1"),
+                ascii("doc:"),
+                ascii("SCHEMA"),
+                ascii("ext_id"),
+                ascii("NUMERIC"),
+                ascii("category"),
+                ascii("TAG"),
+                ascii("embedding"),
+                ascii("VECTOR"),
+                ascii("HNSW"),
+                ascii("14"),
+                ascii("TYPE"),
+                ascii("FLOAT32"),
+                ascii("DIM"),
+                ascii(Integer.toString(cfg.dims())),
+                ascii("DISTANCE_METRIC"),
+                ascii("COSINE"),
+                ascii("M"),
+                ascii(Integer.toString(cfg.hnswM())),
+                ascii("EF_CONSTRUCTION"),
+                ascii(Integer.toString(cfg.efConstruction())),
+                ascii("EF_RUNTIME"),
+                ascii(Integer.toString(cfg.efSearch())),
+                ascii("INITIAL_CAP"),
+                ascii(Integer.toString(cfg.docs()))
+            );
+            if (createReply instanceof RespError err) {
+                throw new IllegalStateException("FT.CREATE failed: " + err.message());
+            }
+
+            // Pipelined HSET batches
+            int n = data.docVectors().length;
+            byte[] hsetCmd = ascii("HSET");
+            byte[] extIdKey = ascii("ext_id");
+            byte[] catKey = ascii("category");
+            byte[] embKey = ascii("embedding");
+
+            int inFlight = 0;
+            for (int i = 0; i < n; i++) {
+                String idStr = Integer.toString(i);
+                writeRespCommand(
+                    out,
+                    hsetCmd,
+                    ascii("doc:" + idStr),
+                    extIdKey,
+                    ascii(idStr),
+                    catKey,
+                    ascii(data.categories()[i]),
+                    embKey,
+                    encodeFloatVectorLittleEndian(data.docVectors()[i])
+                );
+                inFlight++;
+
+                if (inFlight == REDIS_PIPELINE_BATCH || i == n - 1) {
+                    out.flush();
+                    for (int r = 0; r < inFlight; r++) {
+                        Object reply = readRespValue(in);
+                        if (reply instanceof RespError err) {
+                            throw new IllegalStateException("Redis HSET failed: " + err.message());
+                        }
+                    }
+                    inFlight = 0;
+                }
+            }
+        }
+    }
+
+    @SuppressForbidden(reason = "Benchmark setup verifies standalone Redis availability over TCP")
+    private static void verifyRedisReady(String host, int port) throws Exception {
+        try (Socket socket = new Socket()) {
+            socket.connect(new InetSocketAddress(InetAddress.getByName(host), port), 3000);
+            socket.setSoTimeout(3000);
+            BufferedOutputStream out = new BufferedOutputStream(socket.getOutputStream());
+            BufferedInputStream in = new BufferedInputStream(socket.getInputStream());
+
+            Object pong = sendSyncRedis(out, in, ascii("PING"));
+            if ("PONG".equals(pong) == false) {
+                throw new IllegalStateException("Unexpected PING reply from Redis: " + pong);
+            }
+            Object list = sendSyncRedis(out, in, ascii("FT._LIST"));
+            if (list instanceof RespError err) {
+                throw new IllegalStateException("RediSearch module not loaded on Redis " + host + ":" + port + ": " + err.message());
+            }
+        } catch (IOException e) {
+            throw new IllegalStateException(
+                "Cannot reach standalone Redis with RediSearch at "
+                    + host
+                    + ":"
+                    + port
+                    + ". Start it via plugins/redis-knn/benchmark/run-benchmark.sh or docker compose.",
+                e
+            );
+        }
+    }
+
+    @SuppressForbidden(reason = "Benchmark reads Redis INFO MEMORY over TCP")
+    private static long[] fetchRedisMemoryBytes(String host, int port) throws Exception {
+        try (Socket socket = new Socket()) {
+            socket.connect(new InetSocketAddress(InetAddress.getByName(host), port), 3000);
+            socket.setSoTimeout(3000);
+            BufferedOutputStream out = new BufferedOutputStream(socket.getOutputStream());
+            BufferedInputStream in = new BufferedInputStream(socket.getInputStream());
+
+            Object infoObj = sendSyncRedis(out, in, ascii("INFO"), ascii("MEMORY"));
+            String info = infoObj instanceof byte[] b ? new String(b, StandardCharsets.UTF_8) : String.valueOf(infoObj);
+            long used = 0L;
+            long rss = 0L;
+            for (String line : info.split("\r?\n")) {
+                if (line.startsWith("used_memory:")) {
+                    used = Long.parseLong(line.substring("used_memory:".length()).trim());
+                } else if (line.startsWith("used_memory_rss:")) {
+                    rss = Long.parseLong(line.substring("used_memory_rss:".length()).trim());
+                }
+            }
+            return new long[] { used, rss };
+        }
+    }
+
+    private static RecallReport verifyRecallAndScoreParity(HttpClient http, String esBaseUrl, Config cfg, Dataset data) throws Exception {
+        int sample = cfg.recallSample();
+        int k = 10;
+        String[] esPayloads = buildEsKnnPayloads(data, k, cfg.efSearch(), null);
+        String[] redisPayloads = buildRedisKnnPayloads(data, k, null, null);
+
+        double esRecallSum = 0.0;
+        double redisRecallSum = 0.0;
+        double maxScoreDelta = 0.0;
+        int overlapCount = 0;
+
+        for (int q = 0; q < sample; q++) {
+            Set<Integer> truth = bruteForceTopK(data.docVectors(), data.queryVectors()[q], k);
+
+            Map<Integer, Double> esHits = parseHitsScores(
+                httpRequest(http, "POST", esBaseUrl + "/" + ES_KNN_INDEX + "/_search", esPayloads[q], false)
+            );
+            Map<Integer, Double> redisHits = parseHitsScores(
+                httpRequest(http, "POST", esBaseUrl + "/" + REDIS_KNN_INDEX + "/_search", redisPayloads[q], false)
+            );
+
+            int esFound = 0;
+            for (Integer id : esHits.keySet()) {
+                if (truth.contains(id)) {
+                    esFound++;
+                }
+            }
+            int redisFound = 0;
+            for (Integer id : redisHits.keySet()) {
+                if (truth.contains(id)) {
+                    redisFound++;
+                }
+            }
+            esRecallSum += (double) esFound / k;
+            redisRecallSum += (double) redisFound / k;
+
+            for (Map.Entry<Integer, Double> e : esHits.entrySet()) {
+                Double rScore = redisHits.get(e.getKey());
+                if (rScore != null) {
+                    maxScoreDelta = Math.max(maxScoreDelta, Math.abs(e.getValue() - rScore));
+                    overlapCount++;
+                }
+            }
+        }
+
+        return new RecallReport(esRecallSum / sample, redisRecallSum / sample, maxScoreDelta, overlapCount);
+    }
+
+    private static Set<Integer> bruteForceTopK(float[][] docs, float[] query, int k) {
+        // Min-heap of [docId, dotProduct] (vectors are unit-normalized, so dot == cosine similarity)
+        PriorityQueue<double[]> heap = new PriorityQueue<>(k + 1, Comparator.comparingDouble(a -> a[1]));
+        for (int i = 0; i < docs.length; i++) {
+            float[] v = docs[i];
+            double dot = 0.0;
+            for (int d = 0; d < query.length; d++) {
+                dot += (double) v[d] * query[d];
+            }
+            if (heap.size() < k) {
+                heap.offer(new double[] { i, dot });
+            } else if (dot > heap.peek()[1]) {
+                heap.poll();
+                heap.offer(new double[] { i, dot });
+            }
+        }
+        Set<Integer> ids = new HashSet<>(k * 2);
+        for (double[] entry : heap) {
+            ids.add((int) entry[0]);
+        }
+        return ids;
+    }
+
+    private static Map<Integer, Double> parseHitsScores(String json) throws IOException {
+        Map<Integer, Double> scores = new LinkedHashMap<>();
+        try (XContentParser parser = XContentType.JSON.xContent().createParser(XContentParserConfiguration.EMPTY, json)) {
+            Map<String, Object> root = parser.map();
+            if (root.containsKey("phase_failures")) {
+                throw new IllegalStateException("Unexpected phase_failures in search response: " + root.get("phase_failures"));
+            }
+            @SuppressWarnings("unchecked")
+            Map<String, Object> hitsObj = (Map<String, Object>) root.get("hits");
+            @SuppressWarnings("unchecked")
+            List<Map<String, Object>> hitList = (List<Map<String, Object>>) hitsObj.get("hits");
+            for (Map<String, Object> h : hitList) {
+                int id = Integer.parseInt(String.valueOf(h.get("_id")));
+                double score = ((Number) h.get("_score")).doubleValue();
+                scores.put(id, score);
+            }
+        }
+        return scores;
+    }
+
+    private static String[] buildEsKnnPayloads(Dataset data, int k, int numCandidates, String categoryFilter) {
+        int qCount = data.queryVectors().length;
+        String[] payloads = new String[qCount];
+        for (int q = 0; q < qCount; q++) {
+            StringBuilder sb = new StringBuilder(4096);
+            sb.append("{\"size\":10,\"_source\":[\"ext_id\",\"title\",\"category\",\"price\"],\"query\":{\"knn\":{");
+            sb.append("\"field\":\"embedding\",\"query_vector\":");
+            appendFloatArrayJson(sb, data.queryVectors()[q]);
+            sb.append(",\"k\":").append(k);
+            sb.append(",\"num_candidates\":").append(numCandidates);
+            if (categoryFilter != null) {
+                sb.append(",\"filter\":[{\"term\":{\"category\":\"").append(categoryFilter).append("\"}}]");
+            }
+            sb.append("}}}");
+            payloads[q] = sb.toString();
+        }
+        return payloads;
+    }
+
+    private static String[] buildRedisKnnPayloads(Dataset data, int k, String esCategoryFilter, String redisFilter) {
+        int qCount = data.queryVectors().length;
+        String[] payloads = new String[qCount];
+        for (int q = 0; q < qCount; q++) {
+            StringBuilder sb = new StringBuilder(4096);
+            sb.append("{\"size\":10,\"_source\":[\"ext_id\",\"title\",\"category\",\"price\"],\"query\":");
+            if (esCategoryFilter != null) {
+                sb.append("{\"bool\":{\"filter\":[{\"term\":{\"category\":\"").append(esCategoryFilter).append("\"}}],\"must\":[");
+            }
+            sb.append("{\"redis_knn\":{");
+            sb.append("\"index\":\"").append(REDIS_FT_INDEX).append("\",");
+            sb.append("\"vector_field\":\"embedding\",");
+            sb.append("\"vector\":");
+            appendFloatArrayJson(sb, data.queryVectors()[q]);
+            sb.append(",\"id_field\":\"ext_id\"");
+            sb.append(",\"k\":").append(k);
+            sb.append(",\"target_index\":\"").append(REDIS_KNN_INDEX).append("\"");
+            if (redisFilter != null) {
+                sb.append(",\"redis_filter\":\"").append(redisFilter).append("\"");
+            }
+            sb.append(",\"distance_metric\":\"cosine\",\"fallback_on_error\":false}}");
+            if (esCategoryFilter != null) {
+                sb.append("]}}");
+            }
+            sb.append("}");
+            payloads[q] = sb.toString();
+        }
+        return payloads;
+    }
+
+    private static String[] buildEsHybridPayloads(Dataset data, int k, int numCandidates) {
+        int qCount = data.queryVectors().length;
+        String[] payloads = new String[qCount];
+        for (int q = 0; q < qCount; q++) {
+            StringBuilder sb = new StringBuilder(4096);
+            sb.append("{\"size\":10,\"_source\":[\"ext_id\",\"title\",\"category\",\"price\"],\"query\":{\"bool\":{\"should\":[");
+            sb.append("{\"match\":{\"title\":\"").append(data.queryLexical()[q]).append("\"}},");
+            sb.append("{\"knn\":{\"field\":\"embedding\",\"query_vector\":");
+            appendFloatArrayJson(sb, data.queryVectors()[q]);
+            sb.append(",\"k\":").append(k);
+            sb.append(",\"num_candidates\":").append(numCandidates);
+            sb.append(",\"boost\":2.0}}");
+            sb.append("],\"minimum_should_match\":1}},");
+            sb.append("\"aggs\":{\"by_category\":{\"terms\":{\"field\":\"category\"}},\"avg_price\":{\"avg\":{\"field\":\"price\"}}},");
+            sb.append("\"rescore\":{\"window_size\":50,\"query\":{\"rescore_query\":{\"match\":{\"title\":\"")
+                .append(data.queryRescore()[q])
+                .append("\"}},\"query_weight\":0.7,\"rescore_query_weight\":1.5}}}");
+            payloads[q] = sb.toString();
+        }
+        return payloads;
+    }
+
+    private static String[] buildRedisHybridPayloads(Dataset data, int k) {
+        int qCount = data.queryVectors().length;
+        String[] payloads = new String[qCount];
+        for (int q = 0; q < qCount; q++) {
+            StringBuilder sb = new StringBuilder(4096);
+            sb.append("{\"size\":10,\"_source\":[\"ext_id\",\"title\",\"category\",\"price\"],\"query\":{\"bool\":{\"should\":[");
+            sb.append("{\"match\":{\"title\":\"").append(data.queryLexical()[q]).append("\"}},");
+            sb.append("{\"redis_knn\":{\"index\":\"").append(REDIS_FT_INDEX).append("\",\"vector_field\":\"embedding\",\"vector\":");
+            appendFloatArrayJson(sb, data.queryVectors()[q]);
+            sb.append(",\"id_field\":\"ext_id\",\"k\":").append(k);
+            sb.append(",\"target_index\":\"").append(REDIS_KNN_INDEX).append("\"");
+            sb.append(",\"distance_metric\":\"cosine\",\"boost\":2.0,\"fallback_on_error\":false}}");
+            sb.append("],\"minimum_should_match\":1}},");
+            sb.append("\"aggs\":{\"by_category\":{\"terms\":{\"field\":\"category\"}},\"avg_price\":{\"avg\":{\"field\":\"price\"}}},");
+            sb.append("\"rescore\":{\"window_size\":50,\"query\":{\"rescore_query\":{\"match\":{\"title\":\"")
+                .append(data.queryRescore()[q])
+                .append("\"}},\"query_weight\":0.7,\"rescore_query_weight\":1.5}}}");
+            payloads[q] = sb.toString();
+        }
+        return payloads;
+    }
+
+    private static LatencyStats measureWorkload(
+        String scenario,
+        String engine,
+        HttpClient http,
+        String url,
+        String[] bodies,
+        int concurrency,
+        int totalRequests,
+        boolean isEsKnn
+    ) throws Exception {
+        long startNs = System.nanoTime();
+        long[] latenciesNs = runWorkload(http, url, bodies, concurrency, totalRequests, isEsKnn);
+        long elapsedNs = System.nanoTime() - startNs;
+
+        Arrays.sort(latenciesNs);
+        double sumNs = 0.0;
+        for (long l : latenciesNs) {
+            sumNs += l;
+        }
+        double elapsedSec = nanosToSec(elapsedNs);
+        double qps = totalRequests / elapsedSec;
+        double avgMs = (sumNs / latenciesNs.length) / 1_000_000.0;
+        double p50Ms = percentileMs(latenciesNs, 0.50);
+        double p95Ms = percentileMs(latenciesNs, 0.95);
+        double p99Ms = percentileMs(latenciesNs, 0.99);
+        double maxMs = latenciesNs[latenciesNs.length - 1] / 1_000_000.0;
+
+        return new LatencyStats(scenario, engine, concurrency, totalRequests, elapsedSec, qps, avgMs, p50Ms, p95Ms, p99Ms, maxMs);
+    }
+
+    private static long[] runWorkload(HttpClient http, String url, String[] bodies, int concurrency, int totalRequests, boolean isEsKnn)
+        throws Exception {
+        long[] latencies = new long[totalRequests];
+        AtomicInteger cursor = new AtomicInteger(0);
+        URI uri = URI.create(url);
+
+        ExecutorService pool = Executors.newFixedThreadPool(concurrency);
+        try {
+            List<Callable<Void>> workers = new ArrayList<>(concurrency);
+            for (int w = 0; w < concurrency; w++) {
+                workers.add(() -> {
+                    while (true) {
+                        int idx = cursor.getAndIncrement();
+                        if (idx >= totalRequests) {
+                            return null;
+                        }
+                        String body = bodies[idx % bodies.length];
+                        HttpRequest req = HttpRequest.newBuilder(uri)
+                            .timeout(Duration.ofSeconds(15))
+                            .header("Content-Type", "application/json")
+                            .POST(HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8))
+                            .build();
+                        long t0 = System.nanoTime();
+                        HttpResponse<String> resp = http.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+                        long dt = System.nanoTime() - t0;
+                        if (resp.statusCode() != 200) {
+                            throw new IllegalStateException(
+                                (isEsKnn ? "es_knn" : "redis_knn") + " search returned HTTP " + resp.statusCode() + ": " + resp.body()
+                            );
+                        }
+                        String respBody = resp.body();
+                        if (respBody.contains("\"phase_failures\"") || respBody.contains("\"timed_out\":true")) {
+                            throw new IllegalStateException("Degraded or timed-out search response: " + respBody);
+                        }
+                        latencies[idx] = dt;
+                    }
+                });
+            }
+            List<Future<Void>> futures = pool.invokeAll(workers);
+            for (Future<Void> f : futures) {
+                f.get();
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+        return latencies;
+    }
+
+    private static double percentileMs(long[] sortedNs, double p) {
+        int idx = Math.min(sortedNs.length - 1, Math.max(0, (int) Math.ceil(p * sortedNs.length) - 1));
+        return sortedNs[idx] / 1_000_000.0;
+    }
+
+    private static void waitForEsGreen(HttpClient http, String esBaseUrl) throws Exception {
+        httpRequest(http, "GET", esBaseUrl + "/_cluster/health?wait_for_status=green&timeout=30s", null, false);
+    }
+
+    private static long fetchStoreSizeBytes(HttpClient http, String esBaseUrl, String indexName) throws Exception {
+        String json = httpRequest(http, "GET", esBaseUrl + "/" + indexName + "/_stats/store", null, false);
+        try (XContentParser parser = XContentType.JSON.xContent().createParser(XContentParserConfiguration.EMPTY, json)) {
+            Map<String, Object> root = parser.map();
+            @SuppressWarnings("unchecked")
+            Map<String, Object> all = (Map<String, Object>) root.get("_all");
+            @SuppressWarnings("unchecked")
+            Map<String, Object> total = (Map<String, Object>) all.get("total");
+            @SuppressWarnings("unchecked")
+            Map<String, Object> store = (Map<String, Object>) total.get("store");
+            return ((Number) store.get("size_in_bytes")).longValue();
+        }
+    }
+
+    private static String httpRequest(HttpClient http, String method, String url, String body, boolean ignore404) throws Exception {
+        HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofMinutes(2));
+        if (body != null) {
+            builder.header("Content-Type", "application/json");
+            builder.method(method, HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8));
+        } else {
+            builder.method(method, HttpRequest.BodyPublishers.noBody());
+        }
+        HttpResponse<String> resp = http.send(builder.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        if (resp.statusCode() == 404 && ignore404) {
+            return resp.body();
+        }
+        if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
+            throw new IllegalStateException(method + " " + url + " failed (" + resp.statusCode() + "): " + resp.body());
+        }
+        return resp.body();
+    }
+
+    private static void appendFloatArrayJson(StringBuilder sb, float[] arr) {
+        sb.append('[');
+        for (int i = 0; i < arr.length; i++) {
+            if (i > 0) {
+                sb.append(',');
+            }
+            sb.append(arr[i]);
+        }
+        sb.append(']');
+    }
+
+    private static byte[] ascii(String s) {
+        return s.getBytes(StandardCharsets.US_ASCII);
+    }
+
+    private static double nanosToSec(long ns) {
+        return ns / 1_000_000_000.0;
+    }
+
+    private static String humanBytes(long bytes) {
+        if (bytes < 1024L) {
+            return bytes + " B";
+        }
+        double mb = bytes / (1024.0 * 1024.0);
+        if (mb < 1024.0) {
+            return String.format(Locale.ROOT, "%.2f MiB", mb);
+        }
+        return String.format(Locale.ROOT, "%.2f GiB", mb / 1024.0);
+    }
+
+    @SuppressForbidden(reason = "CLI benchmark tool writes formatted summary to stdout")
+    private static void printBanner(Config cfg) {
+        System.out.println("==============================================================================================");
+        System.out.println("  LOCAL APPLES-TO-APPLES BENCHMARK: Elasticsearch Native KNN vs Elasticsearch + redis_knn");
+        System.out.println("==============================================================================================");
+        System.out.printf(
+            Locale.ROOT,
+            "  Dataset         : %,d docs | %dd FLOAT32 | %d Gaussian clusters | COSINE similarity%n",
+            cfg.docs(),
+            cfg.dims(),
+            cfg.clusters()
+        );
+        System.out.printf(
+            Locale.ROOT,
+            "  HNSW Parity     : M=%d | ef_construction=%d | ef_search=%d (ES num_candidates == Redis EF_RUNTIME)%n",
+            cfg.hnswM(),
+            cfg.efConstruction(),
+            cfg.efSearch()
+        );
+        System.out.printf(
+            Locale.ROOT,
+            "  Topology        : ES shards=%d (1 forced-merged segment/shard) | Redis=1-node standalone (%s:%d)%n",
+            cfg.shards(),
+            cfg.redisHost(),
+            cfg.redisPort()
+        );
+        System.out.printf(
+            Locale.ROOT,
+            "  Load Config     : warmup=%d | measure=%d reqs/cell | concurrency=%s | channels_per_node=%d%n",
+            cfg.warmupIters(),
+            cfg.measureIters(),
+            Arrays.toString(cfg.concurrencies()),
+            cfg.channelsPerNode()
+        );
+        System.out.println("==============================================================================================");
+    }
+
+    @SuppressForbidden(reason = "CLI benchmark tool writes index & footprint summary to stdout")
+    private static void printIndexSummary(IndexStats s) {
+        System.out.println();
+        System.out.println("--- Indexing & Footprint Summary ---");
+        System.out.printf(
+            Locale.ROOT,
+            "  %-28s : index=%.2fs | forcemerge(1seg)=%.2fs | ES disk=%s%n",
+            "ES Native KNN (" + ES_KNN_INDEX + ")",
+            s.esKnnIndexSec(),
+            s.esKnnForceMergeSec(),
+            humanBytes(s.esKnnStoreBytes())
+        );
+        System.out.printf(
+            Locale.ROOT,
+            "  %-28s : index=%.2fs | forcemerge(1seg)=%.2fs | ES disk=%s%n",
+            "ES + redis_knn (ES side)",
+            s.esRedisIndexSec(),
+            s.esRedisForceMergeSec(),
+            humanBytes(s.esRedisStoreBytes())
+        );
+        System.out.printf(
+            Locale.ROOT,
+            "  %-28s : index=%.2fs | Redis used_mem=%s | Redis RSS=%s%n",
+            "ES + redis_knn (Redis side)",
+            s.redisIndexSec(),
+            humanBytes(s.redisUsedMemoryBytes()),
+            humanBytes(s.redisRssMemoryBytes())
+        );
+    }
+
+    @SuppressForbidden(reason = "CLI benchmark tool writes recall & score parity summary to stdout")
+    private static void printRecallSummary(RecallReport r, int sample) {
+        System.out.println();
+        System.out.printf(Locale.ROOT, "--- Exact Ground-Truth Recall@10 & Score Parity (%d unseen queries) ---%n", sample);
+        System.out.printf(Locale.ROOT, "  ES Native KNN Recall@10 : %.4f (%.2f%%)%n", r.esRecallAt10(), r.esRecallAt10() * 100.0);
+        System.out.printf(Locale.ROOT, "  Redis KNN Recall@10     : %.4f (%.2f%%)%n", r.redisRecallAt10(), r.redisRecallAt10() * 100.0);
+        System.out.printf(
+            Locale.ROOT,
+            "  Score Parity            : max |score_es - score_redis| = %.2e across %d overlapping hits%n",
+            r.maxScoreDelta(),
+            r.overlappingPairs()
+        );
+    }
+
+    @SuppressForbidden(reason = "CLI benchmark tool writes comparison table to stdout")
+    private static void printComparisonTable(List<LatencyStats> results) {
+        System.out.println();
+        System.out.println("--- Search Performance Results (Lower latency / Higher QPS is better) ---");
+        System.out.println(
+            "| Scenario | Conc | Engine | QPS | Avg (ms) | p50 (ms) | p95 (ms) | p99 (ms) | Max (ms) | QPS Ratio (redis/es) |"
+        );
+        System.out.println("|---|---:|---|---:|---:|---:|---:|---:|---:|---:|");
+
+        Map<String, Double> esQpsByKey = new HashMap<>();
+        for (LatencyStats st : results) {
+            if ("es_knn".equals(st.engine())) {
+                esQpsByKey.put(st.scenario() + "#" + st.concurrency(), st.qps());
+            }
+        }
+        for (LatencyStats st : results) {
+            String ratioStr = "-";
+            if ("redis_knn".equals(st.engine())) {
+                Double esQps = esQpsByKey.get(st.scenario() + "#" + st.concurrency());
+                if (esQps != null && esQps > 0.0) {
+                    ratioStr = String.format(Locale.ROOT, "%.2fx", st.qps() / esQps);
+                }
+            }
+            System.out.printf(
+                Locale.ROOT,
+                "| %s | %d | %s | %.1f | %.2f | %.2f | %.2f | %.2f | %.2f | %s |%n",
+                st.scenario(),
+                st.concurrency(),
+                st.engine(),
+                st.qps(),
+                st.avgMs(),
+                st.p50Ms(),
+                st.p95Ms(),
+                st.p99Ms(),
+                st.maxMs(),
+                ratioStr
+            );
+        }
+    }
+
+    private static void writeJsonReport(Config cfg, IndexStats idx, RecallReport recall, List<LatencyStats> results) throws IOException {
+        Path parent = cfg.outputJson().toAbsolutePath().getParent();
+        if (parent != null) {
+            Files.createDirectories(parent);
+        }
+        StringBuilder sb = new StringBuilder(4096);
+        sb.append("{\n");
+        sb.append("  \"config\": {\n");
+        sb.append("    \"docs\": ").append(cfg.docs()).append(",\n");
+        sb.append("    \"dims\": ").append(cfg.dims()).append(",\n");
+        sb.append("    \"clusters\": ").append(cfg.clusters()).append(",\n");
+        sb.append("    \"shards\": ").append(cfg.shards()).append(",\n");
+        sb.append("    \"hnsw_m\": ").append(cfg.hnswM()).append(",\n");
+        sb.append("    \"ef_construction\": ").append(cfg.efConstruction()).append(",\n");
+        sb.append("    \"ef_search\": ").append(cfg.efSearch()).append(",\n");
+        sb.append("    \"warmup_iters\": ").append(cfg.warmupIters()).append(",\n");
+        sb.append("    \"measure_iters\": ").append(cfg.measureIters()).append(",\n");
+        sb.append("    \"channels_per_node\": ").append(cfg.channelsPerNode()).append(",\n");
+        sb.append("    \"es_processors\": ").append(cfg.esProcessors()).append("\n");
+        sb.append("  },\n");
+        sb.append("  \"indexing\": {\n");
+        sb.append("    \"es_knn_index_sec\": ").append(String.format(Locale.ROOT, "%.3f", idx.esKnnIndexSec())).append(",\n");
+        sb.append("    \"es_knn_forcemerge_sec\": ").append(String.format(Locale.ROOT, "%.3f", idx.esKnnForceMergeSec())).append(",\n");
+        sb.append("    \"es_knn_store_bytes\": ").append(idx.esKnnStoreBytes()).append(",\n");
+        sb.append("    \"es_redis_index_sec\": ").append(String.format(Locale.ROOT, "%.3f", idx.esRedisIndexSec())).append(",\n");
+        sb.append("    \"es_redis_forcemerge_sec\": ").append(String.format(Locale.ROOT, "%.3f", idx.esRedisForceMergeSec())).append(",\n");
+        sb.append("    \"es_redis_store_bytes\": ").append(idx.esRedisStoreBytes()).append(",\n");
+        sb.append("    \"redis_index_sec\": ").append(String.format(Locale.ROOT, "%.3f", idx.redisIndexSec())).append(",\n");
+        sb.append("    \"redis_used_memory_bytes\": ").append(idx.redisUsedMemoryBytes()).append(",\n");
+        sb.append("    \"redis_rss_memory_bytes\": ").append(idx.redisRssMemoryBytes()).append("\n");
+        sb.append("  },\n");
+        sb.append("  \"recall\": {\n");
+        sb.append("    \"es_recall_at_10\": ").append(String.format(Locale.ROOT, "%.6f", recall.esRecallAt10())).append(",\n");
+        sb.append("    \"redis_recall_at_10\": ").append(String.format(Locale.ROOT, "%.6f", recall.redisRecallAt10())).append(",\n");
+        sb.append("    \"max_score_delta\": ").append(String.format(Locale.ROOT, "%.9f", recall.maxScoreDelta())).append(",\n");
+        sb.append("    \"overlapping_pairs\": ").append(recall.overlappingPairs()).append("\n");
+        sb.append("  },\n");
+        sb.append("  \"results\": [\n");
+        for (int i = 0; i < results.size(); i++) {
+            LatencyStats r = results.get(i);
+            sb.append("    {");
+            sb.append("\"scenario\":\"").append(r.scenario()).append("\",");
+            sb.append("\"engine\":\"").append(r.engine()).append("\",");
+            sb.append("\"concurrency\":").append(r.concurrency()).append(",");
+            sb.append("\"requests\":").append(r.requests()).append(",");
+            sb.append("\"qps\":").append(String.format(Locale.ROOT, "%.2f", r.qps())).append(",");
+            sb.append("\"avg_ms\":").append(String.format(Locale.ROOT, "%.3f", r.avgMs())).append(",");
+            sb.append("\"p50_ms\":").append(String.format(Locale.ROOT, "%.3f", r.p50Ms())).append(",");
+            sb.append("\"p95_ms\":").append(String.format(Locale.ROOT, "%.3f", r.p95Ms())).append(",");
+            sb.append("\"p99_ms\":").append(String.format(Locale.ROOT, "%.3f", r.p99Ms())).append(",");
+            sb.append("\"max_ms\":").append(String.format(Locale.ROOT, "%.3f", r.maxMs()));
+            sb.append("}").append(i + 1 < results.size() ? ",\n" : "\n");
+        }
+        sb.append("  ]\n");
+        sb.append("}\n");
+        Files.writeString(cfg.outputJson(), sb.toString(), StandardCharsets.UTF_8);
+    }
+
+    private static void deleteRecursively(Path dir) {
+        try (var stream = Files.walk(dir)) {
+            stream.sorted(Comparator.reverseOrder()).forEach(p -> {
+                try {
+                    Files.deleteIfExists(p);
+                } catch (IOException ignored) {}
+            });
+        } catch (IOException ignored) {}
+    }
+}

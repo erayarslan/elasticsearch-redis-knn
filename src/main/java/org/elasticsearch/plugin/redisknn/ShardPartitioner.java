@@ -1,0 +1,305 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the "Elastic License
+ * 2.0", the "GNU Affero General Public License v3.0 only", and the "Server Side
+ * Public License v 1"; you may not use this file except in compliance with, at
+ * your election, the "Elastic License 2.0", the "GNU Affero General Public
+ * License v3.0 only", or the "Server Side Public License, v 1".
+ */
+
+package org.elasticsearch.plugin.redisknn;
+
+import org.elasticsearch.cluster.ClusterState;
+import org.elasticsearch.cluster.metadata.IndexAbstraction;
+import org.elasticsearch.cluster.metadata.IndexMetadata;
+import org.elasticsearch.cluster.metadata.ProjectId;
+import org.elasticsearch.cluster.metadata.ProjectMetadata;
+import org.elasticsearch.cluster.routing.IndexRouting;
+import org.elasticsearch.core.Nullable;
+import org.elasticsearch.index.Index;
+import org.elasticsearch.index.IndexMode;
+
+import java.util.Arrays;
+import java.util.List;
+
+/**
+ * Implements Option 2 (Coordinator Broadcast + Murmur3 Routing Partition Offset).
+ * <p>
+ * Resolves {@code target_index} in {@link ClusterState} (accepting a concrete index or single-target alias),
+ * partitions Redis KNN hits into contiguous shard buckets matching Elasticsearch's {@link IndexRouting},
+ * and sorts + deduplicates each slice ascending by non-negative {@code ext_id} (keeping the highest score).
+ */
+public final class ShardPartitioner {
+
+    private ShardPartitioner() {}
+
+    /**
+     * Result of partitioning (or globally sorting) a {@link RedisHitList}.
+     */
+    public record PartitionedHits(@Nullable String indexUuid, @Nullable int[] shardOffsets, long[] ids, float[] scores) {
+        public static final PartitionedHits EMPTY = new PartitionedHits(null, null, new long[0], new float[0]);
+
+        public boolean isEmpty() {
+            return ids.length == 0;
+        }
+
+        public boolean isPartitioned() {
+            return shardOffsets != null && indexUuid != null;
+        }
+    }
+
+    /**
+     * Resolves {@code targetIndex} in {@code clusterState} to a single partitionable {@link IndexMetadata},
+     * or returns {@code null} if partitioning must be skipped.
+     */
+    @Nullable
+    public static IndexMetadata resolvePartitionableIndex(@Nullable ClusterState clusterState, @Nullable String targetIndex) {
+        if (clusterState == null || targetIndex == null || targetIndex.isBlank()) {
+            return null;
+        }
+        ProjectMetadata projectMetadata = clusterState.metadata().getProject(ProjectId.DEFAULT);
+        if (projectMetadata == null) {
+            return null;
+        }
+        IndexAbstraction abstraction = projectMetadata.getIndicesLookup().get(targetIndex);
+        if (abstraction == null) {
+            return null;
+        }
+        IndexAbstraction.Type type = abstraction.getType();
+        if (type != IndexAbstraction.Type.CONCRETE_INDEX && type != IndexAbstraction.Type.ALIAS) {
+            return null;
+        }
+        List<Index> concreteIndices = abstraction.getIndices();
+        if (concreteIndices.size() != 1) {
+            return null;
+        }
+        IndexMetadata meta = projectMetadata.index(concreteIndices.get(0));
+        if (isPartitionable(meta) == false) {
+            return null;
+        }
+        return meta;
+    }
+
+    /**
+     * Returns {@code true} iff documents in {@code meta} are routed solely by {@code _id}
+     * without routing partitioning, custom routing paths, required routing, TSDB mode, or active resharding.
+     */
+    public static boolean isPartitionable(@Nullable IndexMetadata meta) {
+        if (meta == null) {
+            return false;
+        }
+        if (meta.getNumberOfShards() <= 0) {
+            return false;
+        }
+        if (meta.isRoutingPartitionedIndex()) {
+            return false;
+        }
+        if (meta.getRoutingPaths().isEmpty() == false) {
+            return false;
+        }
+        if (meta.getReshardingMetadata() != null) {
+            return false;
+        }
+        if (IndexMode.isTsdb(meta.getIndexMode())) {
+            return false;
+        }
+        if (meta.mapping() != null && meta.mapping().routingRequired()) {
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * Partitions {@code hits} using {@code targetIndex} in {@code clusterState}, or falls back to
+     * a globally sorted unpartitioned layout if {@code targetIndex} cannot be partitioned.
+     */
+    public static PartitionedHits partition(RedisHitList hits, @Nullable ClusterState clusterState, @Nullable String targetIndex) {
+        if (hits == null || hits.isEmpty()) {
+            return PartitionedHits.EMPTY;
+        }
+        IndexMetadata meta = resolvePartitionableIndex(clusterState, targetIndex);
+        return partition(hits, meta);
+    }
+
+    /**
+     * Partitions {@code hits} according to {@code meta} (when non-null and partitionable),
+     * or returns a globally sorted unpartitioned {@link PartitionedHits}.
+     */
+    public static PartitionedHits partition(RedisHitList hits, @Nullable IndexMetadata meta) {
+        if (hits == null || hits.isEmpty()) {
+            return PartitionedHits.EMPTY;
+        }
+        final int count = hits.size();
+        final long[] rawIds = hits.ids();
+        final float[] rawScores = hits.scores();
+
+        if (isPartitionable(meta) == false) {
+            return sortAndDeduplicate(rawIds, rawScores, count);
+        }
+
+        final int numShards = meta.getNumberOfShards();
+        final IndexRouting indexRouting = IndexRouting.fromIndexMetadata(meta);
+
+        final int[] hitShards = new int[count];
+        final int[] shardCounts = new int[numShards];
+        for (int i = 0; i < count; i++) {
+            long extId = rawIds[i];
+            if (extId < 0L) {
+                throw new IllegalArgumentException("ext_id must be non-negative, got [" + extId + "]");
+            }
+            int shard = indexRouting.getShard(Long.toString(extId), null);
+            hitShards[i] = shard;
+            shardCounts[shard]++;
+        }
+
+        final int[] rawOffsets = new int[numShards + 1];
+        final int[] writeCursor = new int[numShards];
+        for (int s = 0; s < numShards; s++) {
+            rawOffsets[s + 1] = rawOffsets[s] + shardCounts[s];
+            writeCursor[s] = rawOffsets[s];
+        }
+
+        final long[] bucketIds = new long[count];
+        final float[] bucketScores = new float[count];
+        for (int i = 0; i < count; i++) {
+            int pos = writeCursor[hitShards[i]]++;
+            bucketIds[pos] = rawIds[i];
+            bucketScores[pos] = rawScores[i];
+        }
+
+        // Sort each shard slice ascending by ext_id and deduplicate in-place keeping the highest score.
+        final int[] finalOffsets = new int[numShards + 1];
+        int outPos = 0;
+        for (int s = 0; s < numShards; s++) {
+            finalOffsets[s] = outPos;
+            int sliceStart = rawOffsets[s];
+            int sliceEnd = rawOffsets[s + 1];
+            if (sliceStart < sliceEnd) {
+                sortRangeById(bucketIds, bucketScores, sliceStart, sliceEnd);
+                outPos = compactDeduplicated(bucketIds, bucketScores, sliceStart, sliceEnd, outPos);
+            }
+        }
+        finalOffsets[numShards] = outPos;
+
+        long[] finalIds = outPos == count ? bucketIds : Arrays.copyOf(bucketIds, outPos);
+        float[] finalScores = outPos == count ? bucketScores : Arrays.copyOf(bucketScores, outPos);
+        return new PartitionedHits(meta.getIndexUUID(), finalOffsets, finalIds, finalScores);
+    }
+
+    /**
+     * Builds a globally sorted, deduplicated copy of {@code (ids, scores)} keeping the highest score
+     * for any duplicate {@code ext_id}. Used both for unpartitioned queries and for the UUID-mismatch
+     * safety fallback in {@link RedisScoreQueryBuilder}.
+     */
+    public static PartitionedHits sortAndDeduplicate(long[] ids, float[] scores) {
+        return sortAndDeduplicate(ids, scores, ids.length);
+    }
+
+    public static PartitionedHits sortAndDeduplicate(long[] ids, float[] scores, int count) {
+        if (count == 0) {
+            return PartitionedHits.EMPTY;
+        }
+        long[] copyIds = Arrays.copyOf(ids, count);
+        float[] copyScores = Arrays.copyOf(scores, count);
+        sortRangeById(copyIds, copyScores, 0, count);
+        int dedupCount = compactDeduplicated(copyIds, copyScores, 0, count, 0);
+        if (dedupCount < count) {
+            copyIds = Arrays.copyOf(copyIds, dedupCount);
+            copyScores = Arrays.copyOf(copyScores, dedupCount);
+        }
+        return new PartitionedHits(null, null, copyIds, copyScores);
+    }
+
+    /**
+     * Compacts a sorted range {@code [sliceStart, sliceEnd)} into {@code [outPos, ...)},
+     * deduplicating equal IDs by retaining the maximum score.
+     */
+    private static int compactDeduplicated(long[] ids, float[] scores, int sliceStart, int sliceEnd, int outPos) {
+        long currentId = ids[sliceStart];
+        float maxScore = scores[sliceStart];
+        for (int i = sliceStart + 1; i < sliceEnd; i++) {
+            if (ids[i] == currentId) {
+                if (scores[i] > maxScore) {
+                    maxScore = scores[i];
+                }
+            } else {
+                ids[outPos] = currentId;
+                scores[outPos] = maxScore;
+                outPos++;
+                currentId = ids[i];
+                maxScore = scores[i];
+            }
+        }
+        ids[outPos] = currentId;
+        scores[outPos] = maxScore;
+        return outPos + 1;
+    }
+
+    /**
+     * In-place heapsort/insertion-sort of parallel {@code (ids, scores)} arrays on {@code [from, to)}
+     * ascending by {@code ids}. Guaranteed O(n log n) worst-case with zero allocations.
+     */
+    static void sortRangeById(long[] ids, float[] scores, int from, int to) {
+        int len = to - from;
+        if (len <= 1) {
+            return;
+        }
+        if (len <= 32) {
+            insertionSort(ids, scores, from, to);
+            return;
+        }
+        // Build max-heap over [0, len) mapped to [from, to)
+        for (int i = (len >>> 1) - 1; i >= 0; i--) {
+            siftDown(ids, scores, from, i, len);
+        }
+        for (int end = len - 1; end > 0; end--) {
+            swap(ids, scores, from, from + end);
+            siftDown(ids, scores, from, 0, end);
+        }
+    }
+
+    private static void insertionSort(long[] ids, float[] scores, int from, int to) {
+        for (int i = from + 1; i < to; i++) {
+            long keyId = ids[i];
+            float keyScore = scores[i];
+            int j = i - 1;
+            while (j >= from && ids[j] > keyId) {
+                ids[j + 1] = ids[j];
+                scores[j + 1] = scores[j];
+                j--;
+            }
+            ids[j + 1] = keyId;
+            scores[j + 1] = keyScore;
+        }
+    }
+
+    private static void siftDown(long[] ids, float[] scores, int offset, int root, int heapSize) {
+        long rootId = ids[offset + root];
+        float rootScore = scores[offset + root];
+        int half = heapSize >>> 1;
+        while (root < half) {
+            int child = (root << 1) + 1;
+            int right = child + 1;
+            if (right < heapSize && ids[offset + right] > ids[offset + child]) {
+                child = right;
+            }
+            if (rootId >= ids[offset + child]) {
+                break;
+            }
+            ids[offset + root] = ids[offset + child];
+            scores[offset + root] = scores[offset + child];
+            root = child;
+        }
+        ids[offset + root] = rootId;
+        scores[offset + root] = rootScore;
+    }
+
+    private static void swap(long[] ids, float[] scores, int a, int b) {
+        long tmpId = ids[a];
+        ids[a] = ids[b];
+        ids[b] = tmpId;
+        float tmpScore = scores[a];
+        scores[a] = scores[b];
+        scores[b] = tmpScore;
+    }
+}

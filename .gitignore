@@ -1,0 +1,6 @@
+build/
+.gradle/
+benchmark/results/*.json
+.idea/
+*.iml
+.DS_Store

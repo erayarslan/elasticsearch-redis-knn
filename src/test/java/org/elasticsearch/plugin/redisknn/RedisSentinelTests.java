@@ -1,0 +1,372 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the "Elastic License
+ * 2.0", the "GNU Affero General Public License v3.0 only", and the "Server Side
+ * Public License v 1"; you may not use this file except in compliance with, at
+ * your election, the "Elastic License 2.0", the "GNU Affero General Public
+ * License v3.0 only", or the "Server Side Public License, v 1".
+ */
+
+package org.elasticsearch.plugin.redisknn;
+
+import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.common.settings.SecureString;
+import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.test.ESTestCase;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+
+import static org.hamcrest.Matchers.equalTo;
+
+/**
+ * Tests Redis Sentinel discovery, separate Sentinel vs data-node authentication,
+ * replica reads without cluster {@code READONLY}, unhealthy replica filtering,
+ * Sentinel failover, master failover, and multi-shard Sentinel scatter-gather.
+ */
+public class RedisSentinelTests extends ESTestCase {
+
+    public void testSentinelMasterDiscoveryAndFailover() throws Exception {
+        ExecutorService executor = Executors.newFixedThreadPool(4);
+        List<MockRedisServer> servers = new ArrayList<>();
+        AtomicReference<RedisEndpoint> activeMasterRef = new AtomicReference<>();
+
+        try {
+            MockRedisServer oldMaster = new MockRedisServer(
+                args -> MockRedisServer.encodeFtSearchReply("ext_id", new long[] { 101L }, new float[] { 0.2f })
+            );
+            MockRedisServer newMaster = new MockRedisServer(
+                args -> MockRedisServer.encodeFtSearchReply("ext_id", new long[] { 202L }, new float[] { 0.1f })
+            );
+            servers.add(oldMaster);
+            servers.add(newMaster);
+            activeMasterRef.set(new RedisEndpoint("127.0.0.1", oldMaster.port()));
+
+            MockRedisServer sentinel = new MockRedisServer(args -> {
+                String cmd = new String(args.get(0), StandardCharsets.US_ASCII);
+                if ("SENTINEL".equals(cmd) && "GET-MASTER-ADDR-BY-NAME".equals(new String(args.get(1), StandardCharsets.US_ASCII))) {
+                    String masterName = new String(args.get(2), StandardCharsets.UTF_8);
+                    if ("mymaster".equals(masterName)) {
+                        return MockRedisServer.encodeSentinelMasterAddrReply(activeMasterRef.get());
+                    }
+                    return "*-1\r\n".getBytes(StandardCharsets.US_ASCII);
+                }
+                return MockRedisServer.errorReply("ERR unexpected command");
+            });
+            servers.add(sentinel);
+
+            try (
+                AsyncRedisKnnClient client = new AsyncRedisKnnClient(
+                    executor,
+                    "127.0.0.1",
+                    6379,
+                    List.of(),
+                    null,
+                    null,
+                    TimeValue.timeValueSeconds(2),
+                    4,
+                    false,
+                    TimeValue.timeValueSeconds(60),
+                    true,
+                    RedisReadFrom.MASTER,
+                    true,
+                    "mymaster",
+                    List.of(),
+                    List.of("127.0.0.1:" + sentinel.port()),
+                    null,
+                    null
+                )
+            ) {
+                RedisHitList first = searchSync(client, 5);
+                assertThat(first.size(), equalTo(1));
+                assertThat(first.ids()[0], equalTo(101L));
+
+                // Simulate failover: oldMaster goes down and Sentinel promotes newMaster
+                oldMaster.close();
+                activeMasterRef.set(new RedisEndpoint("127.0.0.1", newMaster.port()));
+
+                // First call hits dead oldMaster -> fails and marks topology dirty
+                expectSearchFailure(client, 5);
+
+                // Next call re-queries Sentinel and routes to newMaster!
+                RedisHitList afterFailover = searchSync(client, 5);
+                assertThat(afterFailover.size(), equalTo(1));
+                assertThat(afterFailover.ids()[0], equalTo(202L));
+            }
+        } finally {
+            closeAll(servers);
+            executor.shutdownNow();
+        }
+    }
+
+    public void testSentinelReplicaReadsSeparateAuthAndNoClusterReadOnly() throws Exception {
+        ExecutorService executor = Executors.newFixedThreadPool(4);
+        List<MockRedisServer> servers = new ArrayList<>();
+        AtomicBoolean sentinelAuthed = new AtomicBoolean(false);
+        AtomicBoolean replicaAuthed = new AtomicBoolean(false);
+        AtomicInteger unexpectedReadOnlyCalls = new AtomicInteger();
+        AtomicInteger masterSearchCalls = new AtomicInteger();
+        AtomicInteger healthyReplicaSearchCalls = new AtomicInteger();
+        AtomicInteger downReplicaSearchCalls = new AtomicInteger();
+
+        try {
+            MockRedisServer master = new MockRedisServer(args -> {
+                String cmd = new String(args.get(0), StandardCharsets.US_ASCII);
+                if ("AUTH".equals(cmd)) {
+                    return MockRedisServer.simpleOk();
+                }
+                masterSearchCalls.incrementAndGet();
+                return MockRedisServer.encodeFtSearchReply("ext_id", new long[] { 1L }, new float[] { 0.5f });
+            });
+
+            MockRedisServer healthyReplica = new MockRedisServer(args -> {
+                String cmd = new String(args.get(0), StandardCharsets.US_ASCII);
+                if ("AUTH".equals(cmd)) {
+                    if (args.size() == 3
+                        && "data_user".equals(new String(args.get(1), StandardCharsets.UTF_8))
+                        && "data_pass".equals(new String(args.get(2), StandardCharsets.UTF_8))) {
+                        replicaAuthed.set(true);
+                        return MockRedisServer.simpleOk();
+                    }
+                    return MockRedisServer.errorReply("WRONGPASS invalid data credentials");
+                }
+                if (replicaAuthed.get() == false) {
+                    return MockRedisServer.errorReply("NOAUTH Authentication required.");
+                }
+                if ("READONLY".equals(cmd)) {
+                    unexpectedReadOnlyCalls.incrementAndGet();
+                    return MockRedisServer.errorReply("ERR This instance has cluster support disabled");
+                }
+                healthyReplicaSearchCalls.incrementAndGet();
+                return MockRedisServer.encodeFtSearchReply("ext_id", new long[] { 555L }, new float[] { 0.1f });
+            });
+
+            MockRedisServer downReplica = new MockRedisServer(args -> {
+                downReplicaSearchCalls.incrementAndGet();
+                return MockRedisServer.encodeFtSearchReply("ext_id", new long[] { 999L }, new float[] { 0.0f });
+            });
+
+            servers.add(master);
+            servers.add(healthyReplica);
+            servers.add(downReplica);
+
+            RedisEndpoint masterEp = new RedisEndpoint("127.0.0.1", master.port());
+            RedisEndpoint healthyRepEp = new RedisEndpoint("127.0.0.1", healthyReplica.port());
+            RedisEndpoint downRepEp = new RedisEndpoint("127.0.0.1", downReplica.port());
+
+            // Dead first sentinel + live second sentinel requiring its OWN sentinel password
+            MockRedisServer deadSentinel = new MockRedisServer(args -> MockRedisServer.simpleOk());
+            int deadSentinelPort = deadSentinel.port();
+            deadSentinel.close();
+
+            MockRedisServer liveSentinel = new MockRedisServer(args -> {
+                String cmd = new String(args.get(0), StandardCharsets.US_ASCII);
+                if ("AUTH".equals(cmd)) {
+                    if (args.size() == 2 && "sentinel_secret".equals(new String(args.get(1), StandardCharsets.UTF_8))) {
+                        sentinelAuthed.set(true);
+                        return MockRedisServer.simpleOk();
+                    }
+                    return MockRedisServer.errorReply("WRONGPASS invalid sentinel password");
+                }
+                if (sentinelAuthed.get() == false) {
+                    return MockRedisServer.errorReply("NOAUTH Authentication required.");
+                }
+                String sub = new String(args.get(1), StandardCharsets.US_ASCII);
+                if ("GET-MASTER-ADDR-BY-NAME".equals(sub)) {
+                    return MockRedisServer.encodeSentinelMasterAddrReply(masterEp);
+                }
+                if ("REPLICAS".equals(sub)) {
+                    return MockRedisServer.encodeSentinelReplicasReply(
+                        List.of(
+                            new MockRedisServer.SentinelReplicaInfo(downRepEp, "s_down,slave,disconnected", "err"),
+                            new MockRedisServer.SentinelReplicaInfo(healthyRepEp, "slave", "ok")
+                        )
+                    );
+                }
+                return MockRedisServer.errorReply("ERR unknown sentinel command");
+            });
+            servers.add(liveSentinel);
+
+            try (
+                SecureString dataUser = new SecureString("data_user".toCharArray());
+                SecureString dataPass = new SecureString("data_pass".toCharArray());
+                SecureString sentinelPass = new SecureString("sentinel_secret".toCharArray());
+                AsyncRedisKnnClient client = new AsyncRedisKnnClient(
+                    executor,
+                    "127.0.0.1",
+                    6379,
+                    List.of(),
+                    dataUser,
+                    dataPass,
+                    TimeValue.timeValueSeconds(3),
+                    4,
+                    false,
+                    TimeValue.timeValueSeconds(60),
+                    true,
+                    RedisReadFrom.REPLICA_PREFERRED,
+                    true,
+                    "mymaster",
+                    List.of(),
+                    List.of("127.0.0.1:" + deadSentinelPort, "127.0.0.1:" + liveSentinel.port()),
+                    null,
+                    sentinelPass
+                )
+            ) {
+                RedisHitList hits = searchSync(client, 5);
+                assertThat(hits.size(), equalTo(1));
+                assertThat(hits.ids()[0], equalTo(555L));
+                assertTrue(sentinelAuthed.get());
+                assertTrue(replicaAuthed.get());
+                assertThat("Sentinel replicas must NEVER receive cluster READONLY", unexpectedReadOnlyCalls.get(), equalTo(0));
+                assertThat("Master must not receive FT.SEARCH when healthy replica exists", masterSearchCalls.get(), equalTo(0));
+                assertThat("s_down replica must never be queried", downReplicaSearchCalls.get(), equalTo(0));
+                assertThat(healthyReplicaSearchCalls.get(), equalTo(1));
+            }
+        } finally {
+            closeAll(servers);
+            executor.shutdownNow();
+        }
+    }
+
+    public void testMultiShardSentinelScatterGatherAndMutualExclusionValidation() throws Exception {
+        ExecutorService executor = Executors.newFixedThreadPool(4);
+        List<MockRedisServer> servers = new ArrayList<>();
+        Map<String, RedisEndpoint> shardMasters = new ConcurrentHashMap<>();
+
+        // Mutual exclusion check: cluster.enabled and sentinel.enabled cannot both be true
+        expectThrows(
+            IllegalArgumentException.class,
+            () -> new AsyncRedisKnnClient(
+                executor,
+                "127.0.0.1",
+                6379,
+                List.of(),
+                null,
+                null,
+                TimeValue.timeValueSeconds(1),
+                2,
+                true,
+                TimeValue.timeValueSeconds(30),
+                true,
+                RedisReadFrom.MASTER,
+                true,
+                "mymaster",
+                List.of(),
+                List.of(),
+                null,
+                null
+            )
+        );
+
+        try {
+            List<String> masterNames = List.of("shard-0", "shard-1", "shard-2", "shard-3");
+            for (int i = 0; i < masterNames.size(); i++) {
+                final long extId = 4000L + i;
+                final float dist = (4 - i) * 0.1f; // shard-3 best (0.1 -> cosine 0.95)
+                MockRedisServer shard = new MockRedisServer(
+                    args -> MockRedisServer.encodeFtSearchReply("ext_id", new long[] { extId }, new float[] { dist })
+                );
+                servers.add(shard);
+                shardMasters.put(masterNames.get(i), new RedisEndpoint("127.0.0.1", shard.port()));
+            }
+
+            MockRedisServer sentinel = new MockRedisServer(args -> {
+                String masterName = new String(args.get(2), StandardCharsets.UTF_8);
+                RedisEndpoint ep = shardMasters.get(masterName);
+                return MockRedisServer.encodeSentinelMasterAddrReply(ep);
+            });
+            servers.add(sentinel);
+
+            try (
+                AsyncRedisKnnClient client = new AsyncRedisKnnClient(
+                    executor,
+                    "127.0.0.1",
+                    6379,
+                    List.of(),
+                    null,
+                    null,
+                    TimeValue.timeValueSeconds(3),
+                    4,
+                    false,
+                    TimeValue.timeValueSeconds(60),
+                    true,
+                    RedisReadFrom.MASTER,
+                    true,
+                    "",
+                    masterNames,
+                    List.of("127.0.0.1:" + sentinel.port()),
+                    null,
+                    null
+                )
+            ) {
+                RedisHitList gathered = searchSync(client, 2);
+                assertThat(gathered.size(), equalTo(2));
+                RedisHitList sorted = HitGatherer.sortByScoreDesc(gathered);
+                assertArrayEquals(new long[] { 4003L, 4002L }, sorted.ids());
+            }
+        } finally {
+            closeAll(servers);
+            executor.shutdownNow();
+        }
+    }
+
+    private static RedisHitList searchSync(AsyncRedisKnnClient client, int k) throws Exception {
+        CountDownLatch latch = new CountDownLatch(1);
+        AtomicReference<RedisHitList> result = new AtomicReference<>();
+        AtomicReference<Exception> error = new AtomicReference<>();
+        client.searchKnn("vec_idx", "emb", new float[] { 0.1f, 0.2f }, "ext_id", k, "*", DistanceMetric.COSINE, new ActionListener<>() {
+            @Override
+            public void onResponse(RedisHitList hits) {
+                result.set(hits);
+                latch.countDown();
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                error.set(e);
+                latch.countDown();
+            }
+        });
+        assertTrue("timed out waiting for sentinel search callback", latch.await(5, TimeUnit.SECONDS));
+        if (error.get() != null) {
+            throw error.get();
+        }
+        return result.get();
+    }
+
+    private static void expectSearchFailure(AsyncRedisKnnClient client, int k) throws Exception {
+        CountDownLatch latch = new CountDownLatch(1);
+        AtomicReference<Exception> error = new AtomicReference<>();
+        client.searchKnn("vec_idx", "emb", new float[] { 0.1f, 0.2f }, "ext_id", k, "*", DistanceMetric.COSINE, new ActionListener<>() {
+            @Override
+            public void onResponse(RedisHitList hits) {
+                latch.countDown();
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                error.set(e);
+                latch.countDown();
+            }
+        });
+        assertTrue("timed out waiting for sentinel failure callback", latch.await(5, TimeUnit.SECONDS));
+        assertNotNull("expected search failure", error.get());
+    }
+
+    private static void closeAll(List<MockRedisServer> servers) throws IOException {
+        for (MockRedisServer s : servers) {
+            s.close();
+        }
+    }
+}

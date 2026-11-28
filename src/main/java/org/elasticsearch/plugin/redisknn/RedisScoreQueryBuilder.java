@@ -1,0 +1,405 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the "Elastic License
+ * 2.0", the "GNU Affero General Public License v3.0 only", and the "Server Side
+ * Public License v 1"; you may not use this file except in compliance with, at
+ * your election, the "Elastic License 2.0", the "GNU Affero General Public
+ * License v3.0 only", or the "Server Side Public License, v 1".
+ */
+
+package org.elasticsearch.plugin.redisknn;
+
+import org.apache.lucene.search.MatchNoDocsQuery;
+import org.apache.lucene.search.Query;
+import org.elasticsearch.TransportVersion;
+import org.elasticsearch.common.ParsingException;
+import org.elasticsearch.common.io.stream.StreamInput;
+import org.elasticsearch.common.io.stream.StreamOutput;
+import org.elasticsearch.core.Nullable;
+import org.elasticsearch.index.query.LeafQueryBuilder;
+import org.elasticsearch.index.query.SearchExecutionContext;
+import org.elasticsearch.logging.LogManager;
+import org.elasticsearch.logging.Logger;
+import org.elasticsearch.xcontent.ParseField;
+import org.elasticsearch.xcontent.XContentBuilder;
+import org.elasticsearch.xcontent.XContentParser;
+
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Objects;
+
+/**
+ * Internal rewritten query serialized over Elasticsearch binary transport from coordinator to data shards.
+ * <p>
+ * Encodes non-negative {@code long} external document IDs using per-slice {@code writeVLong} delta encoding
+ * and slices strictly to {@code [shardOffsets[shardId], shardOffsets[shardId + 1])} on matching shards,
+ * with a full-scan safety fallback if the target {@code indexUuid} does not match.
+ */
+public final class RedisScoreQueryBuilder extends LeafQueryBuilder<RedisScoreQueryBuilder> {
+
+    private static final Logger logger = LogManager.getLogger(RedisScoreQueryBuilder.class);
+
+    public static final String NAME = "redis_score";
+
+    public static final ParseField ID_FIELD_FIELD = new ParseField("id_field");
+    public static final ParseField INDEX_UUID_FIELD = new ParseField("index_uuid");
+    public static final ParseField SHARD_OFFSETS_FIELD = new ParseField("shard_offsets");
+    public static final ParseField IDS_FIELD = new ParseField("ids");
+    public static final ParseField SCORES_FIELD = new ParseField("scores");
+
+    private final String idField;
+    @Nullable
+    private final String indexUuid;
+    @Nullable
+    private final int[] shardOffsets;
+    private final long[] ids;
+    private final float[] scores;
+
+    public RedisScoreQueryBuilder(String idField, @Nullable String indexUuid, @Nullable int[] shardOffsets, long[] ids, float[] scores) {
+        if (idField == null || idField.isBlank()) {
+            throw new IllegalArgumentException("[" + NAME + "] requires a non-blank [id_field]");
+        }
+        Objects.requireNonNull(ids, "ids must not be null");
+        Objects.requireNonNull(scores, "scores must not be null");
+        if (ids.length != scores.length) {
+            throw new IllegalArgumentException(
+                "[" + NAME + "] ids length [" + ids.length + "] must equal scores length [" + scores.length + "]"
+            );
+        }
+        if (shardOffsets != null) {
+            validateShardOffsets(shardOffsets, ids.length);
+            for (int s = 0; s < shardOffsets.length - 1; s++) {
+                validateSortedSlice(ids, scores, shardOffsets[s], shardOffsets[s + 1]);
+            }
+        } else {
+            validateSortedSlice(ids, scores, 0, ids.length);
+        }
+        this.idField = idField;
+        this.indexUuid = indexUuid;
+        this.shardOffsets = shardOffsets;
+        this.ids = ids;
+        this.scores = scores;
+    }
+
+    public static RedisScoreQueryBuilder empty(String idField) {
+        return new RedisScoreQueryBuilder(idField, null, null, new long[0], new float[0]);
+    }
+
+    public static RedisScoreQueryBuilder fromPartitionedHits(String idField, ShardPartitioner.PartitionedHits hits) {
+        return new RedisScoreQueryBuilder(idField, hits.indexUuid(), hits.shardOffsets(), hits.ids(), hits.scores());
+    }
+
+    public RedisScoreQueryBuilder(StreamInput in) throws IOException {
+        super(in);
+        this.idField = in.readString();
+        this.indexUuid = in.readOptionalString();
+        final boolean partitioned = in.readBoolean();
+        if (partitioned) {
+            final int numShards = in.readVInt();
+            if (numShards < 1) {
+                throw new IllegalArgumentException("[" + NAME + "] invalid numShards [" + numShards + "]");
+            }
+            this.shardOffsets = new int[numShards + 1];
+            for (int i = 0; i <= numShards; i++) {
+                this.shardOffsets[i] = in.readVInt();
+            }
+            validateShardOffsets(this.shardOffsets, this.shardOffsets[numShards]);
+            final int totalLen = this.shardOffsets[numShards];
+            this.ids = new long[totalLen];
+            this.scores = new float[totalLen];
+            for (int s = 0; s < numShards; s++) {
+                readSlice(in, this.shardOffsets[s], this.shardOffsets[s + 1]);
+            }
+        } else {
+            this.shardOffsets = null;
+            final int totalLen = in.readVInt();
+            if (totalLen < 0) {
+                throw new IllegalArgumentException("[" + NAME + "] invalid hit count [" + totalLen + "]");
+            }
+            this.ids = new long[totalLen];
+            this.scores = new float[totalLen];
+            readSlice(in, 0, totalLen);
+        }
+    }
+
+    @Override
+    protected void doWriteTo(StreamOutput out) throws IOException {
+        out.writeString(idField);
+        out.writeOptionalString(indexUuid);
+        final boolean partitioned = shardOffsets != null;
+        out.writeBoolean(partitioned);
+        if (partitioned) {
+            final int numShards = shardOffsets.length - 1;
+            out.writeVInt(numShards);
+            for (int offset : shardOffsets) {
+                out.writeVInt(offset);
+            }
+            for (int s = 0; s < numShards; s++) {
+                writeSlice(out, shardOffsets[s], shardOffsets[s + 1]);
+            }
+        } else {
+            out.writeVInt(ids.length);
+            writeSlice(out, 0, ids.length);
+        }
+    }
+
+    private void writeSlice(StreamOutput out, int start, int end) throws IOException {
+        long prev = 0L;
+        for (int i = start; i < end; i++) {
+            long id = ids[i];
+            assert id >= 0L : "ext_id must be non-negative, got " + id;
+            assert id >= prev : "slice ids must be sorted ascending: " + id + " < " + prev;
+            out.writeVLong(id - prev);
+            out.writeFloat(scores[i]);
+            prev = id;
+        }
+    }
+
+    private void readSlice(StreamInput in, int start, int end) throws IOException {
+        long prev = 0L;
+        for (int i = start; i < end; i++) {
+            long delta = in.readVLong();
+            if (delta < 0L) {
+                throw new IllegalArgumentException("[" + NAME + "] negative vlong delta [" + delta + "]");
+            }
+            long id = Math.addExact(prev, delta);
+            float score = in.readFloat();
+            if (Float.isFinite(score) == false || score < 0.0f) {
+                throw new IllegalArgumentException("[" + NAME + "] invalid score [" + score + "]");
+            }
+            this.ids[i] = id;
+            this.scores[i] = score;
+            prev = id;
+        }
+    }
+
+    public String idField() {
+        return idField;
+    }
+
+    @Nullable
+    public String indexUuid() {
+        return indexUuid;
+    }
+
+    @Nullable
+    public int[] shardOffsets() {
+        return shardOffsets;
+    }
+
+    public long[] ids() {
+        return ids;
+    }
+
+    public float[] scores() {
+        return scores;
+    }
+
+    public boolean isEmpty() {
+        return ids.length == 0;
+    }
+
+    public boolean isPartitioned() {
+        return shardOffsets != null && indexUuid != null;
+    }
+
+    @Override
+    protected void doXContent(XContentBuilder builder, Params params) throws IOException {
+        builder.startObject(NAME);
+        builder.field(ID_FIELD_FIELD.getPreferredName(), idField);
+        if (indexUuid != null) {
+            builder.field(INDEX_UUID_FIELD.getPreferredName(), indexUuid);
+        }
+        if (shardOffsets != null) {
+            builder.array(SHARD_OFFSETS_FIELD.getPreferredName(), shardOffsets);
+        }
+        builder.array(IDS_FIELD.getPreferredName(), ids);
+        builder.array(SCORES_FIELD.getPreferredName(), scores);
+        boostAndQueryNameToXContent(builder);
+        builder.endObject();
+    }
+
+    public static RedisScoreQueryBuilder fromXContent(XContentParser parser) throws IOException {
+        String idField = null;
+        String indexUuid = null;
+        int[] shardOffsets = null;
+        long[] ids = null;
+        float[] scores = null;
+        float boost = DEFAULT_BOOST;
+        String queryName = null;
+
+        XContentParser.Token token;
+        String currentFieldName = null;
+        while ((token = parser.nextToken()) != XContentParser.Token.END_OBJECT) {
+            if (token == XContentParser.Token.FIELD_NAME) {
+                currentFieldName = parser.currentName();
+            } else if (token == XContentParser.Token.START_ARRAY) {
+                if (SHARD_OFFSETS_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
+                    List<Integer> list = new ArrayList<>();
+                    while ((token = parser.nextToken()) != XContentParser.Token.END_ARRAY) {
+                        list.add(parser.intValue());
+                    }
+                    shardOffsets = new int[list.size()];
+                    for (int i = 0; i < list.size(); i++) {
+                        shardOffsets[i] = list.get(i);
+                    }
+                } else if (IDS_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
+                    List<Long> list = new ArrayList<>();
+                    while ((token = parser.nextToken()) != XContentParser.Token.END_ARRAY) {
+                        list.add(parser.longValue());
+                    }
+                    ids = new long[list.size()];
+                    for (int i = 0; i < list.size(); i++) {
+                        ids[i] = list.get(i);
+                    }
+                } else if (SCORES_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
+                    List<Float> list = new ArrayList<>();
+                    while ((token = parser.nextToken()) != XContentParser.Token.END_ARRAY) {
+                        list.add(parser.floatValue());
+                    }
+                    scores = new float[list.size()];
+                    for (int i = 0; i < list.size(); i++) {
+                        scores[i] = list.get(i);
+                    }
+                } else {
+                    throw new ParsingException(
+                        parser.getTokenLocation(),
+                        "[" + NAME + "] query does not support array field [" + currentFieldName + "]"
+                    );
+                }
+            } else if (token.isValue()) {
+                if (ID_FIELD_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
+                    idField = parser.text();
+                } else if (INDEX_UUID_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
+                    indexUuid = parser.text();
+                } else if (BOOST_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
+                    boost = parser.floatValue();
+                } else if (NAME_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
+                    queryName = parser.text();
+                } else {
+                    throw new ParsingException(
+                        parser.getTokenLocation(),
+                        "[" + NAME + "] query does not support [" + currentFieldName + "]"
+                    );
+                }
+            } else {
+                throw new ParsingException(
+                    parser.getTokenLocation(),
+                    "[" + NAME + "] unexpected token [" + token + "] for field [" + currentFieldName + "]"
+                );
+            }
+        }
+        if (idField == null) {
+            throw new ParsingException(parser.getTokenLocation(), "[" + NAME + "] requires [id_field]");
+        }
+        if (ids == null) {
+            ids = new long[0];
+        }
+        if (scores == null) {
+            scores = new float[0];
+        }
+        return new RedisScoreQueryBuilder(idField, indexUuid, shardOffsets, ids, scores).boost(boost).queryName(queryName);
+    }
+
+    @Override
+    protected Query doToQuery(SearchExecutionContext context) {
+        if (ids.length == 0) {
+            return new MatchNoDocsQuery("empty redis_score query");
+        }
+        if (shardOffsets != null && indexUuid != null) {
+            String localIndexUuid = context.getIndexSettings().getIndexMetadata().getIndexUUID();
+            int shardId = context.getShardId();
+            if (indexUuid.equals(localIndexUuid) && shardId >= 0 && shardId < shardOffsets.length - 1) {
+                int start = shardOffsets[shardId];
+                int end = shardOffsets[shardId + 1];
+                if (start == end) {
+                    return new MatchNoDocsQuery("no redis_score hits for shard [" + shardId + "]");
+                }
+                return new RedisSliceQuery(idField, ids, scores, start, end, 1.0f);
+            }
+            logger.debug(
+                "redis_score indexUuid mismatch or out-of-range shardId (expected uuid [{}], actual [{}], shardId [{}]); "
+                    + "falling back to full-set scan",
+                indexUuid,
+                localIndexUuid,
+                shardId
+            );
+            ShardPartitioner.PartitionedHits fullScan = ShardPartitioner.sortAndDeduplicate(ids, scores);
+            return new RedisSliceQuery(idField, fullScan.ids(), fullScan.scores(), 0, fullScan.ids().length, 1.0f);
+        }
+        return new RedisSliceQuery(idField, ids, scores, 0, ids.length, 1.0f);
+    }
+
+    @Override
+    public String getWriteableName() {
+        return NAME;
+    }
+
+    @Override
+    public TransportVersion getMinimalSupportedVersion() {
+        return TransportVersion.minimumCompatible();
+    }
+
+    @Override
+    protected boolean doEquals(RedisScoreQueryBuilder other) {
+        return Objects.equals(idField, other.idField)
+            && Objects.equals(indexUuid, other.indexUuid)
+            && Arrays.equals(shardOffsets, other.shardOffsets)
+            && Arrays.equals(ids, other.ids)
+            && Arrays.equals(scores, other.scores);
+    }
+
+    @Override
+    protected int doHashCode() {
+        int h = Objects.hash(idField, indexUuid);
+        h = 31 * h + Arrays.hashCode(shardOffsets);
+        h = 31 * h + Arrays.hashCode(ids);
+        h = 31 * h + Arrays.hashCode(scores);
+        return h;
+    }
+
+    private static void validateShardOffsets(int[] shardOffsets, int totalLen) {
+        if (shardOffsets.length < 2) {
+            throw new IllegalArgumentException("[" + NAME + "] shard_offsets must have length >= 2");
+        }
+        if (shardOffsets[0] != 0) {
+            throw new IllegalArgumentException("[" + NAME + "] shard_offsets[0] must be 0, got [" + shardOffsets[0] + "]");
+        }
+        for (int i = 1; i < shardOffsets.length; i++) {
+            if (shardOffsets[i] < shardOffsets[i - 1]) {
+                throw new IllegalArgumentException("[" + NAME + "] shard_offsets must be non-decreasing");
+            }
+        }
+        if (shardOffsets[shardOffsets.length - 1] != totalLen) {
+            throw new IllegalArgumentException(
+                "["
+                    + NAME
+                    + "] shard_offsets last element ["
+                    + shardOffsets[shardOffsets.length - 1]
+                    + "] must equal ids length ["
+                    + totalLen
+                    + "]"
+            );
+        }
+    }
+
+    private static void validateSortedSlice(long[] ids, float[] scores, int start, int end) {
+        long prev = 0L;
+        for (int i = start; i < end; i++) {
+            long id = ids[i];
+            if (id < 0L) {
+                throw new IllegalArgumentException("[" + NAME + "] ext_id must be non-negative, got [" + id + "]");
+            }
+            if (i > start && id < prev) {
+                throw new IllegalArgumentException("[" + NAME + "] slice ids must be sorted ascending: [" + id + "] < [" + prev + "]");
+            }
+            float score = scores[i];
+            if (Float.isFinite(score) == false || score < 0.0f) {
+                throw new IllegalArgumentException("[" + NAME + "] score must be finite and non-negative, got [" + score + "]");
+            }
+            prev = id;
+        }
+    }
+}

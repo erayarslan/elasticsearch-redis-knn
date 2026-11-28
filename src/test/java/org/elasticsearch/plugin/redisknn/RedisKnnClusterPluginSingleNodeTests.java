@@ -1,0 +1,249 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the "Elastic License
+ * 2.0", the "GNU Affero General Public License v3.0 only", and the "Server Side
+ * Public License v 1"; you may not use this file except in compliance with, at
+ * your election, the "Elastic License 2.0", the "GNU Affero General Public
+ * License v3.0 only", or the "Server Side Public License, v 1".
+ */
+
+package org.elasticsearch.plugin.redisknn;
+
+import org.elasticsearch.common.settings.MockSecureSettings;
+import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.plugins.Plugin;
+import org.elasticsearch.search.aggregations.bucket.terms.Terms;
+import org.elasticsearch.search.builder.SearchSourceBuilder;
+import org.elasticsearch.test.ESSingleNodeTestCase;
+import org.elasticsearch.xcontent.NamedXContentRegistry;
+import org.elasticsearch.xcontent.XContentParser;
+import org.elasticsearch.xcontent.XContentParserConfiguration;
+import org.elasticsearch.xcontent.XContentType;
+import org.junit.AfterClass;
+import org.junit.BeforeClass;
+
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertResponse;
+import static org.hamcrest.Matchers.closeTo;
+import static org.hamcrest.Matchers.equalTo;
+
+/**
+ * End-to-end single-node Elasticsearch integration test exercising an 8-shard (8 masters + 8 replicas)
+ * open-source Redis Cluster with {@code redis_knn.cluster.enabled=true} and
+ * {@code redis_knn.cluster.read_from=replica_preferred}:
+ * {@code CLUSTER SLOTS} discovery -&gt; {@code READONLY} handshake -&gt; parallel NIO scatter to 8 Redis
+ * replicas -&gt; global top-k gather -&gt; Option 2 Murmur3 ES shard partitioning -&gt; Lucene BKD
+ * {@link RedisSliceQuery} alongside aggregations.
+ */
+public class RedisKnnClusterPluginSingleNodeTests extends ESSingleNodeTestCase {
+
+    private static final int NUM_REDIS_SHARDS = 8;
+    private static final String REDIS_USER = "es_knn_user";
+    private static final String REDIS_PASS = "es_knn_s3cr3t";
+    private static List<MockRedisServer> redisMasters;
+    private static List<MockRedisServer> redisReplicas;
+    private static List<ClusterShard> clusterShards;
+    private static AtomicInteger masterFtSearchCount;
+    private static AtomicInteger replicaFtSearchCount;
+
+    @BeforeClass
+    public static void startRedisCluster() throws Exception {
+        redisMasters = new ArrayList<>(NUM_REDIS_SHARDS);
+        redisReplicas = new ArrayList<>(NUM_REDIS_SHARDS);
+        clusterShards = new ArrayList<>(NUM_REDIS_SHARDS);
+        masterFtSearchCount = new AtomicInteger();
+        replicaFtSearchCount = new AtomicInteger();
+
+        // 8 OSS Redis shards (1 master + 1 replica each) with strict ACL AUTH on every node.
+        // Distances: shard 0 -> 0.80, ..., shard 7 -> 0.10 (best cosine score 0.95)
+        for (int s = 0; s < NUM_REDIS_SHARDS; s++) {
+            final long extId = 2000L + s;
+            final float dist = (NUM_REDIS_SHARDS - s) * 0.1f;
+            final AtomicBoolean masterAuthed = new AtomicBoolean(false);
+            final AtomicBoolean replicaAuthed = new AtomicBoolean(false);
+            final AtomicBoolean readOnlyEnabled = new AtomicBoolean(false);
+
+            MockRedisServer master = new MockRedisServer(args -> {
+                String cmd = new String(args.get(0), StandardCharsets.US_ASCII);
+                if ("AUTH".equals(cmd)) {
+                    if (args.size() == 3
+                        && REDIS_USER.equals(new String(args.get(1), StandardCharsets.UTF_8))
+                        && REDIS_PASS.equals(new String(args.get(2), StandardCharsets.UTF_8))) {
+                        masterAuthed.set(true);
+                        return MockRedisServer.simpleOk();
+                    }
+                    return MockRedisServer.errorReply("WRONGPASS invalid credentials");
+                }
+                if (masterAuthed.get() == false) {
+                    return MockRedisServer.errorReply("NOAUTH Authentication required.");
+                }
+                if ("CLUSTER".equals(cmd)) {
+                    return MockRedisServer.encodeClusterShardsReply(clusterShards);
+                }
+                masterFtSearchCount.incrementAndGet();
+                return MockRedisServer.encodeFtSearchReply("ext_id", new long[] { extId }, new float[] { dist });
+            });
+            MockRedisServer replica = new MockRedisServer(args -> {
+                String cmd = new String(args.get(0), StandardCharsets.US_ASCII);
+                if ("AUTH".equals(cmd)) {
+                    if (args.size() == 3
+                        && REDIS_USER.equals(new String(args.get(1), StandardCharsets.UTF_8))
+                        && REDIS_PASS.equals(new String(args.get(2), StandardCharsets.UTF_8))) {
+                        replicaAuthed.set(true);
+                        return MockRedisServer.simpleOk();
+                    }
+                    return MockRedisServer.errorReply("WRONGPASS invalid credentials");
+                }
+                if (replicaAuthed.get() == false) {
+                    return MockRedisServer.errorReply("NOAUTH Authentication required.");
+                }
+                if ("READONLY".equals(cmd)) {
+                    readOnlyEnabled.set(true);
+                    return MockRedisServer.simpleOk();
+                }
+                if (readOnlyEnabled.get() == false) {
+                    return MockRedisServer.errorReply("MOVED 0 127.0.0.1:6379");
+                }
+                replicaFtSearchCount.incrementAndGet();
+                return MockRedisServer.encodeFtSearchReply("ext_id", new long[] { extId }, new float[] { dist });
+            });
+
+            redisMasters.add(master);
+            redisReplicas.add(replica);
+            clusterShards.add(
+                new ClusterShard(new RedisEndpoint("127.0.0.1", master.port()), List.of(new RedisEndpoint("127.0.0.1", replica.port())))
+            );
+        }
+    }
+
+    @AfterClass
+    public static void stopRedisCluster() throws Exception {
+        if (redisReplicas != null) {
+            for (MockRedisServer server : redisReplicas) {
+                server.close();
+            }
+            redisReplicas = null;
+        }
+        if (redisMasters != null) {
+            for (MockRedisServer server : redisMasters) {
+                server.close();
+            }
+            redisMasters = null;
+        }
+        clusterShards = null;
+    }
+
+    @Override
+    protected Collection<Class<? extends Plugin>> getPlugins() {
+        return List.of(RedisKnnPlugin.class);
+    }
+
+    @Override
+    protected Settings nodeSettings() {
+        MockSecureSettings secureSettings = new MockSecureSettings();
+        secureSettings.setString("redis_knn.username", REDIS_USER);
+        secureSettings.setString("redis_knn.password", REDIS_PASS);
+        return Settings.builder()
+            .put(super.nodeSettings())
+            .setSecureSettings(secureSettings)
+            .put("redis_knn.cluster.enabled", true)
+            .put("redis_knn.cluster.read_from", "replica_preferred")
+            .putList("redis_knn.nodes", List.of("127.0.0.1:" + clusterShards.get(0).master().port()))
+            .put("redis_knn.timeout", "3s")
+            .put("redis_knn.max_connections", 4)
+            .build();
+    }
+
+    public void testEightShardOssClusterReplicaReadEndToEndSearch() throws Exception {
+        masterFtSearchCount.set(0);
+        replicaFtSearchCount.set(0);
+
+        String mapping = """
+            {
+              "properties": {
+                "ext_id": { "type": "long" },
+                "title": { "type": "text" },
+                "tier": { "type": "keyword" }
+              }
+            }
+            """;
+
+        client().admin()
+            .indices()
+            .prepareCreate("items")
+            .setSettings(Settings.builder().put("index.number_of_shards", 3).put("index.number_of_replicas", 0))
+            .setMapping(mapping)
+            .get();
+
+        for (int s = 0; s < NUM_REDIS_SHARDS; s++) {
+            long extId = 2000L + s;
+            String tier = (s % 2 == 0) ? "even" : "odd";
+            String src = "{\"ext_id\":" + extId + ",\"title\":\"item " + s + "\",\"tier\":\"" + tier + "\"}";
+            client().prepareIndex("items").setId(Long.toString(extId)).setSource(src, XContentType.JSON).get();
+        }
+        client().admin().indices().prepareRefresh("items").get();
+
+        // Request global top k=3 across 8 OSS Redis replicas: should return 2007 (0.95), 2006 (0.90), 2005 (0.85)
+        String top3Json = """
+            {
+              "query": {
+                "redis_knn": {
+                  "index": "redis_items",
+                  "vector_field": "emb",
+                  "vector": [0.2, 0.4, 0.6],
+                  "id_field": "ext_id",
+                  "k": 3,
+                  "target_index": "items",
+                  "distance_metric": "cosine"
+                }
+              },
+              "aggs": {
+                "tiers": { "terms": { "field": "tier" } }
+              }
+            }
+            """;
+
+        assertResponse(client().prepareSearch("items").setSource(parseSearchSource(top3Json)), resp -> {
+            assertThat(resp.getHits().getTotalHits().value(), equalTo(3L));
+            assertThat(resp.getHits().getAt(0).getId(), equalTo("2007"));
+            assertThat((double) resp.getHits().getAt(0).getScore(), closeTo(0.95, 1e-5));
+            assertThat(resp.getHits().getAt(1).getId(), equalTo("2006"));
+            assertThat((double) resp.getHits().getAt(1).getScore(), closeTo(0.90, 1e-5));
+            assertThat(resp.getHits().getAt(2).getId(), equalTo("2005"));
+            assertThat((double) resp.getHits().getAt(2).getScore(), closeTo(0.85, 1e-5));
+
+            Terms tiers = resp.getAggregations().get("tiers");
+            assertThat(tiers.getBucketByKey("odd").getDocCount(), equalTo(2L));  // 2007, 2005
+            assertThat(tiers.getBucketByKey("even").getDocCount(), equalTo(1L)); // 2006
+        });
+
+        // Verify all 8 FT.SEARCH calls hit replicas and 0 hit masters, and zero phase failures when healthy
+        assertThat(masterFtSearchCount.get(), equalTo(0));
+        assertThat(replicaFtSearchCount.get(), equalTo(NUM_REDIS_SHARDS));
+
+        // Partial degradation test: fail replica 7 (which held top doc 2007) ->
+        // search still succeeds with top 3 from the 7 healthy replicas AND reports phase_failures!
+        redisReplicas.get(7).setHandler(args -> MockRedisServer.errorReply("ERR replica 7 unhealthy"));
+        assertResponse(client().prepareSearch("items").setSource(parseSearchSource(top3Json)), partialResp -> {
+            assertThat(partialResp.getHits().getTotalHits().value(), equalTo(3L));
+            assertThat(partialResp.getHits().getAt(0).getId(), equalTo("2006"));
+            assertThat(partialResp.getPhaseFailures().size(), equalTo(1));
+            assertThat(partialResp.getPhaseFailures().get(0).phase(), equalTo("redis_knn"));
+            assertTrue(partialResp.getPhaseFailures().get(0).cause().getMessage().contains("1/8 shard(s) failed"));
+        });
+    }
+
+    private SearchSourceBuilder parseSearchSource(String json) throws Exception {
+        NamedXContentRegistry registry = getInstanceFromNode(NamedXContentRegistry.class);
+        XContentParserConfiguration config = XContentParserConfiguration.EMPTY.withRegistry(registry);
+        try (XContentParser parser = XContentType.JSON.xContent().createParser(config, json)) {
+            return new SearchSourceBuilder().parseXContent(parser, true, f -> true);
+        }
+    }
+}

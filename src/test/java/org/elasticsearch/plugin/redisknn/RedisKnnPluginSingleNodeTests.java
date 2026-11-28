@@ -1,0 +1,274 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the "Elastic License
+ * 2.0", the "GNU Affero General Public License v3.0 only", and the "Server Side
+ * Public License v 1"; you may not use this file except in compliance with, at
+ * your election, the "Elastic License 2.0", the "GNU Affero General Public
+ * License v3.0 only", or the "Server Side Public License, v 1".
+ */
+
+package org.elasticsearch.plugin.redisknn;
+
+import org.elasticsearch.action.admin.indices.alias.Alias;
+import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.plugins.Plugin;
+import org.elasticsearch.search.aggregations.bucket.terms.Terms;
+import org.elasticsearch.search.aggregations.metrics.Avg;
+import org.elasticsearch.search.builder.SearchSourceBuilder;
+import org.elasticsearch.test.ESSingleNodeTestCase;
+import org.elasticsearch.xcontent.NamedXContentRegistry;
+import org.elasticsearch.xcontent.XContentParser;
+import org.elasticsearch.xcontent.XContentParserConfiguration;
+import org.elasticsearch.xcontent.XContentType;
+import org.junit.AfterClass;
+import org.junit.BeforeClass;
+
+import java.util.Collection;
+import java.util.List;
+
+import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertResponse;
+import static org.hamcrest.Matchers.closeTo;
+import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
+
+/**
+ * End-to-end single-node integration test verifying {@link RedisKnnPlugin} with a real
+ * multi-shard Elasticsearch index, Option 2 Murmur3 partitioning, alias targeting,
+ * hybrid lexical + vector search, shard-level aggregations, rescore phase, and graceful
+ * degradation when Redis is unavailable.
+ */
+public class RedisKnnPluginSingleNodeTests extends ESSingleNodeTestCase {
+
+    private static MockRedisServer mockRedis;
+
+    @BeforeClass
+    public static void startMockRedis() throws Exception {
+        mockRedis = new MockRedisServer(
+            args -> MockRedisServer.encodeFtSearchReply("ext_id", new long[] { 1002L, 1004L, 1001L }, new float[] { 0.1f, 0.4f, 0.8f })
+        );
+    }
+
+    @AfterClass
+    public static void stopMockRedis() throws Exception {
+        if (mockRedis != null) {
+            mockRedis.close();
+            mockRedis = null;
+        }
+    }
+
+    @Override
+    protected Collection<Class<? extends Plugin>> getPlugins() {
+        return List.of(RedisKnnPlugin.class);
+    }
+
+    @Override
+    protected Settings nodeSettings() {
+        try {
+            return Settings.builder()
+                .put(super.nodeSettings())
+                .put("redis_knn.host", "127.0.0.1")
+                .put("redis_knn.port", mockRedis.port())
+                .put("redis_knn.timeout", "2s")
+                .put("redis_knn.max_connections", 4)
+                .build();
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    public void testHybridSearchAggregationsRescoreAndGracefulFallback() throws Exception {
+        // Restore normal handler in case a prior test altered it
+        mockRedis.setHandler(
+            args -> MockRedisServer.encodeFtSearchReply("ext_id", new long[] { 1002L, 1004L, 1001L }, new float[] { 0.1f, 0.4f, 0.8f })
+        );
+
+        String mapping = """
+            {
+              "properties": {
+                "ext_id": { "type": "long" },
+                "title": { "type": "text" },
+                "category": { "type": "keyword" },
+                "price": { "type": "double" }
+              }
+            }
+            """;
+
+        client().admin()
+            .indices()
+            .prepareCreate("catalog")
+            .setSettings(Settings.builder().put("index.number_of_shards", 3).put("index.number_of_replicas", 0))
+            .setMapping(mapping)
+            .addAlias(new Alias("catalog_alias"))
+            .get();
+
+        // Index 5 docs with _id == Long.toString(ext_id) spread across 3 shards
+        indexDoc("1001", 1001L, "running shoes lightweight", "footwear", 100.0);
+        indexDoc("1002", 1002L, "trail sneakers durable", "footwear", 120.0);
+        indexDoc("1003", 1003L, "running shorts breathable", "apparel", 40.0);
+        indexDoc("1004", 1004L, "carbon marathon shoes", "footwear", 200.0);
+        indexDoc("1005", 1005L, "winter jacket insulated", "apparel", 180.0);
+        client().admin().indices().prepareRefresh("catalog").get();
+
+        // 1. Pure redis_knn search using single-target alias (Option 2 Murmur3 shard bucketing)
+        String pureKnnJson = """
+            {
+              "query": {
+                "redis_knn": {
+                  "index": "redis_catalog",
+                  "vector_field": "embedding",
+                  "vector": [0.1, 0.2, 0.3],
+                  "id_field": "ext_id",
+                  "k": 10,
+                  "target_index": "catalog_alias",
+                  "distance_metric": "cosine"
+                }
+              }
+            }
+            """;
+        assertResponse(client().prepareSearch("catalog_alias").setSource(parseSearchSource(pureKnnJson)), knnResp -> {
+            assertThat(knnResp.getHits().getTotalHits().value(), equalTo(3L));
+            // Cosine scores: 1002 -> 0.95, 1004 -> 0.80, 1001 -> 0.60
+            assertThat(knnResp.getHits().getAt(0).getId(), equalTo("1002"));
+            assertThat((double) knnResp.getHits().getAt(0).getScore(), closeTo(0.95, 1e-5));
+            assertThat(knnResp.getHits().getAt(1).getId(), equalTo("1004"));
+            assertThat((double) knnResp.getHits().getAt(1).getScore(), closeTo(0.80, 1e-5));
+            assertThat(knnResp.getHits().getAt(2).getId(), equalTo("1001"));
+            assertThat((double) knnResp.getHits().getAt(2).getScore(), closeTo(0.60, 1e-5));
+        });
+
+        // 2. Hybrid search (bool.should lexical + redis_knn) + shard-level aggregations + rescore phase
+        String hybridJson = """
+            {
+              "query": {
+                "bool": {
+                  "should": [
+                    { "match": { "title": "running" } },
+                    {
+                      "redis_knn": {
+                        "index": "redis_catalog",
+                        "vector_field": "embedding",
+                        "vector": [0.1, 0.2, 0.3],
+                        "id_field": "ext_id",
+                        "k": 10,
+                        "target_index": "catalog",
+                        "distance_metric": "cosine",
+                        "boost": 2.0
+                      }
+                    }
+                  ]
+                }
+              },
+              "aggs": {
+                "by_category": { "terms": { "field": "category" } },
+                "avg_price": { "avg": { "field": "price" } }
+              },
+              "rescore": {
+                "window_size": 10,
+                "query": {
+                  "rescore_query": {
+                    "match": { "title": "marathon" }
+                  },
+                  "query_weight": 0.5,
+                  "rescore_query_weight": 5.0
+                }
+              }
+            }
+            """;
+        assertResponse(client().prepareSearch("catalog").setSource(parseSearchSource(hybridJson)), hybridResp -> {
+            // Matches: 1001 (lexical + knn), 1002 (knn), 1003 (lexical), 1004 (knn + rescore boost)
+            assertThat(hybridResp.getHits().getTotalHits().value(), equalTo(4L));
+            // Rescore boosts "marathon" (doc 1004) to top hit!
+            assertThat(hybridResp.getHits().getAt(0).getId(), equalTo("1004"));
+
+            Terms byCategory = hybridResp.getAggregations().get("by_category");
+            assertThat(byCategory.getBucketByKey("footwear").getDocCount(), equalTo(3L));
+            assertThat(byCategory.getBucketByKey("apparel").getDocCount(), equalTo(1L));
+            Avg avgPrice = hybridResp.getAggregations().get("avg_price");
+            assertThat(avgPrice.getValue(), closeTo((100.0 + 120.0 + 40.0 + 200.0) / 4.0, 1e-5));
+        });
+
+        // 3. Graceful degradation (default fallback_on_error=true):
+        // Redis returns protocol error -> hybrid search degrades cleanly to lexical search
+        // AND attaches phase_failures (phase: "redis_knn") to the 200 OK SearchResponse!
+        mockRedis.setHandler(args -> MockRedisServer.errorReply("ERR Redis cluster down"));
+        assertResponse(client().prepareSearch("catalog").setSource(parseSearchSource(hybridJson)), degradedResp -> {
+            // Only lexical matches for "running" (1001, 1003) are returned, no error thrown!
+            assertThat(degradedResp.getHits().getTotalHits().value(), equalTo(2L));
+            assertThat(degradedResp.getHits().getAt(0).getScore(), greaterThan(0.0f));
+            assertThat(degradedResp.getPhaseFailures().size(), equalTo(1));
+            assertThat(degradedResp.getPhaseFailures().get(0).phase(), equalTo("redis_knn"));
+            assertTrue(degradedResp.getPhaseFailures().get(0).cause().getMessage().contains("ERR Redis cluster down"));
+
+            String responseJson = degradedResp.toString();
+            assertTrue("Expected phase_failures in SearchResponse JSON: " + responseJson, responseJson.contains("\"phase_failures\""));
+            assertTrue(
+                "Expected phase=redis_knn in SearchResponse JSON: " + responseJson,
+                responseJson.contains("\"phase\":\"redis_knn\"")
+            );
+        });
+
+        // 4. Strict mode via per-query fallback_on_error=false -> search fails when Redis is unhealthy
+        String strictHybridJson = """
+            {
+              "query": {
+                "bool": {
+                  "should": [
+                    { "match": { "title": "running" } },
+                    {
+                      "redis_knn": {
+                        "index": "redis_catalog",
+                        "vector_field": "embedding",
+                        "vector": [0.1, 0.2, 0.3],
+                        "id_field": "ext_id",
+                        "k": 10,
+                        "target_index": "catalog",
+                        "fallback_on_error": false
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+            """;
+        Exception strictEx = expectThrows(
+            Exception.class,
+            () -> client().prepareSearch("catalog").setSource(parseSearchSource(strictHybridJson)).get()
+        );
+        assertTrue(strictEx.getMessage().contains("ERR Redis cluster down"));
+
+        // 5. Dynamic cluster setting redis_knn.fallback_on_error=false makes queries without override fail fast
+        TimeValue timeout = TimeValue.timeValueSeconds(5);
+        client().admin()
+            .cluster()
+            .prepareUpdateSettings(timeout, timeout)
+            .setTransientSettings(Settings.builder().put("redis_knn.fallback_on_error", false))
+            .get();
+        try {
+            Exception clusterStrictEx = expectThrows(
+                Exception.class,
+                () -> client().prepareSearch("catalog").setSource(parseSearchSource(hybridJson)).get()
+            );
+            assertTrue(clusterStrictEx.getMessage().contains("ERR Redis cluster down"));
+        } finally {
+            client().admin()
+                .cluster()
+                .prepareUpdateSettings(timeout, timeout)
+                .setTransientSettings(Settings.builder().putNull("redis_knn.fallback_on_error"))
+                .get();
+        }
+    }
+
+    private SearchSourceBuilder parseSearchSource(String json) throws Exception {
+        NamedXContentRegistry registry = getInstanceFromNode(NamedXContentRegistry.class);
+        XContentParserConfiguration config = XContentParserConfiguration.EMPTY.withRegistry(registry);
+        try (XContentParser parser = XContentType.JSON.xContent().createParser(config, json)) {
+            return new SearchSourceBuilder().parseXContent(parser, true, f -> true);
+        }
+    }
+
+    private void indexDoc(String id, long extId, String title, String category, double price) {
+        String source = "{\"ext_id\":" + extId + ",\"title\":\"" + title + "\",\"category\":\"" + category + "\",\"price\":" + price + "}";
+        client().prepareIndex("catalog").setId(id).setSource(source, XContentType.JSON).get();
+    }
+}

@@ -1,0 +1,330 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the "Elastic License
+ * 2.0", the "GNU Affero General Public License v3.0 only", and the "Server Side
+ * Public License v 1"; you may not use this file except in compliance with, at
+ * your election, the "Elastic License 2.0", the "GNU Affero General Public
+ * License v3.0 only", or the "Server Side Public License, v 1".
+ */
+
+package org.elasticsearch.plugin.redisknn;
+
+import org.apache.lucene.index.VectorSimilarityFunction;
+import org.apache.lucene.util.VectorUtil;
+import org.elasticsearch.test.ESTestCase;
+
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
+import java.util.List;
+
+import static org.hamcrest.Matchers.closeTo;
+import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.nullValue;
+
+public class Resp2CodecTests extends ESTestCase {
+
+    public void testEncodeFtSearchCommandFormatAndLittleEndianVector() throws Exception {
+        float[] vec = new float[] { 1.5f, -2.25f, 0.0f, 3.75f };
+        ByteBuffer encoded = Resp2Codec.encodeFtSearchCommand("vec_idx", "embedding", vec, "ext_id", 25, "@category:{books}");
+
+        Resp2Codec.IncrementalDecoder decoder = new Resp2Codec.IncrementalDecoder();
+        decoder.append(encoded);
+        Object decoded = decoder.tryDecode();
+        assertThat(decoded, instanceOf(List.class));
+
+        @SuppressWarnings("unchecked")
+        List<byte[]> args = (List<byte[]>) decoded;
+        assertThat(args.size(), equalTo(19));
+        assertThat(str(args.get(0)), equalTo("FT.SEARCH"));
+        assertThat(str(args.get(1)), equalTo("vec_idx"));
+        assertThat(str(args.get(2)), equalTo("(@category:{books})=>[KNN 25 @embedding $vec AS __vec_dist]"));
+        assertThat(str(args.get(3)), equalTo("PARAMS"));
+        assertThat(str(args.get(4)), equalTo("2"));
+        assertThat(str(args.get(5)), equalTo("vec"));
+
+        byte[] vecBytes = args.get(6);
+        assertThat(vecBytes.length, equalTo(vec.length * Float.BYTES));
+        ByteBuffer leBuf = ByteBuffer.wrap(vecBytes).order(ByteOrder.LITTLE_ENDIAN);
+        for (float expected : vec) {
+            assertThat(leBuf.getFloat(), equalTo(expected));
+        }
+
+        assertThat(str(args.get(7)), equalTo("RETURN"));
+        assertThat(str(args.get(8)), equalTo("2"));
+        assertThat(str(args.get(9)), equalTo("ext_id"));
+        assertThat(str(args.get(10)), equalTo("__vec_dist"));
+        assertThat(str(args.get(11)), equalTo("SORTBY"));
+        assertThat(str(args.get(12)), equalTo("__vec_dist"));
+        assertThat(str(args.get(13)), equalTo("ASC"));
+        assertThat(str(args.get(14)), equalTo("LIMIT"));
+        assertThat(str(args.get(15)), equalTo("0"));
+        assertThat(str(args.get(16)), equalTo("25"));
+        assertThat(str(args.get(17)), equalTo("DIALECT"));
+        assertThat(str(args.get(18)), equalTo("2"));
+    }
+
+    public void testEncodeAuthCommands() throws Exception {
+        Resp2Codec.IncrementalDecoder decoder = new Resp2Codec.IncrementalDecoder();
+
+        decoder.append(Resp2Codec.encodeAuthCommand(null, "secret".getBytes(StandardCharsets.UTF_8)));
+        @SuppressWarnings("unchecked")
+        List<byte[]> legacyAuth = (List<byte[]>) decoder.tryDecode();
+        assertThat(legacyAuth.size(), equalTo(2));
+        assertThat(str(legacyAuth.get(0)), equalTo("AUTH"));
+        assertThat(str(legacyAuth.get(1)), equalTo("secret"));
+
+        decoder.append(Resp2Codec.encodeAuthCommand("alice".getBytes(StandardCharsets.UTF_8), "s3cr3t".getBytes(StandardCharsets.UTF_8)));
+        @SuppressWarnings("unchecked")
+        List<byte[]> aclAuth = (List<byte[]>) decoder.tryDecode();
+        assertThat(aclAuth.size(), equalTo(3));
+        assertThat(str(aclAuth.get(0)), equalTo("AUTH"));
+        assertThat(str(aclAuth.get(1)), equalTo("alice"));
+        assertThat(str(aclAuth.get(2)), equalTo("s3cr3t"));
+    }
+
+    public void testIncrementalDecoderHandlesArbitraryChunkBoundaries() throws Exception {
+        String frame = "*5\r\n+OK\r\n-ERR boom\r\n:1234567890123\r\n$-1\r\n$5\r\nhello\r\n";
+        byte[] bytes = frame.getBytes(StandardCharsets.UTF_8);
+
+        Resp2Codec.IncrementalDecoder decoder = new Resp2Codec.IncrementalDecoder(16);
+        Object decoded = Resp2Codec.INCOMPLETE;
+        for (int i = 0; i < bytes.length; i++) {
+            decoder.append(bytes, i, 1);
+            decoded = decoder.tryDecode();
+            if (i < bytes.length - 1) {
+                assertSame(Resp2Codec.INCOMPLETE, decoded);
+            }
+        }
+        assertThat(decoded, instanceOf(List.class));
+        @SuppressWarnings("unchecked")
+        List<Object> elems = (List<Object>) decoded;
+        assertThat(elems.size(), equalTo(5));
+        assertThat(elems.get(0), equalTo("OK"));
+        assertThat(elems.get(1), equalTo(new Resp2Codec.RespError("ERR boom")));
+        assertThat(elems.get(2), equalTo(1234567890123L));
+        assertThat(elems.get(3), nullValue());
+        assertThat(str((byte[]) elems.get(4)), equalTo("hello"));
+    }
+
+    public void testParseFtSearchResponseAndSkipInvalidEntries() throws Exception {
+        String resp = "*9\r\n"
+            + ":4\r\n"
+            + "$5\r\ndoc:1\r\n*4\r\n$6\r\next_id\r\n$3\r\n100\r\n$10\r\n__vec_dist\r\n$3\r\n0.2\r\n"
+            + "$5\r\ndoc:2\r\n*4\r\n$6\r\next_id\r\n$2\r\n-5\r\n$10\r\n__vec_dist\r\n$3\r\n0.1\r\n"
+            + "$5\r\ndoc:3\r\n*4\r\n$6\r\next_id\r\n$3\r\nabc\r\n$10\r\n__vec_dist\r\n$3\r\n0.1\r\n"
+            + "$5\r\ndoc:4\r\n*4\r\n$6\r\next_id\r\n$3\r\n200\r\n$10\r\n__vec_dist\r\n$3\r\nNaN\r\n";
+
+        Resp2Codec.IncrementalDecoder decoder = new Resp2Codec.IncrementalDecoder();
+        byte[] bytes = resp.getBytes(StandardCharsets.UTF_8);
+        decoder.append(bytes, 0, bytes.length);
+        Object decoded = decoder.tryDecode();
+
+        RedisHitList hits = Resp2Codec.parseFtSearchResponse(decoded, "ext_id", DistanceMetric.COSINE);
+        assertThat(hits.size(), equalTo(1));
+        assertThat(hits.ids()[0], equalTo(100L));
+        assertThat((double) hits.scores()[0], closeTo(0.9, 1e-6));
+    }
+
+    public void testParseFtSearchErrorReplyThrowsProtocolException() throws Exception {
+        Resp2Codec.IncrementalDecoder decoder = new Resp2Codec.IncrementalDecoder();
+        byte[] errBytes = "-ERR unknown index name\r\n".getBytes(StandardCharsets.UTF_8);
+        decoder.append(errBytes, 0, errBytes.length);
+        Object decoded = decoder.tryDecode();
+
+        Resp2Codec.RedisProtocolException ex = expectThrows(
+            Resp2Codec.RedisProtocolException.class,
+            () -> Resp2Codec.parseFtSearchResponse(decoded, "ext_id", DistanceMetric.COSINE)
+        );
+        assertTrue(ex.getMessage().contains("unknown index name"));
+    }
+
+    public void testDistanceMetricMatchesElasticsearchKnnScores() {
+        // Cosine: ES (1 + cos) / 2 = max(0, 1 - dist/2)
+        assertThat((double) DistanceMetric.COSINE.distanceToScore(0.0f), closeTo(1.0, 1e-6));
+        assertThat((double) DistanceMetric.COSINE.distanceToScore(1.0f), closeTo(0.5, 1e-6));
+        assertThat((double) DistanceMetric.COSINE.distanceToScore(2.0f), closeTo(0.0, 1e-6));
+        assertThat((double) DistanceMetric.COSINE.distanceToScore(3.0f), closeTo(0.0, 1e-6));
+        assertThat(DistanceMetric.COSINE.distanceToScore(Float.NaN), equalTo(0.0f));
+
+        // L2 / l2_norm: ES 1 / (1 + ||q - v||^2) where RediSearch returns squared L2 distance
+        assertThat((double) DistanceMetric.L2.distanceToScore(0.0f), closeTo(1.0, 1e-6));
+        assertThat((double) DistanceMetric.L2.distanceToScore(1.0f), closeTo(0.5, 1e-6));
+        assertThat((double) DistanceMetric.L2.distanceToScore(3.0f), closeTo(0.25, 1e-6));
+        assertThat((double) DistanceMetric.L2.distanceToScore(-2.0f), closeTo(1.0, 1e-6));
+        assertThat(DistanceMetric.L2.distanceToScore(Float.POSITIVE_INFINITY), equalTo(0.0f));
+
+        // IP / max_inner_product: dot = 1 - dist; ES scaleMaxInnerProductScore(dot)
+        // dot = 1.0 (dist=0.0) -> 2.0; dot = 0.0 (dist=1.0) -> 1.0; dot = -1.0 (dist=2.0) -> 0.5; dot = 3.0 (dist=-2.0) -> 4.0
+        assertThat((double) DistanceMetric.IP.distanceToScore(0.0f), closeTo(2.0, 1e-6));
+        assertThat((double) DistanceMetric.IP.distanceToScore(1.0f), closeTo(1.0, 1e-6));
+        assertThat((double) DistanceMetric.IP.distanceToScore(2.0f), closeTo(0.5, 1e-6));
+        assertThat((double) DistanceMetric.IP.distanceToScore(4.0f), closeTo(0.25, 1e-6));
+        assertThat((double) DistanceMetric.IP.distanceToScore(-2.0f), closeTo(4.0, 1e-6));
+        assertThat(DistanceMetric.IP.distanceToScore(Float.NEGATIVE_INFINITY), equalTo(0.0f));
+
+        // dot_product (unit-normalized vectors in RediSearch IP): ES (1 + dot) / 2 = max(0, 1 - dist/2)
+        assertThat((double) DistanceMetric.DOT_PRODUCT.distanceToScore(0.0f), closeTo(1.0, 1e-6));
+        assertThat((double) DistanceMetric.DOT_PRODUCT.distanceToScore(1.0f), closeTo(0.5, 1e-6));
+        assertThat((double) DistanceMetric.DOT_PRODUCT.distanceToScore(2.0f), closeTo(0.0, 1e-6));
+
+        // Verify aliases parse cleanly
+        assertThat(DistanceMetric.fromString("l2_norm"), equalTo(DistanceMetric.L2));
+        assertThat(DistanceMetric.fromString("euclidean"), equalTo(DistanceMetric.L2));
+        assertThat(DistanceMetric.fromString("max_inner_product"), equalTo(DistanceMetric.IP));
+        assertThat(DistanceMetric.fromString("dot_product"), equalTo(DistanceMetric.DOT_PRODUCT));
+
+        // Direct equivalence check against Lucene VectorSimilarityFunction.compare(q, v) on random float vectors
+        for (int iter = 0; iter < 50; iter++) {
+            int dim = randomIntBetween(2, 64);
+            float[] q = new float[dim];
+            float[] v = new float[dim];
+            for (int d = 0; d < dim; d++) {
+                q[d] = (randomFloat() - 0.5f) * 4.0f;
+                v[d] = (randomFloat() - 0.5f) * 4.0f;
+            }
+            q[0] += 0.5f;
+            v[0] += 0.5f;
+
+            // 1. COSINE
+            float redisCosineDist = 1.0f - VectorUtil.cosine(q, v);
+            assertThat(
+                (double) DistanceMetric.COSINE.distanceToScore(redisCosineDist),
+                closeTo(VectorSimilarityFunction.COSINE.compare(q, v), 1e-5)
+            );
+
+            // 2. L2 / EUCLIDEAN
+            float redisL2Dist = VectorUtil.squareDistance(q, v);
+            assertThat(
+                (double) DistanceMetric.L2.distanceToScore(redisL2Dist),
+                closeTo(VectorSimilarityFunction.EUCLIDEAN.compare(q, v), 1e-5)
+            );
+
+            // 3. IP / MAXIMUM_INNER_PRODUCT (unbounded arbitrary vectors)
+            float redisIpDist = 1.0f - VectorUtil.dotProduct(q, v);
+            assertThat(
+                (double) DistanceMetric.IP.distanceToScore(redisIpDist),
+                closeTo(VectorSimilarityFunction.MAXIMUM_INNER_PRODUCT.compare(q, v), 1e-4)
+            );
+
+            // 4. DOT_PRODUCT (unit-normalized vectors)
+            float[] qNorm = normalize(q);
+            float[] vNorm = normalize(v);
+            float redisDotDist = 1.0f - VectorUtil.dotProduct(qNorm, vNorm);
+            assertThat(
+                (double) DistanceMetric.DOT_PRODUCT.distanceToScore(redisDotDist),
+                closeTo(VectorSimilarityFunction.DOT_PRODUCT.compare(qNorm, vNorm), 1e-5)
+            );
+        }
+    }
+
+    private static float[] normalize(float[] vec) {
+        double normSq = 0.0;
+        for (float f : vec) {
+            normSq += (double) f * f;
+        }
+        float invNorm = (float) (1.0 / Math.sqrt(normSq));
+        float[] out = new float[vec.length];
+        for (int i = 0; i < vec.length; i++) {
+            out[i] = vec[i] * invNorm;
+        }
+        return out;
+    }
+
+    public void testEncodeAndParseClusterSlotsAndReadOnly() throws Exception {
+        Resp2Codec.IncrementalDecoder cmdDecoder = new Resp2Codec.IncrementalDecoder();
+        cmdDecoder.append(Resp2Codec.encodeClusterSlotsCommand());
+        @SuppressWarnings("unchecked")
+        List<byte[]> cmdArgs = (List<byte[]>) cmdDecoder.tryDecode();
+        assertThat(cmdArgs.size(), equalTo(2));
+        assertThat(str(cmdArgs.get(0)), equalTo("CLUSTER"));
+        assertThat(str(cmdArgs.get(1)), equalTo("SLOTS"));
+
+        cmdDecoder.append(Resp2Codec.encodeReadOnlyCommand());
+        @SuppressWarnings("unchecked")
+        List<byte[]> roArgs = (List<byte[]>) cmdDecoder.tryDecode();
+        assertThat(roArgs.size(), equalTo(1));
+        assertThat(str(roArgs.get(0)), equalTo("READONLY"));
+
+        // 3 slot ranges across 2 unique masters; first master owns two non-contiguous ranges with two replicas merged
+        String slotsResp = "*3\r\n"
+            + "*4\r\n:0\r\n:5460\r\n*3\r\n$0\r\n\r\n:7001\r\n$2\r\nm1\r\n*3\r\n$9\r\n10.0.0.31\r\n:8001\r\n$2\r\nr1\r\n"
+            + "*3\r\n:5461\r\n:10922\r\n*2\r\n$9\r\n10.0.0.22\r\n:7002\r\n"
+            + "*4\r\n:10923\r\n:16383\r\n*2\r\n$7\r\n0.0.0.0\r\n:7001\r\n*2\r\n$9\r\n10.0.0.32\r\n:8002\r\n";
+
+        Resp2Codec.IncrementalDecoder respDecoder = new Resp2Codec.IncrementalDecoder();
+        byte[] bytes = slotsResp.getBytes(StandardCharsets.UTF_8);
+        respDecoder.append(bytes, 0, bytes.length);
+        Object decoded = respDecoder.tryDecode();
+
+        List<ClusterShard> shards = Resp2Codec.parseClusterSlotsResponse(decoded, "10.0.0.11");
+        assertThat(shards.size(), equalTo(2));
+        assertThat(shards.get(0).master(), equalTo(new RedisEndpoint("10.0.0.11", 7001)));
+        assertThat(shards.get(0).replicas(), equalTo(List.of(new RedisEndpoint("10.0.0.31", 8001), new RedisEndpoint("10.0.0.32", 8002))));
+        assertThat(shards.get(1).master(), equalTo(new RedisEndpoint("10.0.0.22", 7002)));
+        assertTrue(shards.get(1).replicas().isEmpty());
+
+        assertThat(RedisReadFrom.fromString("master"), equalTo(RedisReadFrom.MASTER));
+        assertThat(RedisReadFrom.fromString("REPLICA_PREFERRED"), equalTo(RedisReadFrom.REPLICA_PREFERRED));
+        assertThat(RedisReadFrom.fromString("any"), equalTo(RedisReadFrom.ANY));
+        assertThat(RedisReadFrom.fromString("replica_only"), equalTo(RedisReadFrom.REPLICA_ONLY));
+        expectThrows(IllegalArgumentException.class, () -> RedisReadFrom.fromString("invalid"));
+    }
+
+    public void testEncodeAndParseSentinelResponses() throws Exception {
+        Resp2Codec.IncrementalDecoder cmdDecoder = new Resp2Codec.IncrementalDecoder();
+        cmdDecoder.append(Resp2Codec.encodeSentinelGetMasterAddrByNameCommand("mymaster"));
+        @SuppressWarnings("unchecked")
+        List<byte[]> masterCmd = (List<byte[]>) cmdDecoder.tryDecode();
+        assertThat(masterCmd.size(), equalTo(3));
+        assertThat(str(masterCmd.get(0)), equalTo("SENTINEL"));
+        assertThat(str(masterCmd.get(1)), equalTo("GET-MASTER-ADDR-BY-NAME"));
+        assertThat(str(masterCmd.get(2)), equalTo("mymaster"));
+
+        cmdDecoder.append(Resp2Codec.encodeSentinelReplicasCommand("mymaster"));
+        @SuppressWarnings("unchecked")
+        List<byte[]> repCmd = (List<byte[]>) cmdDecoder.tryDecode();
+        assertThat(repCmd.size(), equalTo(3));
+        assertThat(str(repCmd.get(0)), equalTo("SENTINEL"));
+        assertThat(str(repCmd.get(1)), equalTo("REPLICAS"));
+        assertThat(str(repCmd.get(2)), equalTo("mymaster"));
+
+        // Parse master addr reply
+        Resp2Codec.IncrementalDecoder respDecoder = new Resp2Codec.IncrementalDecoder();
+        byte[] masterReply = MockRedisServer.encodeSentinelMasterAddrReply(new RedisEndpoint("10.0.0.5", 6379));
+        respDecoder.append(masterReply, 0, masterReply.length);
+        assertThat(
+            Resp2Codec.parseSentinelMasterAddrResponse(respDecoder.tryDecode(), "127.0.0.1"),
+            equalTo(new RedisEndpoint("10.0.0.5", 6379))
+        );
+
+        // Parse replicas reply: only healthy replica should survive filtering
+        byte[] replicasReply = MockRedisServer.encodeSentinelReplicasReply(
+            List.of(
+                new MockRedisServer.SentinelReplicaInfo(new RedisEndpoint("10.0.0.6", 6379), "slave", "ok"),
+                new MockRedisServer.SentinelReplicaInfo(new RedisEndpoint("10.0.0.7", 6379), "s_down,slave,disconnected", "ok"),
+                new MockRedisServer.SentinelReplicaInfo(new RedisEndpoint("10.0.0.8", 6379), "slave", "err"),
+                new MockRedisServer.SentinelReplicaInfo(new RedisEndpoint("10.0.0.9", 6379), "o_down,slave", "ok")
+            )
+        );
+        respDecoder.append(replicasReply, 0, replicasReply.length);
+        List<RedisEndpoint> healthy = Resp2Codec.parseSentinelReplicasResponse(respDecoder.tryDecode(), "127.0.0.1");
+        assertThat(healthy, equalTo(List.of(new RedisEndpoint("10.0.0.6", 6379))));
+    }
+
+    public void testRedisEndpointParsing() {
+        assertThat(RedisEndpoint.parse("127.0.0.1:6379"), equalTo(new RedisEndpoint("127.0.0.1", 6379)));
+        assertThat(RedisEndpoint.parse("redis-master-0.local:7000"), equalTo(new RedisEndpoint("redis-master-0.local", 7000)));
+        assertThat(RedisEndpoint.parse("[::1]:6379"), equalTo(new RedisEndpoint("::1", 6379)));
+        assertThat(RedisEndpoint.parse("[::1]:6379").toString(), equalTo("[::1]:6379"));
+
+        expectThrows(IllegalArgumentException.class, () -> RedisEndpoint.parse("no-port"));
+        expectThrows(IllegalArgumentException.class, () -> RedisEndpoint.parse("127.0.0.1:99999"));
+        expectThrows(IllegalArgumentException.class, () -> RedisEndpoint.parse(":6379"));
+    }
+
+    private static String str(byte[] b) {
+        return new String(b, StandardCharsets.UTF_8);
+    }
+}
