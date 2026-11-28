@@ -910,7 +910,7 @@ public final class RedisVsEsKnnLocalBenchmark {
                     + host
                     + ":"
                     + port
-                    + ". Start it via plugins/redis-knn/benchmark/run-benchmark.sh or docker compose.",
+                    + ". Start it via ./benchmark/run-benchmark.sh or docker compose -f benchmark/docker-compose.yml up -d.",
                 e
             );
         }

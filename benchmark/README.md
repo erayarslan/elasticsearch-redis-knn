@@ -38,24 +38,28 @@ Every parameter is matched across both engines so neither side gets an unfair sh
 
 ### One-Command Local Run (Recommended)
 
-Requires Docker and JDK 25 (auto-detected from `~/.gradle/jdks` if `JAVA_HOME` is unset):
+Requires Docker, JDK 25 (auto-detected from `~/.gradle/jdks` if `JAVA_HOME` is unset), and an Elasticsearch source checkout with this repository linked at `<elasticsearch>/plugins/redis-knn`.
+
+From the `elasticsearch-redis-knn` repository root (set `ES_REPO_ROOT=/path/to/elasticsearch` if cloned outside the Elasticsearch checkout):
 
 ```bash
-./plugins/redis-knn/benchmark/run-benchmark.sh
+ES_REPO_ROOT=/path/to/elasticsearch ./benchmark/run-benchmark.sh
 ```
+
+*(If this repository is already checked out at `<elasticsearch>/plugins/redis-knn`, `ES_REPO_ROOT` is auto-detected and can be omitted.)*
 
 This script:
 1. Starts a clean 1-node standalone `redis:8.4.0` container on `127.0.0.1:16379` (pinned to 4 CPUs / 4 GiB).
 2. Launches a real local Elasticsearch node with `Netty4Plugin` + `RedisKnnPlugin` (4 processors, 4 GiB heap, AVX-512 + `libvec.so` SIMD).
 3. Indexes identical datasets into `bench_es_knn`, `bench_redis_knn`, and Redis `redis_bench`.
 4. Verifies exact brute-force ground-truth **Recall@10** and **score parity**.
-5. Runs all 4 scenarios across concurrency levels (`1` and `8` by default), prints a Markdown table, writes JSON results to `plugins/redis-knn/benchmark/results/latest.json`, and stops the Redis container on exit.
+5. Runs all 4 scenarios across concurrency levels (`1` and `8` by default), prints a Markdown table, writes JSON results to `benchmark/results/latest.json`, and stops the Redis container on exit.
 
 ### Common Customizations
 
 ```bash
 # Larger 100k dataset, 768d embeddings, 4 ES shards (exercises Murmur3 shard partitioning), concurrency 1/4/8/16
-./plugins/redis-knn/benchmark/run-benchmark.sh \
+./benchmark/run-benchmark.sh \
   --docs=100000 \
   --dims=768 \
   --shards=4 \
@@ -64,13 +68,13 @@ This script:
   --measure-iters=600
 
 # Quick 10k smoke benchmark
-./plugins/redis-knn/benchmark/run-benchmark.sh \
+./benchmark/run-benchmark.sh \
   --docs=10000 \
   --warmup-iters=30 \
   --measure-iters=200
 
 # Run against your own already-running Elasticsearch + Redis endpoints
-./plugins/redis-knn/benchmark/run-benchmark.sh \
+./benchmark/run-benchmark.sh \
   --external-redis \
   --redis-host=127.0.0.1 \
   --redis-port=6379 \
@@ -80,8 +84,8 @@ This script:
 You can also start Redis separately via Docker Compose:
 
 ```bash
-docker compose -f plugins/redis-knn/benchmark/docker-compose.yml up -d
-./gradlew :plugins:redis-knn:runLocalBenchmark -PbenchArgs="--docs=50000 --dims=384 --redis-port=16379"
+docker compose -f benchmark/docker-compose.yml up -d
+(cd "${ES_REPO_ROOT:-/path/to/elasticsearch}" && ./gradlew :plugins:redis-knn:runLocalBenchmark -PbenchArgs="--docs=50000 --dims=384 --redis-port=16379")
 ```
 
 - `--es-processors=<N>` (default `4`): sets both Elasticsearch `node.processors` and the standalone Docker Redis CPU/worker budget (`REDIS_BENCH_CPUS`, `--cpus`, `--io-threads`, `--search-workers`) when invoked via `run-benchmark.sh`.
@@ -93,5 +97,5 @@ When executed, the runner prints:
 - Indexing time, force-merge time, Elasticsearch index disk size, and Redis memory usage (`used_memory` / `RSS`).
 - Exact brute-force ground-truth `Recall@10` for both engines and `max |score_es - score_redis|` across overlapping hits.
 - A Markdown comparison table of QPS and latency (`avg`, `p50`, `p95`, `p99`, `max`) across all 4 scenarios (`Pure KNN`, `High-K KNN`, `Filtered KNN`, `Hybrid BM25+KNN+Aggs+Rescore`) and configured concurrency levels.
-- A machine-readable JSON report at `plugins/redis-knn/benchmark/results/latest.json` (or `--output-json=<path>`).
+- A machine-readable JSON report at `benchmark/results/latest.json` (or `--output-json=<path>`).
 

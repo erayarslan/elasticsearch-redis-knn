@@ -2,11 +2,18 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PLUGIN_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 REPO_ROOT="${ES_REPO_ROOT:-$(cd "${SCRIPT_DIR}/../../.." && pwd)}"
 
 if [[ ! -x "${REPO_ROOT}/gradlew" ]]; then
   echo "ERROR: Cannot find executable gradlew at [${REPO_ROOT}/gradlew]." >&2
-  echo "Place this plugin under <elasticsearch>/plugins/redis-knn or set ES_REPO_ROOT to your Elasticsearch checkout." >&2
+  echo "Set ES_REPO_ROOT=/path/to/elasticsearch (with this repo linked at <elasticsearch>/plugins/redis-knn)." >&2
+  exit 1
+fi
+if [[ ! -f "${REPO_ROOT}/plugins/redis-knn/build.gradle" ]]; then
+  echo "ERROR: [${REPO_ROOT}/plugins/redis-knn/build.gradle] not found." >&2
+  echo "Link this repository into your Elasticsearch checkout first:" >&2
+  echo "  ln -s \"${PLUGIN_ROOT}\" \"${REPO_ROOT}/plugins/redis-knn\"" >&2
   exit 1
 fi
 

@@ -94,16 +94,26 @@ flowchart TD
 
 ### Build from Source
 
-This plugin builds in-tree inside an Elasticsearch repository checkout (`<elasticsearch>/plugins/redis-knn`). From the Elasticsearch repository root (requires JDK 25):
+`elasticsearch-redis-knn` is maintained in its own repository and builds against an Elasticsearch source checkout using Elasticsearch's `esplugin` Gradle conventions (requires JDK 25).
+
+Clone this repository and link (or clone) it into `<elasticsearch>/plugins/redis-knn`:
 
 ```bash
+git clone https://github.com/erayarslan/elasticsearch-redis-knn.git
+ln -s "$(pwd)/elasticsearch-redis-knn" /path/to/elasticsearch/plugins/redis-knn
+```
+
+Then build the plugin ZIP from the Elasticsearch checkout root:
+
+```bash
+cd /path/to/elasticsearch
 ./gradlew :plugins:redis-knn:bundlePlugin
 ```
 
-The plugin ZIP archive is produced at:
+The plugin ZIP archive is produced inside this repository at:
 
 ```text
-plugins/redis-knn/build/distributions/redis-knn-<version>.zip
+build/distributions/redis-knn-<version>.zip
 ```
 
 ### Install on Every Elasticsearch Node
@@ -619,11 +629,11 @@ if (hasRedisKnnFailure) {
   ```
 - **Alias Rollover Safety:** If `target_index` points to an alias that rolls over between coordinator rewrite and shard execution, each shard verifies `indexUuid` before slicing. On a UUID mismatch, the shard automatically falls back to scanning the globally sorted, deduplicated union of all returned hits so semantic results are never silently dropped.
 - **Query Cache Protection:** `RedisSliceQuery`'s `Weight#isCacheable` unconditionally returns `false` to prevent ephemeral per-query vector hit sets from evicting reusable filter bitsets in `IndicesQueryCache`.
-- **Local Performance Benchmark (ES Native KNN vs. `redis_knn` + Standalone Redis HNSW):** See [benchmark/README.md](benchmark/README.md) for the apples-to-apples benchmark harness, Docker setup, and usage instructions:
+- **Local Performance Benchmark (ES Native KNN vs. `redis_knn` + Standalone Redis HNSW):** See [benchmark/README.md](benchmark/README.md) for the apples-to-apples benchmark harness, Docker setup, and usage instructions (run from this repository root; pass `ES_REPO_ROOT=/path/to/elasticsearch` if cloned outside the Elasticsearch tree):
   ```bash
-  ./plugins/redis-knn/benchmark/run-benchmark.sh
+  ./benchmark/run-benchmark.sh
   ```
-- **Verification & Tests:** Run the full unit and single-node integration test suite with:
+- **Verification & Tests:** From the Elasticsearch checkout root (`$ES_REPO_ROOT`) with this repository linked at `plugins/redis-knn`, run the full unit, lint, and single-node integration test suite:
   ```bash
   ./gradlew :plugins:redis-knn:check
   ```
