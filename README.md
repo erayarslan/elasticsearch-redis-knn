@@ -36,11 +36,11 @@ sequenceDiagram
     Client->>Coord: POST /catalog/_search (bool.should match + redis_knn, aggs, rescore)
 
     Note over Coord: Rewrite Pass 1 - RedisKnnQueryBuilder.doRewrite
-    Coord->>NioClient: registerAsyncAction non-blocking FT.SEARCH scatter
+    Coord->>NioClient: registerAsyncAction non-blocking FT.SEARCH
     Note over NioClient: Striped channels + writev auto-pipelining
-    NioClient->>Redis: Parallel FT.SEARCH to shard masters or replicas (KNN k @vec)
-    Redis-->>NioClient: Per-shard top-k (ext_id, __vec_dist)
-    NioClient->>Coord: HitGatherer global top-k merge + ES score conversion
+    NioClient->>Redis: Coordinator mode (1x round-robin) or Scatter mode (parallel per shard)
+    Redis-->>NioClient: Global or per-shard top-k (ext_id, __vec_dist)
+    NioClient->>Coord: HitGatherer top-k dedup + ES score conversion
 
     alt Redis healthy or partial results allowed
         Note over Coord: ShardPartitioner buckets hits by Murmur3 shard routing
@@ -74,7 +74,7 @@ sequenceDiagram
 
 ```mermaid
 flowchart TD
-    A["Redis Global Top-k Hits (ext_id, es_score)"] --> B{"target_index resolves to single non-partitioned ES index?"}
+    A["Redis Global Top-k Hits (ext_id, es_score)"] --> B{"target_index resolves to single standard, non-routing-partitioned ES index?"}
     B -->|Yes| C["Compute shard via IndexRouting.getShard(ext_id)"]
     C --> D["Build shardOffsets prefix array, sort and dedup each slice asc by ext_id"]
     D --> E["Serialize per-slice writeVLong deltas (prev resets to 0 per slice)"]
@@ -276,7 +276,7 @@ PUT /_cluster/settings
 | `redis_knn.channels_per_node` | Integer | `2` | Static | Number of striped persistent multiplexed TCP channels per Redis endpoint (`1`–`32`). |
 | `redis_knn.max_in_flight_per_channel` | Integer | `128` | Static | Maximum pipelined in-flight commands per channel before backpressure (`1`–`4096`). |
 | `redis_knn.cluster.enabled` | Boolean | `false` | Dynamic | Enable open-source Redis Cluster discovery (`CLUSTER SLOTS`). |
-| `redis_knn.cluster.search_mode` | Enum | `scatter` | Dynamic | Cluster search execution strategy: `coordinator` (single round-robin `FT.SEARCH` with failover for Redis 8+ Cluster / Redis Enterprise) or `scatter` (client-side parallel scatter-gather across every shard for legacy RediSearch 2.x). |
+| `redis_knn.cluster.search_mode` | Enum | `scatter` | Dynamic | Multi-node search execution strategy (Cluster and static multi-node): `coordinator` (single round-robin `FT.SEARCH` with automatic failover for Redis 8+ Cluster / Redis Enterprise) or `scatter` (client-side parallel scatter-gather across every shard for legacy RediSearch 2.x or independent shards). |
 | `redis_knn.cluster.read_from` | Enum | `master` | Dynamic | Per-shard node selection: `master`, `replica_preferred`, `any`, or `replica_only`. |
 | `redis_knn.cluster.allow_partial_results` | Boolean | `true` | Dynamic | When `true`, return gathered hits from responsive shards if a subset of shards fail (attaching `Warning` + `X-Redis-Knn-Degraded` HTTP headers). |
 | `redis_knn.cluster.topology_refresh_interval` | TimeValue | `30s` | Dynamic | Cache TTL (`100ms`–`24h`) for discovered Redis Cluster or Sentinel topology. |
@@ -430,7 +430,7 @@ POST /catalog/_search
 | `vector` | `float[]` | Yes | — | Query embedding (non-empty array of up to `4096` finite floats, encoded as little-endian IEEE-754 `FLOAT32`). |
 | `id_field` | String | Yes | — | Elasticsearch `long` field holding the non-negative document ID (`ext_id >= 0`), also returned from Redis. |
 | `k` | Integer | No | `1000` | Top-`k` neighbors to retrieve (`1 <= k <= 10000`). |
-| `target_index` | String | No | *(none)* | Concrete ES index or single-target alias for Murmur3 shard partitioning. If omitted, resolves to multiple indices, or uses custom routing partitioning, falls back cleanly to unpartitioned global broadcast. |
+| `target_index` | String | No | *(none)* | Concrete standard ES index or single-target alias for Murmur3 shard partitioning. Requires documents to be indexed with `_id == Long.toString(ext_id)` and default routing (no custom `?routing=`). Automatically falls back to unpartitioned global broadcast if omitted, multi-index, data stream, non-`standard` index mode (`logsdb`/`time_series`/`lookup`), `join` mapping, or custom routing is configured. |
 | `redis_filter` | String | No | `"*"` | Coarse RediSearch pre-filter inserted into `(<redis_filter>)=>[KNN ...]`. |
 | `distance_metric` | String | No | `"cosine"` | Distance-to-score conversion mode (`cosine`, `l2` / `l2_norm` / `euclidean`, `ip` / `max_inner_product`, `dot_product`). |
 | `fallback_on_error` | Boolean | No | *(cluster setting)* | Per-query override of `redis_knn.fallback_on_error`. |
@@ -443,10 +443,10 @@ RediSearch returns a vector distance `__vec_dist` (`d`). The plugin converts `d`
 
 | `distance_metric` (aliases) | RediSearch `DISTANCE_METRIC` | RediSearch `__vec_dist` (`d`) | Elasticsearch `dense_vector` Similarity | Plugin Score Formula |
 |---|---|---|---|---|
-| `cosine` | `COSINE` | $1 - \cos(q, v)$ | `cosine` | $\max\left(0,\ 1 - \frac{d}{2}\right)$ |
+| `cosine` | `COSINE` | $1 - \cos(q, v)$ | `cosine` | $\min\left(1,\ \max\left(0,\ 1 - \frac{d}{2}\right)\right)$ |
 | `l2` (`l2_norm`, `euclidean`) | `L2` | $\lVert q - v \rVert^2$ | `l2_norm` | $\frac{1}{1 + \max(0,\ d)}$ |
 | `ip` (`max_inner_product`) | `IP` | $1 - (q \cdot v)$ | `max_inner_product` | With $\text{dot} = 1 - d$: $\frac{1}{1 - \text{dot}}$ if $\text{dot} < 0$, else $\text{dot} + 1$ |
-| `dot_product` | `IP` *(unit-normalized vectors)* | $1 - (q \cdot v)$ | `dot_product` | $\max\left(0,\ 1 - \frac{d}{2}\right)$ |
+| `dot_product` | `IP` *(unit-normalized vectors)* | $1 - (q \cdot v)$ | `dot_product` | $\min\left(1,\ \max\left(0,\ 1 - \frac{d}{2}\right)\right)$ |
 
 ---
 

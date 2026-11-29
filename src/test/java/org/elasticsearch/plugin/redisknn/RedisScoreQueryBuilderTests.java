@@ -13,6 +13,7 @@ import org.apache.lucene.search.BoostQuery;
 import org.apache.lucene.search.MatchNoDocsQuery;
 import org.apache.lucene.search.Query;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
+import org.elasticsearch.common.ParsingException;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.io.stream.StreamInput;
@@ -240,7 +241,7 @@ public class RedisScoreQueryBuilderTests extends ESTestCase {
         expectThrows(IllegalArgumentException.class, () -> new RedisScoreQueryBuilder(dupDelta.bytes().streamInput()));
 
         // Malformed XContent: object inside ids array
-        expectThrows(org.elasticsearch.common.ParsingException.class, () -> {
+        expectThrows(ParsingException.class, () -> {
             try (
                 XContentParser parser = createParser(
                     XContentType.JSON.xContent(),
@@ -266,7 +267,7 @@ public class RedisScoreQueryBuilderTests extends ESTestCase {
         }
 
         // Boolean inside numeric array throws ParsingException, not IllegalStateException
-        expectThrows(org.elasticsearch.common.ParsingException.class, () -> {
+        expectThrows(ParsingException.class, () -> {
             try (
                 XContentParser parser = createParser(
                     XContentType.JSON.xContent(),

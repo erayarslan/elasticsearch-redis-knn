@@ -1,0 +1,15 @@
+# Optional CPU pinning override automatically applied by benchmark/run-benchmark.sh.
+# Keeps benchmark/docker-compose.yml portable on 2/4/8-core hosts and macOS Docker Desktop.
+services:
+  redis-1:
+    cpuset: "${REDIS1_CPUSET}"
+  redis-2:
+    cpuset: "${REDIS2_CPUSET}"
+  redis-3:
+    cpuset: "${REDIS3_CPUSET}"
+  es-node-1:
+    cpuset: "${ES1_CPUSET}"
+  es-node-2:
+    cpuset: "${ES2_CPUSET}"
+  es-node-3:
+    cpuset: "${ES3_CPUSET}"

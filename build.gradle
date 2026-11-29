@@ -7,8 +7,15 @@
  * License v3.0 only", or the "Server Side Public License, v 1".
  */
 
+import org.gradle.api.GradleException
 import org.gradle.api.specs.Spec
+import org.gradle.api.tasks.bundling.AbstractArchiveTask
+import org.gradle.api.tasks.bundling.Jar
+import org.gradle.api.tasks.bundling.Zip
+import org.gradle.api.tasks.compile.JavaCompile
 import org.gradle.process.CommandLineArgumentProvider
+
+import java.util.zip.ZipFile
 
 buildscript {
   repositories {
@@ -27,6 +34,17 @@ java {
   targetCompatibility = JavaVersion.VERSION_21
 }
 
+tasks.withType(JavaCompile).configureEach {
+  options.release = 21
+  options.encoding = 'UTF-8'
+  options.compilerArgs.addAll(['-Xlint:all,-serial,-processing,-classfile,-try', '-Werror'])
+}
+
+tasks.withType(AbstractArchiveTask).configureEach {
+  preserveFileTimestamps = false
+  reproducibleFileOrder = true
+}
+
 repositories {
   mavenCentral()
 }
@@ -37,6 +55,55 @@ esplugin {
   classname = 'org.elasticsearch.plugin.redisknn.RedisKnnPlugin'
   licenseFile = file('LICENSE.txt')
   noticeFile = file('NOTICE.txt')
+}
+
+tasks.named('jar', Jar).configure {
+  metaInf {
+    from(layout.projectDirectory.file('LICENSE.txt'))
+    from(layout.projectDirectory.file('NOTICE.txt'))
+  }
+}
+
+tasks.named('bundlePlugin', Zip).configure {
+  from(layout.projectDirectory.file('LICENSE.txt'))
+  from(layout.projectDirectory.file('NOTICE.txt'))
+}
+
+def verifyPluginBundle = tasks.register('verifyPluginBundle') {
+  group = 'verification'
+  description = 'Verifies plugin ZIP contents (descriptor, entitlement policy, LICENSE/NOTICE, single plugin JAR).'
+  dependsOn tasks.named('bundlePlugin')
+  def zipFileProvider = tasks.named('bundlePlugin', Zip).flatMap { it.archiveFile }
+  def expectedJarName = "redis-knn-${project.version}.jar"
+  inputs.file(zipFileProvider)
+  doLast {
+    File zipFile = zipFileProvider.get().asFile
+    if (!zipFile.isFile()) {
+      throw new GradleException("Expected plugin bundle ZIP not found: ${zipFile}")
+    }
+    Set<String> entries = [] as LinkedHashSet
+    new ZipFile(zipFile).withCloseable { zf ->
+      zf.entries().each { entry ->
+        if (!entry.directory) {
+          entries.add(entry.name)
+        }
+      }
+    }
+    Set<String> expected = [
+      'plugin-descriptor.properties',
+      'entitlement-policy.yaml',
+      'LICENSE.txt',
+      'NOTICE.txt',
+      expectedJarName
+    ] as LinkedHashSet
+    if (entries != expected) {
+      throw new GradleException("Plugin ZIP entries mismatch. Expected=${expected}, Actual=${entries}")
+    }
+  }
+}
+
+tasks.named('check').configure {
+  dependsOn verifyPluginBundle
 }
 
 dependencies {
@@ -67,12 +134,44 @@ final class BenchmarkArgsProvider implements CommandLineArgumentProvider {
       if (!f.isAbsolute()) {
         f = new File(baseDir, argsFilePath)
       }
+      if (!f.isFile()) {
+        throw new GradleException("Benchmark args file not found: ${f.absolutePath}")
+      }
       return f.readLines('UTF-8').findAll { !it.isEmpty() }
     }
     if (rawArgs != null && !rawArgs.trim().isEmpty()) {
-      return rawArgs.trim().split(/\s+/) as List<String>
+      return tokenizeQuotedArgs(rawArgs)
     }
     return Collections.emptyList()
+  }
+
+  private static List<String> tokenizeQuotedArgs(String input) {
+    List<String> tokens = new ArrayList<>()
+    StringBuilder cur = new StringBuilder()
+    char quote = 0
+    for (int i = 0; i < input.length(); i++) {
+      char c = input.charAt(i)
+      if (quote != 0) {
+        if (c == quote) {
+          quote = 0
+        } else {
+          cur.append(c)
+        }
+      } else if (c == '"' || c == '\'') {
+        quote = c
+      } else if (Character.isWhitespace(c)) {
+        if (cur.length() > 0) {
+          tokens.add(cur.toString())
+          cur.setLength(0)
+        }
+      } else {
+        cur.append(c)
+      }
+    }
+    if (cur.length() > 0) {
+      tokens.add(cur.toString())
+    }
+    return tokens
   }
 }
 
@@ -86,7 +185,7 @@ final class BenchmarkClasspathFilter implements Spec<File> {
 
 tasks.register('runLocalBenchmark', JavaExec) {
   group = 'verification'
-  description = 'Runs the local apples-to-apples benchmark comparing ES native KNN vs ES + redis_knn + standalone Redis HNSW.'
+  description = 'Runs the local benchmark comparing 3-node ES native KNN vs ES + redis_knn + 3-master Redis Cluster HNSW.'
   dependsOn tasks.named('testClasses')
   classpath = sourceSets.test.runtimeClasspath.filter(new BenchmarkClasspathFilter())
   mainClass = 'org.elasticsearch.plugin.redisknn.benchmark.RedisVsEsKnnLocalBenchmark'

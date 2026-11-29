@@ -14,9 +14,9 @@ This directory contains a self-contained, CPU-pinned Docker Compose benchmark co
 
 ---
 
-## Apples-to-Apples Parity & CPU Pinning Guarantees
+## Benchmark Parity, Topology & Resource Disclosure
 
-Every parameter and resource allocation is matched across both engines so neither side gets an unfair shortcut:
+Every HNSW algorithm parameter, dataset, sharding layout, and per-node resource limit is matched across both engines. Note the cluster-level resource topology modeled by this benchmark: **`es_knn`** runs on 3 Elasticsearch containers (`3 × CPUS_PER_NODE` total CPUs, `12 GiB` container RAM), whereas **`redis_knn`** models an **offloaded dedicated vector tier** using 3 Elasticsearch containers plus 3 Redis Cluster masters (`6 × CPUS_PER_NODE` total CPUs, `18 GiB` total RAM; 2× total cluster CPUs / 1.5× total RAM, with per-node sizing matched).
 
 | Dimension | `es_knn` (3-Node ES Native) | `redis_knn` (3-Node ES + 3-Master Redis Cluster) |
 |---|---|---|
@@ -29,8 +29,8 @@ Every parameter and resource allocation is matched across both engines so neithe
 | **Segment / Graph Count** | `forcemerge?max_num_segments=1` (1 clean HNSW graph per shard) | 1 in-memory HNSW graph per Redis master |
 | **Response Payload** | `"_source": ["ext_id", "title", "category", "price"]` (excludes raw vector array from JSON responses) | Exact same `"_source"` projection |
 | **Request Cache** | `index.requests.cache.enable: false` | `index.requests.cache.enable: false` |
-| **Disjoint CPU Pinning** | Each ES node pinned to its own `cpuset` (`0-1`, `2-3`, `4-5` on ≥16-CPU hosts; `0`, `1`, `2` on smaller hosts), `node.processors = CPUS_PER_NODE`, `4g` container RAM (`2g` heap) | Each Redis master pinned to its own disjoint `cpuset` (`6-7`, `8-9`, `10-11` on ≥16-CPU hosts; `3`, `4`, `5` on smaller hosts), `--io-threads = CPUS_PER_NODE`, `--search-workers = CPUS_PER_NODE`, `2g` RAM, `--save "" --appendonly no` |
-| **Load Driver Isolation** | Benchmark JVM pinned to separate CPUs via `taskset` (`12-15`), HTTP/1.1 keep-alive round-robined across all 3 ES nodes | Identical isolated HTTP/1.1 load driver & warmup |
+| **Per-Node & Disjoint CPU Pinning** | 3 ES nodes pinned via [docker-compose.cpuset.yml](docker-compose.cpuset.yml) (`CPUS_PER_NODE` each, `node.processors = CPUS_PER_NODE`, `4g` container RAM / `2g` heap; `6 CPUs / 12 GiB` total at 2 CPU/node) | Same 3 ES nodes + 3 Redis masters pinned to disjoint `cpuset`s (`CPUS_PER_NODE` each, `--io-threads = CPUS_PER_NODE`, `--search-workers = CPUS_PER_NODE`, `2g` container RAM / `1700m` `--maxmemory`, `--save "" --appendonly no`; `12 CPUs / 18 GiB` total at 2 CPU/node) |
+| **Load Driver Isolation** | Benchmark JVM pinned to separate CPUs via `taskset`, HTTP/1.1 keep-alive round-robined across all 3 ES nodes | Identical isolated HTTP/1.1 load driver & warmup |
 | **Correctness Gate** | Exact brute-force ground-truth `Recall@10` + `max \|score_es - score_redis\|` + zero `X-Redis-Knn-Degraded` headers assertion | Exact same verification |
 
 ---

@@ -14,6 +14,8 @@ import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.metadata.AliasMetadata;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.Metadata;
+import org.elasticsearch.cluster.metadata.ProjectId;
+import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.cluster.routing.IndexRouting;
 import org.elasticsearch.cluster.routing.Murmur3HashFunction;
 import org.elasticsearch.common.settings.Settings;
@@ -157,7 +159,10 @@ public class ShardPartitionerTests extends ESTestCase {
             .build();
 
         ClusterState state = ClusterState.builder(new ClusterName("test"))
-            .metadata(Metadata.builder().put(idx1, false).put(idx2, false).put(partitionedRoutingIdx, false))
+            .metadata(
+                Metadata.builder()
+                    .put(ProjectMetadata.builder(ProjectId.DEFAULT).put(idx1, false).put(idx2, false).put(partitionedRoutingIdx, false))
+            )
             .build();
 
         RedisHitList hits = new RedisHitList(new long[] { 30L, 10L, 20L, 10L }, new float[] { 0.3f, 0.4f, 0.5f, 0.9f }, 4);
@@ -223,7 +228,7 @@ public class ShardPartitionerTests extends ESTestCase {
             .build();
 
         ClusterState state = ClusterState.builder(new ClusterName("test"))
-            .metadata(Metadata.builder().put(routedAliasIdx, false).put(searchRoutedAliasIdx, false))
+            .metadata(Metadata.builder().put(ProjectMetadata.builder(ProjectId.DEFAULT).put(routedAliasIdx, false).put(searchRoutedAliasIdx, false)))
             .build();
 
         RedisHitList hits = new RedisHitList(new long[] { 30L, 10L, 20L }, new float[] { 0.3f, 0.9f, 0.5f }, 3);

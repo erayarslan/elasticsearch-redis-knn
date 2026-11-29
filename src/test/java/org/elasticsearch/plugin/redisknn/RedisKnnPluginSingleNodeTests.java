@@ -9,7 +9,9 @@
 
 package org.elasticsearch.plugin.redisknn;
 
+import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.admin.indices.alias.Alias;
+import org.elasticsearch.action.search.SearchResponse;
 import org.elasticsearch.common.settings.MockSecureSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
@@ -29,8 +31,14 @@ import org.elasticsearch.xcontent.XContentType;
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
 
+import java.nio.charset.StandardCharsets;
 import java.util.Collection;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertResponse;
 import static org.hamcrest.Matchers.closeTo;
@@ -202,33 +210,31 @@ public class RedisKnnPluginSingleNodeTests extends ESSingleNodeTestCase {
         ThreadContext threadContext = getInstanceFromNode(ThreadPool.class).getThreadContext();
         mockRedis.setHandler(args -> MockRedisServer.errorReply("ERR 10.99.0.5:6379 Redis cluster down"));
         try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
-            java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
-            java.util.concurrent.atomic.AtomicReference<Throwable> errRef = new java.util.concurrent.atomic.AtomicReference<>();
-            java.util.Map<String, List<String>> responseHeaders = new java.util.concurrent.ConcurrentHashMap<>();
-            client().prepareSearch("catalog")
-                .setSource(parseSearchSource(hybridJson))
-                .execute(new org.elasticsearch.action.ActionListener<>() {
-                    @Override
-                    public void onResponse(org.elasticsearch.action.search.SearchResponse degradedResp) {
-                        try {
-                            responseHeaders.putAll(threadContext.getResponseHeaders());
-                            // Only lexical matches for "running" (1001, 1003) are returned, no error thrown!
-                            assertThat(degradedResp.getHits().getTotalHits().value(), equalTo(2L));
-                            assertThat(degradedResp.getHits().getAt(0).getScore(), greaterThan(0.0f));
-                        } catch (Throwable t) {
-                            errRef.set(t);
-                        } finally {
-                            latch.countDown();
-                        }
-                    }
-
-                    @Override
-                    public void onFailure(Exception e) {
-                        errRef.set(e);
+            CountDownLatch latch = new CountDownLatch(1);
+            AtomicReference<Throwable> errRef = new AtomicReference<>();
+            Map<String, List<String>> responseHeaders = new ConcurrentHashMap<>();
+            client().prepareSearch("catalog").setSource(parseSearchSource(hybridJson)).execute(new ActionListener<>() {
+                @Override
+                public void onResponse(SearchResponse degradedResp) {
+                    try {
+                        responseHeaders.putAll(threadContext.getResponseHeaders());
+                        // Only lexical matches for "running" (1001, 1003) are returned, no error thrown!
+                        assertThat(degradedResp.getHits().getTotalHits().value(), equalTo(2L));
+                        assertThat(degradedResp.getHits().getAt(0).getScore(), greaterThan(0.0f));
+                    } catch (Throwable t) {
+                        errRef.set(t);
+                    } finally {
                         latch.countDown();
                     }
-                });
-            assertTrue(latch.await(10, java.util.concurrent.TimeUnit.SECONDS));
+                }
+
+                @Override
+                public void onFailure(Exception e) {
+                    errRef.set(e);
+                    latch.countDown();
+                }
+            });
+            assertTrue(latch.await(10, TimeUnit.SECONDS));
             if (errRef.get() != null) {
                 throw new AssertionError("Degraded search failed", errRef.get());
             }
@@ -275,7 +281,7 @@ public class RedisKnnPluginSingleNodeTests extends ESSingleNodeTestCase {
         client().admin()
             .cluster()
             .prepareUpdateSettings(timeout, timeout)
-            .setTransientSettings(Settings.builder().put("redis_knn.fallback_on_error", false))
+            .setPersistentSettings(Settings.builder().put("redis_knn.fallback_on_error", false).build())
             .get();
         try {
             Exception clusterStrictEx = expectThrows(
@@ -287,7 +293,7 @@ public class RedisKnnPluginSingleNodeTests extends ESSingleNodeTestCase {
             client().admin()
                 .cluster()
                 .prepareUpdateSettings(timeout, timeout)
-                .setTransientSettings(Settings.builder().putNull("redis_knn.fallback_on_error"))
+                .setPersistentSettings(Settings.builder().putNull("redis_knn.fallback_on_error").build())
                 .get();
         }
 
@@ -298,32 +304,42 @@ public class RedisKnnPluginSingleNodeTests extends ESSingleNodeTestCase {
             () -> client().admin()
                 .cluster()
                 .prepareUpdateSettings(timeout, timeout)
-                .setTransientSettings(Settings.builder().put("redis_knn.cluster.enabled", true).put("redis_knn.sentinel.enabled", true))
+                .setPersistentSettings(
+                    Settings.builder().put("redis_knn.cluster.enabled", true).put("redis_knn.sentinel.enabled", true).build()
+                )
                 .get()
         );
         try {
             client().admin()
                 .cluster()
                 .prepareUpdateSettings(timeout, timeout)
-                .setTransientSettings(Settings.builder().put("redis_knn.cluster.enabled", true).put("redis_knn.sentinel.enabled", false))
+                .setPersistentSettings(
+                    Settings.builder().put("redis_knn.cluster.enabled", true).put("redis_knn.sentinel.enabled", false).build()
+                )
                 .get();
             // Atomic switch from Cluster -> Sentinel in one request must succeed!
             client().admin()
                 .cluster()
                 .prepareUpdateSettings(timeout, timeout)
-                .setTransientSettings(Settings.builder().put("redis_knn.cluster.enabled", false).put("redis_knn.sentinel.enabled", true))
+                .setPersistentSettings(
+                    Settings.builder().put("redis_knn.cluster.enabled", false).put("redis_knn.sentinel.enabled", true).build()
+                )
                 .get();
             // Atomic switch back Sentinel -> Cluster must also succeed!
             client().admin()
                 .cluster()
                 .prepareUpdateSettings(timeout, timeout)
-                .setTransientSettings(Settings.builder().put("redis_knn.cluster.enabled", true).put("redis_knn.sentinel.enabled", false))
+                .setPersistentSettings(
+                    Settings.builder().put("redis_knn.cluster.enabled", true).put("redis_knn.sentinel.enabled", false).build()
+                )
                 .get();
         } finally {
             client().admin()
                 .cluster()
                 .prepareUpdateSettings(timeout, timeout)
-                .setTransientSettings(Settings.builder().putNull("redis_knn.cluster.enabled").putNull("redis_knn.sentinel.enabled"))
+                .setPersistentSettings(
+                    Settings.builder().putNull("redis_knn.cluster.enabled").putNull("redis_knn.sentinel.enabled").build()
+                )
                 .get();
         }
     }
@@ -348,11 +364,11 @@ public class RedisKnnPluginSingleNodeTests extends ESSingleNodeTestCase {
 
         // Switch mock Redis to require ACL credentials on every new connection
         mockRedis.setConnectionHandler((ctx, args) -> {
-            String cmd = new String(args.get(0), java.nio.charset.StandardCharsets.US_ASCII);
+            String cmd = new String(args.get(0), StandardCharsets.US_ASCII);
             if ("AUTH".equals(cmd)) {
                 if (args.size() == 3
-                    && "live_user".equals(new String(args.get(1), java.nio.charset.StandardCharsets.UTF_8))
-                    && "live_secret".equals(new String(args.get(2), java.nio.charset.StandardCharsets.UTF_8))) {
+                    && "live_user".equals(new String(args.get(1), StandardCharsets.UTF_8))
+                    && "live_secret".equals(new String(args.get(2), StandardCharsets.UTF_8))) {
                     ctx.authenticated = true;
                     return MockRedisServer.simpleOk();
                 }

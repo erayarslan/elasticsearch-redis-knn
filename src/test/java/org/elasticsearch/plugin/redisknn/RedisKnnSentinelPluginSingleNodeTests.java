@@ -24,7 +24,6 @@ import org.junit.BeforeClass;
 import java.nio.charset.StandardCharsets;
 import java.util.Collection;
 import java.util.List;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertResponse;
@@ -52,30 +51,29 @@ public class RedisKnnSentinelPluginSingleNodeTests extends ESSingleNodeTestCase 
     public static void startSentinelTopology() throws Exception {
         replicaSearchCount = new AtomicInteger();
         masterSearchCount = new AtomicInteger();
-        AtomicBoolean sentinelAuthed = new AtomicBoolean(false);
-        AtomicBoolean replicaAuthed = new AtomicBoolean(false);
 
-        masterServer = new MockRedisServer(args -> {
+        masterServer = new MockRedisServer((ctx, args) -> {
             String cmd = new String(args.get(0), StandardCharsets.US_ASCII);
             if ("AUTH".equals(cmd)) {
+                ctx.authenticated = true;
                 return MockRedisServer.simpleOk();
             }
             masterSearchCount.incrementAndGet();
             return MockRedisServer.encodeFtSearchReply("ext_id", new long[] { 10L, 20L }, new float[] { 0.2f, 0.6f });
         });
 
-        replicaServer = new MockRedisServer(args -> {
+        replicaServer = new MockRedisServer((ctx, args) -> {
             String cmd = new String(args.get(0), StandardCharsets.US_ASCII);
             if ("AUTH".equals(cmd)) {
                 if (args.size() == 3
                     && DATA_USER.equals(new String(args.get(1), StandardCharsets.UTF_8))
                     && DATA_PASS.equals(new String(args.get(2), StandardCharsets.UTF_8))) {
-                    replicaAuthed.set(true);
+                    ctx.authenticated = true;
                     return MockRedisServer.simpleOk();
                 }
                 return MockRedisServer.errorReply("WRONGPASS invalid data credentials");
             }
-            if (replicaAuthed.get() == false) {
+            if (ctx.authenticated == false) {
                 return MockRedisServer.errorReply("NOAUTH Authentication required.");
             }
             if ("READONLY".equals(cmd)) {
@@ -88,16 +86,16 @@ public class RedisKnnSentinelPluginSingleNodeTests extends ESSingleNodeTestCase 
         RedisEndpoint masterEp = new RedisEndpoint("127.0.0.1", masterServer.port());
         RedisEndpoint replicaEp = new RedisEndpoint("127.0.0.1", replicaServer.port());
 
-        sentinelServer = new MockRedisServer(args -> {
+        sentinelServer = new MockRedisServer((ctx, args) -> {
             String cmd = new String(args.get(0), StandardCharsets.US_ASCII);
             if ("AUTH".equals(cmd)) {
                 if (args.size() == 2 && SENTINEL_PASS.equals(new String(args.get(1), StandardCharsets.UTF_8))) {
-                    sentinelAuthed.set(true);
+                    ctx.authenticated = true;
                     return MockRedisServer.simpleOk();
                 }
                 return MockRedisServer.errorReply("WRONGPASS invalid sentinel password");
             }
-            if (sentinelAuthed.get() == false) {
+            if (ctx.authenticated == false) {
                 return MockRedisServer.errorReply("NOAUTH Authentication required.");
             }
             String sub = new String(args.get(1), StandardCharsets.US_ASCII);

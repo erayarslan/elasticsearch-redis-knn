@@ -22,6 +22,8 @@ import org.elasticsearch.node.Node;
 import org.elasticsearch.plugin.redisknn.RedisEndpoint;
 import org.elasticsearch.plugin.redisknn.RedisKnnPlugin;
 import org.elasticsearch.transport.netty4.Netty4Plugin;
+import org.elasticsearch.xcontent.XContentBuilder;
+import org.elasticsearch.xcontent.XContentFactory;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentParserConfiguration;
 import org.elasticsearch.xcontent.XContentType;
@@ -58,28 +60,30 @@ import java.util.PriorityQueue;
 import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Apples-to-apples local performance benchmark comparing:
+ * Local performance benchmark comparing:
  * <ol>
  *   <li><b>Elasticsearch Native KNN ({@code es_knn})</b>: {@code dense_vector} ({@code element_type=float},
  *       {@code index_options.type=hnsw}, {@code similarity=cosine}, {@code m}, {@code ef_construction},
  *       single forced-merged segment per shard) queried via ES {@code knn} query ({@code num_candidates=ef_search}).</li>
- *   <li><b>Elasticsearch + {@code redis_knn} Plugin + 1-Node Standalone Redis HNSW ({@code redis_knn})</b>:
+ *   <li><b>Elasticsearch + {@code redis_knn} Plugin + Redis Cluster / Standalone HNSW ({@code redis_knn})</b>:
  *       Elasticsearch index without {@code dense_vector} (only {@code ext_id: long} + lexical/filter fields)
- *       paired with a standalone RediSearch HNSW index ({@code TYPE FLOAT32}, {@code DISTANCE_METRIC COSINE},
+ *       paired with a RediSearch HNSW index ({@code TYPE FLOAT32}, {@code DISTANCE_METRIC COSINE},
  *       identical {@code M}, {@code EF_CONSTRUCTION}, {@code EF_RUNTIME=ef_search}) queried via {@code redis_knn}.</li>
  * </ol>
  * <p>
- * Both engines execute over real HTTP/1.1 keep-alive against the exact same Elasticsearch node,
- * identical clustered unit-normalized float32 embeddings, identical {@code _source} projection
- * (excluding raw vectors from responses), disabled ES request cache, and exact brute-force
- * Recall@10 and score-parity verification.
+ * Both engines execute over real HTTP/1.1 keep-alive against the target Elasticsearch cluster
+ * (or embedded single-node fallback), identical clustered unit-normalized float32 embeddings,
+ * identical {@code _source} projection (excluding raw vectors from responses), disabled ES request
+ * cache, and exact brute-force Recall@10, score-parity, and zero-degradation-header verification.
  */
 public final class RedisVsEsKnnLocalBenchmark {
 
@@ -264,6 +268,54 @@ public final class RedisVsEsKnnLocalBenchmark {
             List<RedisEndpoint> resolvedRedisNodes = explicitRedisNodes != null && explicitRedisNodes.isEmpty() == false
                 ? explicitRedisNodes
                 : List.of(new RedisEndpoint(redisHost, redisPort));
+            if (docs < 1) {
+                throw new IllegalArgumentException("--docs must be >= 1, got [" + docs + "]");
+            }
+            if (dims < 1 || dims > 4096) {
+                throw new IllegalArgumentException("--dims must be in [1, 4096], got [" + dims + "]");
+            }
+            if (clusters < 1) {
+                throw new IllegalArgumentException("--clusters must be >= 1, got [" + clusters + "]");
+            }
+            if (shards < 1) {
+                throw new IllegalArgumentException("--shards must be >= 1, got [" + shards + "]");
+            }
+            if (hnswM < 2) {
+                throw new IllegalArgumentException("--hnsw-m must be >= 2, got [" + hnswM + "]");
+            }
+            if (efConstruction < 1) {
+                throw new IllegalArgumentException("--ef-construction must be >= 1, got [" + efConstruction + "]");
+            }
+            int minEfSearch = Math.min(10, docs);
+            if (efSearch < minEfSearch) {
+                throw new IllegalArgumentException("--ef-search must be >= " + minEfSearch + ", got [" + efSearch + "]");
+            }
+            if (queryCount < 1) {
+                throw new IllegalArgumentException("--queries must be >= 1, got [" + queryCount + "]");
+            }
+            if (warmupIters < 0) {
+                throw new IllegalArgumentException("--warmup-iters must be >= 0, got [" + warmupIters + "]");
+            }
+            if (measureIters < 1) {
+                throw new IllegalArgumentException("--measure-iters must be >= 1, got [" + measureIters + "]");
+            }
+            if (recallSample < 1) {
+                throw new IllegalArgumentException("--recall-sample must be >= 1, got [" + recallSample + "]");
+            }
+            if (concurrencies.length == 0) {
+                throw new IllegalArgumentException("--concurrency must contain at least one positive integer");
+            }
+            for (int c : concurrencies) {
+                if (c < 1) {
+                    throw new IllegalArgumentException("--concurrency values must be >= 1, got [" + c + "]");
+                }
+            }
+            if (channelsPerNode < 1) {
+                throw new IllegalArgumentException("--channels-per-node must be >= 1, got [" + channelsPerNode + "]");
+            }
+            if (esProcessors < 1) {
+                throw new IllegalArgumentException("--es-processors must be >= 1, got [" + esProcessors + "]");
+            }
             return new Config(
                 docs,
                 dims,
@@ -398,7 +450,7 @@ public final class RedisVsEsKnnLocalBenchmark {
             printRecallSummary(recall, cfg.recallSample());
             enforceCorrectnessGate(cfg, recall);
 
-            // 6. Pre-build identical HTTP JSON payloads for all 4 benchmark scenarios
+            // 6. Pre-build identical HTTP JSON payloads for all 5 benchmark scenarios
             int highK = Math.min(100, cfg.docs());
             int highEf = Math.max(cfg.efSearch(), highK);
             Map<String, String[]> esPayloads = new LinkedHashMap<>();
@@ -524,7 +576,9 @@ public final class RedisVsEsKnnLocalBenchmark {
             .put("redis_knn.fallback_on_error", false);
         if (cfg.redisNodes().size() > 1) {
             List<String> nodeSpecs = cfg.redisNodes().stream().map(RedisEndpoint::toString).toList();
-            builder.put("redis_knn.cluster.enabled", true).putList("redis_knn.nodes", nodeSpecs);
+            builder.put("redis_knn.cluster.enabled", true)
+                .put("redis_knn.cluster.search_mode", "coordinator")
+                .putList("redis_knn.nodes", nodeSpecs);
         }
         Settings settings = builder.build();
 
@@ -845,80 +899,129 @@ public final class RedisVsEsKnnLocalBenchmark {
         return readRespValue(in);
     }
 
+    @SuppressForbidden(reason = "Benchmark setup drops RediSearch index over loopback TCP")
+    private static void dropRedisIndex(RedisEndpoint ep) throws IOException {
+        try (Socket socket = openRedisSocket(ep, 30_000)) {
+            BufferedOutputStream out = new BufferedOutputStream(socket.getOutputStream(), 1 << 16);
+            BufferedInputStream in = new BufferedInputStream(socket.getInputStream(), 1 << 16);
+            Object dropReply = sendSyncRedis(out, in, ascii("FT.DROPINDEX"), ascii(REDIS_FT_INDEX), ascii("DD"));
+            if (dropReply instanceof RespError err) {
+                String msg = err.message().toLowerCase(Locale.ROOT);
+                if (msg.contains("unknown index name") == false && msg.contains("no such index") == false) {
+                    throw new IllegalStateException("FT.DROPINDEX failed on " + ep + ": " + err.message());
+                }
+            }
+        }
+    }
+
+    @SuppressForbidden(reason = "Benchmark setup creates RediSearch index over loopback TCP")
+    private static void createRedisIndex(RedisEndpoint ep, Config cfg, int initialCapPerNode) throws IOException {
+        try (Socket socket = openRedisSocket(ep, 30_000)) {
+            BufferedOutputStream out = new BufferedOutputStream(socket.getOutputStream(), 1 << 16);
+            BufferedInputStream in = new BufferedInputStream(socket.getInputStream(), 1 << 16);
+            Object createReply = sendSyncRedis(
+                out,
+                in,
+                ascii("FT.CREATE"),
+                ascii(REDIS_FT_INDEX),
+                ascii("ON"),
+                ascii("HASH"),
+                ascii("PREFIX"),
+                ascii("1"),
+                ascii("doc:"),
+                ascii("SCHEMA"),
+                ascii("ext_id"),
+                ascii("NUMERIC"),
+                ascii("category"),
+                ascii("TAG"),
+                ascii("embedding"),
+                ascii("VECTOR"),
+                ascii("HNSW"),
+                ascii("14"),
+                ascii("TYPE"),
+                ascii("FLOAT32"),
+                ascii("DIM"),
+                ascii(Integer.toString(cfg.dims())),
+                ascii("DISTANCE_METRIC"),
+                ascii("COSINE"),
+                ascii("M"),
+                ascii(Integer.toString(cfg.hnswM())),
+                ascii("EF_CONSTRUCTION"),
+                ascii(Integer.toString(cfg.efConstruction())),
+                ascii("EF_RUNTIME"),
+                ascii(Integer.toString(cfg.efSearch())),
+                ascii("INITIAL_CAP"),
+                ascii(Integer.toString(initialCapPerNode))
+            );
+            if (createReply instanceof RespError err) {
+                String msg = err.message().toLowerCase(Locale.ROOT);
+                if (msg.contains("index already exists") == false) {
+                    throw new IllegalStateException("FT.CREATE failed on " + ep + ": " + err.message());
+                }
+            }
+        }
+    }
+
+    @SuppressForbidden(reason = "Benchmark setup waits for RediSearch cluster schema gossip propagation")
+    private static void waitForRedisIndexState(List<RedisEndpoint> nodes, boolean expectedExists) throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
+        while (System.nanoTime() < deadline) {
+            boolean allMatched = true;
+            for (RedisEndpoint ep : nodes) {
+                try (Socket socket = openRedisSocket(ep, 5_000)) {
+                    BufferedOutputStream out = new BufferedOutputStream(socket.getOutputStream(), 1 << 16);
+                    BufferedInputStream in = new BufferedInputStream(socket.getInputStream(), 1 << 16);
+                    Object info = sendSyncRedis(out, in, ascii("FT.INFO"), ascii(REDIS_FT_INDEX));
+                    boolean exists = (info instanceof RespError) == false;
+                    if (exists != expectedExists) {
+                        allMatched = false;
+                        break;
+                    }
+                }
+            }
+            if (allMatched) {
+                return;
+            }
+            Thread.sleep(50L);
+        }
+        throw new IllegalStateException(
+            "Timed out waiting for RediSearch index [" + REDIS_FT_INDEX + "] expectedExists=" + expectedExists + " across " + nodes
+        );
+    }
+
     @SuppressForbidden(reason = "Benchmark bulk loader opens direct loopback TCP sockets to Redis master(s)")
     private static void populateRedis(Config cfg, Dataset data) throws Exception {
         List<RedisEndpoint> nodes = cfg.redisNodes();
         int numNodes = nodes.size();
         int initialCapPerNode = Math.max(100, (cfg.docs() + numNodes - 1) / numNodes);
 
-        // 1. Drop & recreate RediSearch HNSW index on each master and map cluster hash slots if multi-master
+        // 1. Collect cluster node IDs (if multi-master), drop existing index cleanly across the cluster,
+        //    and create the RediSearch HNSW index without triggering Redis 8 cluster-gossip drop/create races.
         int[] slotToMaster = new int[16384];
         Map<String, Integer> nodeIdToIdx = new HashMap<>();
 
-        for (int m = 0; m < numNodes; m++) {
-            RedisEndpoint ep = nodes.get(m);
-            try (Socket socket = openRedisSocket(ep, 30_000)) {
-                BufferedOutputStream out = new BufferedOutputStream(socket.getOutputStream(), 1 << 16);
-                BufferedInputStream in = new BufferedInputStream(socket.getInputStream(), 1 << 16);
-
-                if (numNodes > 1) {
+        if (numNodes > 1) {
+            for (int m = 0; m < numNodes; m++) {
+                RedisEndpoint ep = nodes.get(m);
+                try (Socket socket = openRedisSocket(ep, 30_000)) {
+                    BufferedOutputStream out = new BufferedOutputStream(socket.getOutputStream(), 1 << 16);
+                    BufferedInputStream in = new BufferedInputStream(socket.getInputStream(), 1 << 16);
                     Object myIdObj = sendSyncRedis(out, in, ascii("CLUSTER"), ascii("MYID"));
                     if (myIdObj instanceof RespError err) {
                         throw new IllegalStateException("CLUSTER MYID failed on " + ep + ": " + err.message());
                     }
-                    String nodeId = respToString(myIdObj).trim();
-                    nodeIdToIdx.put(nodeId, m);
-                }
-
-                Object dropReply = sendSyncRedis(out, in, ascii("FT.DROPINDEX"), ascii(REDIS_FT_INDEX), ascii("DD"));
-                if (dropReply instanceof RespError err) {
-                    String msg = err.message().toLowerCase(Locale.ROOT);
-                    if (msg.contains("unknown index name") == false && msg.contains("no such index") == false) {
-                        throw new IllegalStateException("FT.DROPINDEX failed on " + ep + ": " + err.message());
-                    }
-                }
-
-                Object createReply = sendSyncRedis(
-                    out,
-                    in,
-                    ascii("FT.CREATE"),
-                    ascii(REDIS_FT_INDEX),
-                    ascii("ON"),
-                    ascii("HASH"),
-                    ascii("PREFIX"),
-                    ascii("1"),
-                    ascii("doc:"),
-                    ascii("SCHEMA"),
-                    ascii("ext_id"),
-                    ascii("NUMERIC"),
-                    ascii("category"),
-                    ascii("TAG"),
-                    ascii("embedding"),
-                    ascii("VECTOR"),
-                    ascii("HNSW"),
-                    ascii("14"),
-                    ascii("TYPE"),
-                    ascii("FLOAT32"),
-                    ascii("DIM"),
-                    ascii(Integer.toString(cfg.dims())),
-                    ascii("DISTANCE_METRIC"),
-                    ascii("COSINE"),
-                    ascii("M"),
-                    ascii(Integer.toString(cfg.hnswM())),
-                    ascii("EF_CONSTRUCTION"),
-                    ascii(Integer.toString(cfg.efConstruction())),
-                    ascii("EF_RUNTIME"),
-                    ascii(Integer.toString(cfg.efSearch())),
-                    ascii("INITIAL_CAP"),
-                    ascii(Integer.toString(initialCapPerNode))
-                );
-                if (createReply instanceof RespError err) {
-                    String msg = err.message().toLowerCase(Locale.ROOT);
-                    if (msg.contains("index already exists") == false) {
-                        throw new IllegalStateException("FT.CREATE failed on " + ep + ": " + err.message());
-                    }
+                    nodeIdToIdx.put(respToString(myIdObj).trim(), m);
                 }
             }
+            // Drop once on master 0 and wait until absence propagates to every cluster master.
+            dropRedisIndex(nodes.get(0));
+            waitForRedisIndexState(nodes, false);
+            // Create once on master 0 (cluster-replicated in Redis 8) and wait until every master sees the schema.
+            createRedisIndex(nodes.get(0), cfg, initialCapPerNode);
+            waitForRedisIndexState(nodes, true);
+        } else {
+            dropRedisIndex(nodes.get(0));
+            createRedisIndex(nodes.get(0), cfg, initialCapPerNode);
         }
 
         if (numNodes > 1) {
@@ -1144,10 +1247,10 @@ public final class RedisVsEsKnnLocalBenchmark {
             String esUrl = esUrls.get(q % esUrls.size());
 
             Map<Integer, Double> esHits = parseHitsScores(
-                httpRequest(http, "POST", esUrl + "/" + ES_KNN_INDEX + "/_search", esPayloads[q], false)
+                httpSearchAndVerifyNoDegradation(http, esUrl + "/" + ES_KNN_INDEX + "/_search", esPayloads[q])
             );
             Map<Integer, Double> redisHits = parseHitsScores(
-                httpRequest(http, "POST", esUrl + "/" + REDIS_KNN_INDEX + "/_search", redisPayloads[q], false)
+                httpSearchAndVerifyNoDegradation(http, esUrl + "/" + REDIS_KNN_INDEX + "/_search", redisPayloads[q])
             );
 
             int esFound = 0;
@@ -1231,8 +1334,8 @@ public final class RedisVsEsKnnLocalBenchmark {
         Map<Integer, Double> scores = new LinkedHashMap<>();
         try (XContentParser parser = XContentType.JSON.xContent().createParser(XContentParserConfiguration.EMPTY, json)) {
             Map<String, Object> root = parser.map();
-            if (root.containsKey("phase_failures")) {
-                throw new IllegalStateException("Unexpected phase_failures in search response: " + root.get("phase_failures"));
+            if (Boolean.TRUE.equals(root.get("timed_out"))) {
+                throw new IllegalStateException("Unexpected timed_out=true in search response");
             }
             @SuppressWarnings("unchecked")
             Map<String, Object> hitsObj = (Map<String, Object>) root.get("hits");
@@ -1350,6 +1453,8 @@ public final class RedisVsEsKnnLocalBenchmark {
         return payloads;
     }
 
+    private record WorkloadRun(long[] latenciesNs, long elapsedNs) {}
+
     private static LatencyStats measureWorkload(
         String scenario,
         String engine,
@@ -1361,9 +1466,9 @@ public final class RedisVsEsKnnLocalBenchmark {
         int totalRequests,
         boolean isEsKnn
     ) throws Exception {
-        long startNs = System.nanoTime();
-        long[] latenciesNs = runWorkload(http, esUrls, searchPath, bodies, concurrency, totalRequests, isEsKnn);
-        long elapsedNs = System.nanoTime() - startNs;
+        WorkloadRun run = runWorkloadTimed(http, esUrls, searchPath, bodies, concurrency, totalRequests, isEsKnn);
+        long[] latenciesNs = run.latenciesNs();
+        long elapsedNs = run.elapsedNs();
 
         Arrays.sort(latenciesNs);
         double sumNs = 0.0;
@@ -1390,6 +1495,21 @@ public final class RedisVsEsKnnLocalBenchmark {
         int totalRequests,
         boolean isEsKnn
     ) throws Exception {
+        if (totalRequests <= 0) {
+            return new long[0];
+        }
+        return runWorkloadTimed(http, esUrls, searchPath, bodies, concurrency, totalRequests, isEsKnn).latenciesNs();
+    }
+
+    private static WorkloadRun runWorkloadTimed(
+        HttpClient http,
+        List<String> esUrls,
+        String searchPath,
+        String[] bodies,
+        int concurrency,
+        int totalRequests,
+        boolean isEsKnn
+    ) throws Exception {
         long[] latencies = new long[totalRequests];
         AtomicInteger cursor = new AtomicInteger(0);
         URI[] uris = new URI[esUrls.size()];
@@ -1398,10 +1518,14 @@ public final class RedisVsEsKnnLocalBenchmark {
         }
 
         ExecutorService pool = Executors.newFixedThreadPool(concurrency);
+        AtomicLong startNs = new AtomicLong();
+        AtomicLong endNs = new AtomicLong();
+        CyclicBarrier startBarrier = new CyclicBarrier(concurrency, () -> startNs.set(System.nanoTime()));
         try {
             List<Callable<Void>> workers = new ArrayList<>(concurrency);
             for (int w = 0; w < concurrency; w++) {
                 workers.add(() -> {
+                    startBarrier.await(30, TimeUnit.SECONDS);
                     while (true) {
                         int idx = cursor.getAndIncrement();
                         if (idx >= totalRequests) {
@@ -1436,6 +1560,7 @@ public final class RedisVsEsKnnLocalBenchmark {
                 });
             }
             List<Future<Void>> futures = pool.invokeAll(workers);
+            endNs.set(System.nanoTime());
             for (Future<Void> f : futures) {
                 f.get();
             }
@@ -1445,7 +1570,7 @@ public final class RedisVsEsKnnLocalBenchmark {
                 pool.shutdownNow();
             }
         }
-        return latencies;
+        return new WorkloadRun(latencies, Math.max(1L, endNs.get() - startNs.get()));
     }
 
     private static double percentileMs(long[] sortedNs, double p) {
@@ -1470,6 +1595,25 @@ public final class RedisVsEsKnnLocalBenchmark {
             Map<String, Object> store = (Map<String, Object>) total.get("store");
             return ((Number) store.get("size_in_bytes")).longValue();
         }
+    }
+
+    private static String httpSearchAndVerifyNoDegradation(HttpClient http, String url, String body) throws Exception {
+        HttpRequest req = HttpRequest.newBuilder(URI.create(url))
+            .timeout(Duration.ofSeconds(30))
+            .header("Content-Type", "application/json")
+            .POST(HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8))
+            .build();
+        HttpResponse<String> resp = http.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        if (resp.statusCode() != 200) {
+            throw new IllegalStateException("POST " + url + " failed (" + resp.statusCode() + "): " + resp.body());
+        }
+        if (resp.headers().firstValue("X-Redis-Knn-Degraded").isPresent()) {
+            throw new IllegalStateException(
+                "Unexpected X-Redis-Knn-Degraded header during recall verification: "
+                    + resp.headers().allValues("X-Redis-Knn-Degraded-Reason")
+            );
+        }
+        return resp.body();
     }
 
     private static String httpRequest(HttpClient http, String method, String url, String body, boolean ignore404) throws Exception {
@@ -1651,60 +1795,68 @@ public final class RedisVsEsKnnLocalBenchmark {
         if (parent != null) {
             Files.createDirectories(parent);
         }
-        StringBuilder sb = new StringBuilder(4096);
-        sb.append("{\n");
-        sb.append("  \"config\": {\n");
-        sb.append("    \"docs\": ").append(cfg.docs()).append(",\n");
-        sb.append("    \"dims\": ").append(cfg.dims()).append(",\n");
-        sb.append("    \"clusters\": ").append(cfg.clusters()).append(",\n");
-        sb.append("    \"shards\": ").append(cfg.shards()).append(",\n");
-        sb.append("    \"hnsw_m\": ").append(cfg.hnswM()).append(",\n");
-        sb.append("    \"ef_construction\": ").append(cfg.efConstruction()).append(",\n");
-        sb.append("    \"ef_search\": ").append(cfg.efSearch()).append(",\n");
-        sb.append("    \"warmup_iters\": ").append(cfg.warmupIters()).append(",\n");
-        sb.append("    \"measure_iters\": ").append(cfg.measureIters()).append(",\n");
-        sb.append("    \"es_nodes\": ").append(Math.max(1, cfg.externalEsUrls().size())).append(",\n");
-        sb.append("    \"redis_masters\": ").append(cfg.redisNodes().size()).append(",\n");
-        sb.append("    \"channels_per_node\": ").append(cfg.channelsPerNode()).append(",\n");
-        sb.append("    \"es_processors\": ").append(cfg.esProcessors()).append(",\n");
-        sb.append("    \"cpu_pin_info\": \"").append(cfg.cpuPinInfo().replace("\"", "'")).append("\"\n");
-        sb.append("  },\n");
-        sb.append("  \"indexing\": {\n");
-        sb.append("    \"es_knn_index_sec\": ").append(String.format(Locale.ROOT, "%.3f", idx.esKnnIndexSec())).append(",\n");
-        sb.append("    \"es_knn_forcemerge_sec\": ").append(String.format(Locale.ROOT, "%.3f", idx.esKnnForceMergeSec())).append(",\n");
-        sb.append("    \"es_knn_store_bytes\": ").append(idx.esKnnStoreBytes()).append(",\n");
-        sb.append("    \"es_redis_index_sec\": ").append(String.format(Locale.ROOT, "%.3f", idx.esRedisIndexSec())).append(",\n");
-        sb.append("    \"es_redis_forcemerge_sec\": ").append(String.format(Locale.ROOT, "%.3f", idx.esRedisForceMergeSec())).append(",\n");
-        sb.append("    \"es_redis_store_bytes\": ").append(idx.esRedisStoreBytes()).append(",\n");
-        sb.append("    \"redis_index_sec\": ").append(String.format(Locale.ROOT, "%.3f", idx.redisIndexSec())).append(",\n");
-        sb.append("    \"redis_used_memory_bytes\": ").append(idx.redisUsedMemoryBytes()).append(",\n");
-        sb.append("    \"redis_rss_memory_bytes\": ").append(idx.redisRssMemoryBytes()).append("\n");
-        sb.append("  },\n");
-        sb.append("  \"recall\": {\n");
-        sb.append("    \"es_recall_at_10\": ").append(String.format(Locale.ROOT, "%.6f", recall.esRecallAt10())).append(",\n");
-        sb.append("    \"redis_recall_at_10\": ").append(String.format(Locale.ROOT, "%.6f", recall.redisRecallAt10())).append(",\n");
-        sb.append("    \"max_score_delta\": ").append(String.format(Locale.ROOT, "%.9f", recall.maxScoreDelta())).append(",\n");
-        sb.append("    \"overlapping_pairs\": ").append(recall.overlappingPairs()).append("\n");
-        sb.append("  },\n");
-        sb.append("  \"results\": [\n");
-        for (int i = 0; i < results.size(); i++) {
-            LatencyStats r = results.get(i);
-            sb.append("    {");
-            sb.append("\"scenario\":\"").append(r.scenario()).append("\",");
-            sb.append("\"engine\":\"").append(r.engine()).append("\",");
-            sb.append("\"concurrency\":").append(r.concurrency()).append(",");
-            sb.append("\"requests\":").append(r.requests()).append(",");
-            sb.append("\"qps\":").append(String.format(Locale.ROOT, "%.2f", r.qps())).append(",");
-            sb.append("\"avg_ms\":").append(String.format(Locale.ROOT, "%.3f", r.avgMs())).append(",");
-            sb.append("\"p50_ms\":").append(String.format(Locale.ROOT, "%.3f", r.p50Ms())).append(",");
-            sb.append("\"p95_ms\":").append(String.format(Locale.ROOT, "%.3f", r.p95Ms())).append(",");
-            sb.append("\"p99_ms\":").append(String.format(Locale.ROOT, "%.3f", r.p99Ms())).append(",");
-            sb.append("\"max_ms\":").append(String.format(Locale.ROOT, "%.3f", r.maxMs()));
-            sb.append("}").append(i + 1 < results.size() ? ",\n" : "\n");
+        try (XContentBuilder b = XContentFactory.jsonBuilder().prettyPrint()) {
+            b.startObject();
+            b.startObject("config");
+            b.field("docs", cfg.docs());
+            b.field("dims", cfg.dims());
+            b.field("clusters", cfg.clusters());
+            b.field("shards", cfg.shards());
+            b.field("hnsw_m", cfg.hnswM());
+            b.field("ef_construction", cfg.efConstruction());
+            b.field("ef_search", cfg.efSearch());
+            b.field("warmup_iters", cfg.warmupIters());
+            b.field("measure_iters", cfg.measureIters());
+            b.field("es_nodes", Math.max(1, cfg.externalEsUrls().size()));
+            b.field("redis_masters", cfg.redisNodes().size());
+            b.field("channels_per_node", cfg.channelsPerNode());
+            b.field("es_processors", cfg.esProcessors());
+            b.field("cpu_pin_info", cfg.cpuPinInfo());
+            b.endObject();
+
+            b.startObject("indexing");
+            b.field("es_knn_index_sec", round(idx.esKnnIndexSec(), 3));
+            b.field("es_knn_forcemerge_sec", round(idx.esKnnForceMergeSec(), 3));
+            b.field("es_knn_store_bytes", idx.esKnnStoreBytes());
+            b.field("es_redis_index_sec", round(idx.esRedisIndexSec(), 3));
+            b.field("es_redis_forcemerge_sec", round(idx.esRedisForceMergeSec(), 3));
+            b.field("es_redis_store_bytes", idx.esRedisStoreBytes());
+            b.field("redis_index_sec", round(idx.redisIndexSec(), 3));
+            b.field("redis_used_memory_bytes", idx.redisUsedMemoryBytes());
+            b.field("redis_rss_memory_bytes", idx.redisRssMemoryBytes());
+            b.endObject();
+
+            b.startObject("recall");
+            b.field("es_recall_at_10", round(recall.esRecallAt10(), 6));
+            b.field("redis_recall_at_10", round(recall.redisRecallAt10(), 6));
+            b.field("max_score_delta", round(recall.maxScoreDelta(), 9));
+            b.field("overlapping_pairs", recall.overlappingPairs());
+            b.endObject();
+
+            b.startArray("results");
+            for (LatencyStats r : results) {
+                b.startObject();
+                b.field("scenario", r.scenario());
+                b.field("engine", r.engine());
+                b.field("concurrency", r.concurrency());
+                b.field("requests", r.requests());
+                b.field("qps", round(r.qps(), 2));
+                b.field("avg_ms", round(r.avgMs(), 3));
+                b.field("p50_ms", round(r.p50Ms(), 3));
+                b.field("p95_ms", round(r.p95Ms(), 3));
+                b.field("p99_ms", round(r.p99Ms(), 3));
+                b.field("max_ms", round(r.maxMs(), 3));
+                b.endObject();
+            }
+            b.endArray();
+            b.endObject();
+            Files.writeString(cfg.outputJson(), b.toString() + "\n", StandardCharsets.UTF_8);
         }
-        sb.append("  ]\n");
-        sb.append("}\n");
-        Files.writeString(cfg.outputJson(), sb.toString(), StandardCharsets.UTF_8);
+    }
+
+    private static double round(double value, int decimals) {
+        double scale = Math.pow(10.0, decimals);
+        return Math.round(value * scale) / scale;
     }
 
     private static void deleteRecursively(Path dir) {

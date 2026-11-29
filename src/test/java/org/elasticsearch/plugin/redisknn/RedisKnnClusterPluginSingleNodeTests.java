@@ -9,9 +9,12 @@
 
 package org.elasticsearch.plugin.redisknn;
 
+import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.search.SearchResponse;
 import org.elasticsearch.common.settings.MockSecureSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.search.aggregations.bucket.terms.Terms;
 import org.elasticsearch.search.builder.SearchSourceBuilder;
@@ -28,7 +31,12 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertResponse;
@@ -228,41 +236,63 @@ public class RedisKnnClusterPluginSingleNodeTests extends ESSingleNodeTestCase {
             assertThat(tiers.getBucketByKey("even").getDocCount(), equalTo(1L)); // 2006
         });
 
-        // Verify all 8 FT.SEARCH calls hit replicas and 0 hit masters, and zero phase failures when healthy
+        // Verify all 8 FT.SEARCH calls hit replicas and 0 hit masters in default scatter mode
         assertThat(masterFtSearchCount.get(), equalTo(0));
         assertThat(replicaFtSearchCount.get(), equalTo(NUM_REDIS_SHARDS));
+
+        // Dynamically switch to redis_knn.cluster.search_mode=coordinator via ClusterSettings and verify
+        // exactly 1 FT.SEARCH is dispatched per query instead of scattering across all 8 replicas.
+        TimeValue settingsTimeout = TimeValue.timeValueSeconds(10);
+        client().admin()
+            .cluster()
+            .prepareUpdateSettings(settingsTimeout, settingsTimeout)
+            .setPersistentSettings(Settings.builder().put("redis_knn.cluster.search_mode", "coordinator").build())
+            .get();
+        try {
+            masterFtSearchCount.set(0);
+            replicaFtSearchCount.set(0);
+            assertResponse(client().prepareSearch("items").setSource(parseSearchSource(top3Json)), resp -> {
+                assertThat(resp.getHits().getTotalHits().value(), equalTo(1L));
+            });
+            assertThat("coordinator mode must dispatch 0 master calls with replica_preferred", masterFtSearchCount.get(), equalTo(0));
+            assertThat("coordinator mode must dispatch exactly 1 FT.SEARCH per query", replicaFtSearchCount.get(), equalTo(1));
+        } finally {
+            client().admin()
+                .cluster()
+                .prepareUpdateSettings(settingsTimeout, settingsTimeout)
+                .setPersistentSettings(Settings.builder().putNull("redis_knn.cluster.search_mode").build())
+                .get();
+        }
 
         // Partial degradation test: fail replica 7 (which held top doc 2007) ->
         // search still succeeds with top 3 from the 7 healthy replicas AND reports sanitized degradation headers!
         ThreadContext threadContext = getInstanceFromNode(ThreadPool.class).getThreadContext();
         redisReplicas.get(7).setHandler(args -> MockRedisServer.errorReply("ERR 10.99.0.7:6379 replica 7 unhealthy"));
         try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
-            java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
-            java.util.concurrent.atomic.AtomicReference<Throwable> errRef = new java.util.concurrent.atomic.AtomicReference<>();
-            java.util.Map<String, List<String>> responseHeaders = new java.util.concurrent.ConcurrentHashMap<>();
-            client().prepareSearch("items")
-                .setSource(parseSearchSource(top3Json))
-                .execute(new org.elasticsearch.action.ActionListener<>() {
-                    @Override
-                    public void onResponse(org.elasticsearch.action.search.SearchResponse partialResp) {
-                        try {
-                            responseHeaders.putAll(threadContext.getResponseHeaders());
-                            assertThat(partialResp.getHits().getTotalHits().value(), equalTo(3L));
-                            assertThat(partialResp.getHits().getAt(0).getId(), equalTo("2006"));
-                        } catch (Throwable t) {
-                            errRef.set(t);
-                        } finally {
-                            latch.countDown();
-                        }
-                    }
-
-                    @Override
-                    public void onFailure(Exception e) {
-                        errRef.set(e);
+            CountDownLatch latch = new CountDownLatch(1);
+            AtomicReference<Throwable> errRef = new AtomicReference<>();
+            Map<String, List<String>> responseHeaders = new ConcurrentHashMap<>();
+            client().prepareSearch("items").setSource(parseSearchSource(top3Json)).execute(new ActionListener<>() {
+                @Override
+                public void onResponse(SearchResponse partialResp) {
+                    try {
+                        responseHeaders.putAll(threadContext.getResponseHeaders());
+                        assertThat(partialResp.getHits().getTotalHits().value(), equalTo(3L));
+                        assertThat(partialResp.getHits().getAt(0).getId(), equalTo("2006"));
+                    } catch (Throwable t) {
+                        errRef.set(t);
+                    } finally {
                         latch.countDown();
                     }
-                });
-            assertTrue(latch.await(10, java.util.concurrent.TimeUnit.SECONDS));
+                }
+
+                @Override
+                public void onFailure(Exception e) {
+                    errRef.set(e);
+                    latch.countDown();
+                }
+            });
+            assertTrue(latch.await(10, TimeUnit.SECONDS));
             if (errRef.get() != null) {
                 throw new AssertionError("Partial degradation search failed", errRef.get());
             }

@@ -1,15 +1,5 @@
 x-es-common: &es-common
-  build:
-    context: ..
-    dockerfile: benchmark/Dockerfile.elasticsearch
-    args:
-      ES_IMAGE: ${ES_IMAGE:-docker.elastic.co/elasticsearch/elasticsearch:9.2.1}
-      PLUGIN_ZIP: build/distributions/redis-knn-9.2.1.zip
-  image: redis-knn-bench-es:9.2.1
-  ulimits:
-    memlock:
-      soft: -1
-      hard: -1
+  image: redis-knn-bench-es:${PLUGIN_VERSION:-9.2.1}
   cpus: "${CPUS_PER_NODE:-2}"
   mem_limit: "${ES_MEM_LIMIT:-4g}"
   environment: &es-env
@@ -32,7 +22,7 @@ x-es-common: &es-common
     redis_knn.fallback_on_error: "false"
     redis_knn.cluster.allow_partial_results: "false"
   healthcheck:
-    test: ["CMD-SHELL", "curl -sf http://127.0.0.1:9200/_cluster/health >/dev/null || exit 1"]
+    test: ["CMD-SHELL", "curl -sf 'http://127.0.0.1:9200/_cluster/health?wait_for_status=yellow&timeout=2s' >/dev/null || exit 1"]
     interval: 2s
     timeout: 5s
     retries: 45
@@ -55,8 +45,6 @@ services:
   # --- 3-Master Open-Source Redis Cluster (HNSW) ---
   redis-1:
     <<: *redis-common
-    container_name: redis-knn-bench-redis-1
-    cpuset: "${REDIS1_CPUSET:-6-7}"
     ports:
       - "127.0.0.1:${REDIS1_PORT:-16371}:6379"
     command:
@@ -81,17 +69,13 @@ services:
       - "${CPUS_PER_NODE:-2}"
       - --search-workers
       - "${CPUS_PER_NODE:-2}"
-      # Using 'g' (e.g. 2g) is valid for both Docker mem_limit (2 GiB) and Redis --maxmemory (2 GB),
-      # leaving ~140 MiB of container headroom for Redis process overhead.
       - --maxmemory
-      - "${REDIS_MEM_LIMIT:-2g}"
+      - "${REDIS_MAXMEMORY:-1700m}"
       - --maxmemory-policy
       - noeviction
 
   redis-2:
     <<: *redis-common
-    container_name: redis-knn-bench-redis-2
-    cpuset: "${REDIS2_CPUSET:-8-9}"
     ports:
       - "127.0.0.1:${REDIS2_PORT:-16372}:6379"
     command:
@@ -117,14 +101,12 @@ services:
       - --search-workers
       - "${CPUS_PER_NODE:-2}"
       - --maxmemory
-      - "${REDIS_MEM_LIMIT:-2g}"
+      - "${REDIS_MAXMEMORY:-1700m}"
       - --maxmemory-policy
       - noeviction
 
   redis-3:
     <<: *redis-common
-    container_name: redis-knn-bench-redis-3
-    cpuset: "${REDIS3_CPUSET:-10-11}"
     ports:
       - "127.0.0.1:${REDIS3_PORT:-16373}:6379"
     command:
@@ -150,13 +132,12 @@ services:
       - --search-workers
       - "${CPUS_PER_NODE:-2}"
       - --maxmemory
-      - "${REDIS_MEM_LIMIT:-2g}"
+      - "${REDIS_MAXMEMORY:-1700m}"
       - --maxmemory-policy
       - noeviction
 
   redis-cluster-init:
     image: ${REDIS_IMAGE:-redis:8.4.0}
-    container_name: redis-knn-bench-redis-init
     depends_on:
       redis-1:
         condition: service_healthy
@@ -194,10 +175,15 @@ services:
         echo "Redis 3-master cluster is healthy."
 
   # --- 3-Node Elasticsearch 9.2.1 Cluster (3 Shards, redis-knn Pre-Installed) ---
+  # Only es-node-1 declares build: so the custom ES+plugin image is built once and shared.
   es-node-1:
     <<: *es-common
-    container_name: redis-knn-bench-es-1
-    cpuset: "${ES1_CPUSET:-0-1}"
+    build:
+      context: ..
+      dockerfile: benchmark/Dockerfile.elasticsearch
+      args:
+        ES_IMAGE: ${ES_IMAGE:-docker.elastic.co/elasticsearch/elasticsearch:9.2.1}
+        PLUGIN_ZIP: build/distributions/redis-knn-${PLUGIN_VERSION:-9.2.1}.zip
     ports:
       - "127.0.0.1:${ES1_PORT:-19201}:9200"
     environment:
@@ -209,8 +195,6 @@ services:
 
   es-node-2:
     <<: *es-common
-    container_name: redis-knn-bench-es-2
-    cpuset: "${ES2_CPUSET:-2-3}"
     ports:
       - "127.0.0.1:${ES2_PORT:-19202}:9200"
     environment:
@@ -222,8 +206,6 @@ services:
 
   es-node-3:
     <<: *es-common
-    container_name: redis-knn-bench-es-3
-    cpuset: "${ES3_CPUSET:-4-5}"
     ports:
       - "127.0.0.1:${ES3_PORT:-19203}:9200"
     environment:

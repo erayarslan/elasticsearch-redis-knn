@@ -20,6 +20,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -189,7 +190,7 @@ public class AsyncRedisKnnClientTests extends ESTestCase {
         ThreadContext threadContext = new ThreadContext(Settings.EMPTY);
         ExecutorService rawExecutor = Executors.newFixedThreadPool(4);
         // Simulate ES EsThreadPoolExecutor context preservation on submit!
-        java.util.concurrent.Executor esLikeExecutor = cmd -> rawExecutor.execute(threadContext.preserveContext(cmd));
+        Executor esLikeExecutor = cmd -> rawExecutor.execute(threadContext.preserveContext(cmd));
 
         try (
             MockRedisServer server = new MockRedisServer(

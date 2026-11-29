@@ -14,6 +14,8 @@ import org.elasticsearch.cluster.ClusterName;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.Metadata;
+import org.elasticsearch.cluster.metadata.ProjectId;
+import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.common.ParsingException;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
@@ -22,6 +24,7 @@ import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.mapper.MappingLookup;
+import org.elasticsearch.index.query.BoolQueryBuilder;
 import org.elasticsearch.index.query.MatchNoneQueryBuilder;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.QueryRewriteContext;
@@ -34,10 +37,14 @@ import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentType;
 
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.hamcrest.Matchers.equalTo;
@@ -263,7 +270,9 @@ public class RedisKnnQueryBuilderTests extends ESTestCase {
                     .put(IndexMetadata.SETTING_INDEX_UUID, "products-uuid")
             )
             .build();
-        ClusterState state = ClusterState.builder(new ClusterName("test")).metadata(Metadata.builder().put(meta, false)).build();
+        ClusterState state = ClusterState.builder(new ClusterName("test"))
+            .metadata(Metadata.builder().put(ProjectMetadata.builder(ProjectId.DEFAULT).put(meta, false)))
+            .build();
 
         try (
             MockRedisServer server = new MockRedisServer(
@@ -363,10 +372,10 @@ public class RedisKnnQueryBuilderTests extends ESTestCase {
             server.setHandler(args -> MockRedisServer.errorReply("ERR secret-host 10.0.0.42:6379 redis failure"));
             try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
                 QueryRewriteContext errCtx = newRewriteContext();
-                java.util.Map<String, java.util.List<String>> errHeaders = new java.util.HashMap<>();
+                Map<String, List<String>> errHeaders = new HashMap<>();
                 QueryBuilder errorRewrite = rewriteAndFetchSync(qb, errCtx, threadContext, errHeaders);
                 assertThat(errorRewrite, instanceOf(MatchNoneQueryBuilder.class));
-                assertThat(errHeaders.get(RedisKnnService.DEGRADED_HEADER), equalTo(java.util.List.of("true")));
+                assertThat(errHeaders.get(RedisKnnService.DEGRADED_HEADER), equalTo(List.of("true")));
                 String warningHeader = errHeaders.get(RedisKnnService.WARNING_HEADER).get(0);
                 String reasonHeader = errHeaders.get(RedisKnnService.DEGRADED_REASON_HEADER).get(0);
                 assertTrue("Expected sanitized category in reason header, got: " + reasonHeader, reasonHeader.contains("redis protocol error"));
@@ -398,10 +407,10 @@ public class RedisKnnQueryBuilderTests extends ESTestCase {
             );
             try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
                 QueryRewriteContext overrideCtx = newRewriteContext();
-                java.util.Map<String, java.util.List<String>> overrideHeaders = new java.util.HashMap<>();
+                Map<String, List<String>> overrideHeaders = new HashMap<>();
                 QueryBuilder overrideRewrite = rewriteAndFetchSync(perQueryFallback, overrideCtx, threadContext, overrideHeaders);
                 assertThat(overrideRewrite, instanceOf(MatchNoneQueryBuilder.class));
-                assertThat(overrideHeaders.get(RedisKnnService.DEGRADED_HEADER), equalTo(java.util.List.of("true")));
+                assertThat(overrideHeaders.get(RedisKnnService.DEGRADED_HEADER), equalTo(List.of("true")));
             }
 
             // Connection closed / unreachable with service fallbackOnError=true -> graceful fallback + response headers
@@ -409,10 +418,10 @@ public class RedisKnnQueryBuilderTests extends ESTestCase {
             server.close();
             try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
                 QueryRewriteContext downCtx = newRewriteContext();
-                java.util.Map<String, java.util.List<String>> downHeaders = new java.util.HashMap<>();
+                Map<String, List<String>> downHeaders = new HashMap<>();
                 QueryBuilder downRewrite = rewriteAndFetchSync(qb, downCtx, threadContext, downHeaders);
                 assertThat(downRewrite, instanceOf(MatchNoneQueryBuilder.class));
-                assertThat(downHeaders.get(RedisKnnService.DEGRADED_HEADER), equalTo(java.util.List.of("true")));
+                assertThat(downHeaders.get(RedisKnnService.DEGRADED_HEADER), equalTo(List.of("true")));
                 assertNotNull(downHeaders.get(RedisKnnService.WARNING_HEADER));
             }
         } finally {
@@ -499,8 +508,8 @@ public class RedisKnnQueryBuilderTests extends ESTestCase {
                 for (int i = 0; i < 10; i++) {
                     service.recordDegradationWarning("reason_" + i + "\\\"\u0007\u00e9");
                 }
-                assertThat(tc.getResponseHeaders().get(RedisKnnService.DEGRADED_HEADER), equalTo(java.util.List.of("true")));
-                java.util.List<String> reasons = tc.getResponseHeaders().get(RedisKnnService.DEGRADED_REASON_HEADER);
+                assertThat(tc.getResponseHeaders().get(RedisKnnService.DEGRADED_HEADER), equalTo(List.of("true")));
+                List<String> reasons = tc.getResponseHeaders().get(RedisKnnService.DEGRADED_REASON_HEADER);
                 assertThat("must cap degradation reason headers per request", reasons.size(), equalTo(3));
                 for (String r : reasons) {
                     assertFalse("must strip backslash", r.contains("\\"));
@@ -516,7 +525,7 @@ public class RedisKnnQueryBuilderTests extends ESTestCase {
 
         // 6. Per-request deduplication: two identical redis_knn clauses in one QueryRewriteContext issue ONLY ONE Redis FT.SEARCH!
         ExecutorService dedupExec = Executors.newFixedThreadPool(2);
-        java.util.concurrent.atomic.AtomicInteger ftCalls = new java.util.concurrent.atomic.AtomicInteger();
+        AtomicInteger ftCalls = new AtomicInteger();
         try (
             MockRedisServer server = new MockRedisServer(args -> {
                 ftCalls.incrementAndGet();
@@ -555,11 +564,9 @@ public class RedisKnnQueryBuilderTests extends ESTestCase {
                 DistanceMetric.COSINE,
                 () -> service
             ).boost(2.0f);
-            org.elasticsearch.index.query.BoolQueryBuilder bool = new org.elasticsearch.index.query.BoolQueryBuilder()
-                .should(q1)
-                .should(q2);
+            BoolQueryBuilder bool = new BoolQueryBuilder().should(q1).should(q2);
             QueryBuilder rewritten = rewriteAndFetchSync(bool, newRewriteContext());
-            assertThat(rewritten, instanceOf(org.elasticsearch.index.query.BoolQueryBuilder.class));
+            assertThat(rewritten, instanceOf(BoolQueryBuilder.class));
             assertThat("duplicate clauses in one request must share 1 FT.SEARCH", ftCalls.get(), equalTo(1));
         } finally {
             terminate(dedupExec);
@@ -603,7 +610,7 @@ public class RedisKnnQueryBuilderTests extends ESTestCase {
         QueryBuilder original,
         QueryRewriteContext ctx,
         ThreadContext threadContext,
-        java.util.Map<String, java.util.List<String>> capturedResponseHeaders
+        Map<String, List<String>> capturedResponseHeaders
     ) throws Exception {
         CountDownLatch latch = new CountDownLatch(1);
         AtomicReference<QueryBuilder> result = new AtomicReference<>();

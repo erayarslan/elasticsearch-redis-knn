@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        java: [ '21', '25' ]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK ${{ matrix.java }}
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+          cache: gradle
+
+      - name: Check shell scripts and Docker Compose config
+        run: |
+          bash -n benchmark/run-benchmark.sh
+          docker compose -f benchmark/docker-compose.yml config -q
+          docker compose -f benchmark/docker-compose.yml -f benchmark/docker-compose.cpuset.yml config -q
+
+      - name: Build, test, and verify plugin bundle
+        run: ./gradlew clean check bundlePlugin --stacktrace
+
+      - name: Upload plugin bundle artifact
+        if: matrix.java == '21'
+        uses: actions/upload-artifact@v4
+        with:
+          name: redis-knn-plugin-zip
+          path: build/distributions/redis-knn-*.zip
