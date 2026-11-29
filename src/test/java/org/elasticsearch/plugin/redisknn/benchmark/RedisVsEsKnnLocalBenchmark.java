@@ -29,6 +29,7 @@ import org.elasticsearch.node.BenchmarkNode;
 import org.elasticsearch.node.Node;
 import org.elasticsearch.plugin.redisknn.RedisEndpoint;
 import org.elasticsearch.plugin.redisknn.RedisKnnPlugin;
+import org.elasticsearch.plugin.redisknn.Resp2Codec;
 import org.elasticsearch.transport.netty4.Netty4Plugin;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentFactory;
@@ -396,8 +397,8 @@ public final class RedisVsEsKnnLocalBenchmark {
 
         printBanner(cfg);
 
-        // 1. Verify Redis + RediSearch (and Redis Cluster state when multi-node) is reachable
-        verifyRedisReady(cfg.redisNodes());
+        // 1. Verify Redis + RediSearch (and detect Redis Cluster vs standalone shards) is reachable
+        boolean redisClusterMode = verifyRedisReady(cfg.redisNodes());
 
         // 2. Connect to external ES cluster (--es-urls) or fall back to an embedded local ES node
         Node embeddedNode = null;
@@ -410,7 +411,7 @@ public final class RedisVsEsKnnLocalBenchmark {
                 System.out.printf(Locale.ROOT, "Using external Elasticsearch cluster (%d node(s)): %s%n", esUrls.size(), esUrls);
             } else {
                 tempHome = Files.createTempDirectory("es-redis-knn-bench-");
-                embeddedNode = startEmbeddedNode(tempHome, cfg);
+                embeddedNode = startEmbeddedNode(tempHome, cfg, redisClusterMode);
                 TransportAddress httpAddr = embeddedNode.injector().getInstance(HttpServerTransport.class).boundAddress().publishAddress();
                 String localUrl = "http://" + httpAddr.getAddress() + ":" + httpAddr.getPort();
                 esUrls = List.of(localUrl);
@@ -557,7 +558,7 @@ public final class RedisVsEsKnnLocalBenchmark {
         }
     }
 
-    private static Node startEmbeddedNode(Path tempHome, Config cfg) throws Exception {
+    private static Node startEmbeddedNode(Path tempHome, Config cfg, boolean redisClusterMode) throws Exception {
         Path configDir = tempHome.resolve("config");
         Files.createDirectories(configDir);
 
@@ -583,9 +584,9 @@ public final class RedisVsEsKnnLocalBenchmark {
             .put("redis_knn.max_in_flight_per_channel", 256)
             .put("redis_knn.max_connections", Math.max(16, cfg.channelsPerNode() * 2))
             .put("redis_knn.fallback_on_error", false);
-        if (cfg.redisNodes().size() > 1) {
+        if (redisClusterMode || cfg.redisNodes().size() > 1) {
             List<String> nodeSpecs = cfg.redisNodes().stream().map(RedisEndpoint::toString).toList();
-            builder.put("redis_knn.cluster.enabled", false)
+            builder.put("redis_knn.cluster.enabled", redisClusterMode)
                 .putList("redis_knn.nodes", nodeSpecs);
         }
         Settings settings = builder.build();
@@ -757,10 +758,10 @@ public final class RedisVsEsKnnLocalBenchmark {
         double esRedisForceMergeSec = nanosToSec(System.nanoTime() - tFm1);
         long esRedisStoreBytes = fetchStoreSizeBytes(http, esBaseUrl, REDIS_KNN_INDEX);
 
-        // 5. Reset & populate Redis RediSearch HNSW index across all configured Redis master(s)
+        // 5. Reset & populate Redis RediSearch HNSW index across all configured Redis shard(s)
         System.out.printf(
             Locale.ROOT,
-            "Indexing %,d vectors into %d Redis master(s) [%s] (FLOAT32 HNSW M=%d EF_CONSTRUCTION=%d EF_RUNTIME=%d)...%n",
+            "Indexing %,d vectors into %d Redis shard(s) [%s] (FLOAT32 HNSW M=%d EF_CONSTRUCTION=%d EF_RUNTIME=%d)...%n",
             cfg.docs(),
             cfg.redisNodes().size(),
             REDIS_FT_INDEX,
@@ -1035,12 +1036,26 @@ public final class RedisVsEsKnnLocalBenchmark {
                 }
             }
             if (redisClusterMode) {
-                // Drop once on master 0 and wait until absence propagates to every cluster master.
-                dropRedisIndex(nodes.get(0));
-                waitForRedisIndexState(nodes, false);
-                // Create once on master 0 and wait until every master sees the schema.
-                createRedisIndex(nodes.get(0), cfg, initialCapPerNode);
-                waitForRedisIndexState(nodes, true);
+                final boolean builtInClusterSearch;
+                try (Socket socket = openRedisSocket(nodes.get(0), 5_000)) {
+                    BufferedOutputStream out = new BufferedOutputStream(socket.getOutputStream(), 1 << 16);
+                    BufferedInputStream in = new BufferedInputStream(socket.getInputStream(), 1 << 16);
+                    Object modList = sendSyncRedis(out, in, ascii("MODULE"), ascii("LIST"));
+                    builtInClusterSearch = Resp2Codec.parseModuleListHasClusterSearchCoordinator(modList);
+                }
+                if (builtInClusterSearch) {
+                    // Redis 8+ Cluster gossips RediSearch schemas cluster-wide: drop & create once on master 0.
+                    dropRedisIndex(nodes.get(0));
+                    waitForRedisIndexState(nodes, false);
+                    createRedisIndex(nodes.get(0), cfg, initialCapPerNode);
+                    waitForRedisIndexState(nodes, true);
+                } else {
+                    // Legacy RediSearch 2.x OSS Cluster maintains independent per-master schemas.
+                    for (RedisEndpoint ep : nodes) {
+                        dropRedisIndex(ep);
+                        createRedisIndex(ep, cfg, initialCapPerNode);
+                    }
+                }
             } else {
                 // Independent standalone Redis shards: drop & create local index on each shard.
                 for (RedisEndpoint ep : nodes) {
@@ -1099,7 +1114,7 @@ public final class RedisVsEsKnnLocalBenchmark {
             } else if (redisClusterMode) {
                 masterIdx = slotToMaster[redisClusterHashSlot("doc:" + i)];
             } else {
-                masterIdx = i % numNodes;
+                masterIdx = Math.floorMod(redisClusterHashSlot("doc:" + i), numNodes);
             }
             docsPerMaster.get(masterIdx).add(i);
         }
@@ -1212,7 +1227,9 @@ public final class RedisVsEsKnnLocalBenchmark {
     }
 
     @SuppressForbidden(reason = "Benchmark setup verifies Redis master(s) availability over TCP")
-    private static void verifyRedisReady(List<RedisEndpoint> nodes) throws Exception {
+    private static boolean verifyRedisReady(List<RedisEndpoint> nodes) throws Exception {
+        int clusteredNodes = 0;
+        int standaloneNodes = 0;
         for (RedisEndpoint ep : nodes) {
             try (Socket socket = openRedisSocket(ep, 3000)) {
                 BufferedOutputStream out = new BufferedOutputStream(socket.getOutputStream());
@@ -1226,18 +1243,18 @@ public final class RedisVsEsKnnLocalBenchmark {
                 if (list instanceof RespError err) {
                     throw new IllegalStateException("RediSearch module not loaded on Redis " + ep + ": " + err.message());
                 }
-                if (nodes.size() > 1) {
-                    Object infoObj = sendSyncRedis(out, in, ascii("CLUSTER"), ascii("INFO"));
-                    if (infoObj instanceof RespError err) {
-                        if (err.message().toLowerCase(Locale.ROOT).contains("cluster support disabled") == false) {
-                            throw new IllegalStateException("Redis CLUSTER INFO error on " + ep + ": " + err.message());
-                        }
-                    } else {
-                        String info = respToString(infoObj);
-                        if (info.contains("cluster_state:ok") == false) {
-                            throw new IllegalStateException("Redis Cluster not healthy on " + ep + ": " + info);
-                        }
+                Object infoObj = sendSyncRedis(out, in, ascii("CLUSTER"), ascii("INFO"));
+                if (infoObj instanceof RespError err) {
+                    if (err.message().toLowerCase(Locale.ROOT).contains("cluster support disabled") == false) {
+                        throw new IllegalStateException("Redis CLUSTER INFO error on " + ep + ": " + err.message());
                     }
+                    standaloneNodes++;
+                } else {
+                    String info = respToString(infoObj);
+                    if (info.contains("cluster_state:ok") == false) {
+                        throw new IllegalStateException("Redis Cluster not healthy on " + ep + ": " + info);
+                    }
+                    clusteredNodes++;
                 }
             } catch (IOException e) {
                 throw new IllegalStateException(
@@ -1248,6 +1265,10 @@ public final class RedisVsEsKnnLocalBenchmark {
                 );
             }
         }
+        if (clusteredNodes > 0 && standaloneNodes > 0) {
+            throw new IllegalStateException("Mixed clustered and standalone Redis nodes configured: " + nodes);
+        }
+        return clusteredNodes > 0;
     }
 
     @SuppressForbidden(reason = "Benchmark reads Redis INFO MEMORY over TCP across all masters")
@@ -1634,7 +1655,7 @@ public final class RedisVsEsKnnLocalBenchmark {
     }
 
     private static void waitForEsGreen(HttpClient http, List<String> esUrls) throws Exception {
-        String waitNodes = esUrls.size() > 1 ? "&wait_for_nodes=" + esUrls.size() : "";
+        String waitNodes = esUrls.size() > 1 ? "&wait_for_nodes=ge(" + esUrls.size() + ")" : "";
         httpRequest(http, "GET", esUrls.get(0) + "/_cluster/health?wait_for_status=green" + waitNodes + "&timeout=60s", null, false);
     }
 
@@ -1741,7 +1762,7 @@ public final class RedisVsEsKnnLocalBenchmark {
         int esNodeCount = Math.max(1, cfg.externalEsUrls().size());
         System.out.printf(
             Locale.ROOT,
-            "  Topology        : %d ES node(s) x %d shard(s) (1 seg/shard) | %d Redis master(s) (%s)%n",
+            "  Topology        : %d ES node(s) x %d shard(s) (1 seg/shard) | %d Redis shard(s) (%s)%n",
             esNodeCount,
             cfg.shards(),
             cfg.redisNodes().size(),

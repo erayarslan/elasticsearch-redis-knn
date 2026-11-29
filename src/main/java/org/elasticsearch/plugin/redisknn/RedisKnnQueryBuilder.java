@@ -45,6 +45,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.WeakHashMap;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 
 /**
@@ -566,7 +567,8 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
             );
         }
         int parenDepth = 0;
-        boolean inQuotes = false;
+        boolean inDoubleQuotes = false;
+        boolean inSingleQuotes = false;
         boolean inBraces = false;
         boolean inBrackets = false;
         boolean escaped = false;
@@ -590,8 +592,8 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
                 continue;
             }
             if (c == '$' && i + 3 < len && filter.substring(i, i + 4).toLowerCase(Locale.ROOT).equals("$vec")) {
-                boolean boundary = (i + 4 == len)
-                    || (Character.isLetterOrDigit(filter.charAt(i + 4)) == false && filter.charAt(i + 4) != '_');
+                // RediSearch C lexer scans parameter identifiers strictly over ASCII [A-Za-z0-9_].
+                boolean boundary = (i + 4 == len) || isAsciiWordChar(filter.charAt(i + 4)) == false;
                 if (boundary) {
                     throw new IllegalArgumentException("[" + NAME + "] parameter [redis_filter] must not reference reserved [$vec]");
                 }
@@ -601,7 +603,7 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
                     inBraces = false;
                 } else if (c == '{') {
                     throw new IllegalArgumentException("[" + NAME + "] parameter [redis_filter] must not contain nested unescaped '{'");
-                } else if (c == '"') {
+                } else if (c == '"' || c == '\'') {
                     throw new IllegalArgumentException("[" + NAME + "] parameter [redis_filter] must escape quotes inside '{...}'");
                 } else if (c == '(' || c == ')') {
                     throw new IllegalArgumentException(
@@ -615,47 +617,61 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
                     inBrackets = false;
                 } else if (c == '[') {
                     throw new IllegalArgumentException("[" + NAME + "] parameter [redis_filter] must not contain nested unescaped '['");
-                } else if (c == '"' || c == '{' || c == '}' || c == ')') {
+                } else if (c == '"' || c == '\'' || c == '{' || c == '}' || c == ')') {
                     throw new IllegalArgumentException(
                         "[" + NAME + "] parameter [redis_filter] contains disallowed unescaped character inside '[...]'"
                     );
                 }
                 continue;
             }
-            if (c == '"') {
-                inQuotes = !inQuotes;
+            if (inDoubleQuotes) {
+                if (c == '"') {
+                    inDoubleQuotes = false;
+                }
                 continue;
             }
-            if (inQuotes == false) {
-                if (c == '{') {
-                    inBraces = true;
-                } else if (c == '}') {
-                    throw new IllegalArgumentException("[" + NAME + "] parameter [redis_filter] has unbalanced closing brace");
-                } else if (c == '[') {
-                    inBrackets = true;
-                } else if (c == ']') {
-                    throw new IllegalArgumentException("[" + NAME + "] parameter [redis_filter] has unbalanced closing bracket");
-                } else if (c == '(') {
-                    parenDepth++;
-                    if (parenDepth > MAX_REDIS_FILTER_PAREN_DEPTH) {
-                        throw new IllegalArgumentException(
-                            "[" + NAME + "] parameter [redis_filter] exceeds max parenthesis nesting depth ["
-                                + MAX_REDIS_FILTER_PAREN_DEPTH
-                                + "]"
-                        );
-                    }
-                } else if (c == ')') {
-                    parenDepth--;
-                    if (parenDepth < 0) {
-                        throw new IllegalArgumentException("[" + NAME + "] parameter [redis_filter] has unbalanced closing parenthesis");
-                    }
+            if (inSingleQuotes) {
+                if (c == '\'') {
+                    inSingleQuotes = false;
+                }
+                continue;
+            }
+            if (c == '"') {
+                inDoubleQuotes = true;
+                continue;
+            }
+            if (c == '\'') {
+                inSingleQuotes = true;
+                continue;
+            }
+            if (c == '{') {
+                inBraces = true;
+            } else if (c == '}') {
+                throw new IllegalArgumentException("[" + NAME + "] parameter [redis_filter] has unbalanced closing brace");
+            } else if (c == '[') {
+                inBrackets = true;
+            } else if (c == ']') {
+                throw new IllegalArgumentException("[" + NAME + "] parameter [redis_filter] has unbalanced closing bracket");
+            } else if (c == '(') {
+                parenDepth++;
+                if (parenDepth > MAX_REDIS_FILTER_PAREN_DEPTH) {
+                    throw new IllegalArgumentException(
+                        "[" + NAME + "] parameter [redis_filter] exceeds max parenthesis nesting depth ["
+                            + MAX_REDIS_FILTER_PAREN_DEPTH
+                            + "]"
+                    );
+                }
+            } else if (c == ')') {
+                parenDepth--;
+                if (parenDepth < 0) {
+                    throw new IllegalArgumentException("[" + NAME + "] parameter [redis_filter] has unbalanced closing parenthesis");
                 }
             }
         }
         if (escaped) {
             throw new IllegalArgumentException("[" + NAME + "] parameter [redis_filter] ends with dangling escape");
         }
-        if (inQuotes) {
+        if (inDoubleQuotes || inSingleQuotes) {
             throw new IllegalArgumentException("[" + NAME + "] parameter [redis_filter] has unterminated quote");
         }
         if (inBraces) {
@@ -667,6 +683,10 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
         if (parenDepth != 0) {
             throw new IllegalArgumentException("[" + NAME + "] parameter [redis_filter] has unbalanced parentheses");
         }
+    }
+
+    private static boolean isAsciiWordChar(char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
     }
 
     @Override
@@ -969,9 +989,12 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
             context.registerAsyncAction((client, listener) -> {
                 RedisKnnService service = serviceSupplier != null ? serviceSupplier.get() : null;
                 boolean allowFallback = resolveFallbackOnError(service);
+                AtomicBoolean completed = new AtomicBoolean(false);
                 if (service == null) {
-                    Exception unavailable = new ElasticsearchException("RedisKnnService unavailable for index [{}]", index);
-                    handleError(holder, listener, allowFallback, unavailable);
+                    if (completed.compareAndSet(false, true)) {
+                        Exception unavailable = new ElasticsearchException("RedisKnnService unavailable for index [{}]", index);
+                        handleError(holder, listener, allowFallback, unavailable);
+                    }
                     return;
                 }
                 try {
@@ -990,6 +1013,9 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
                         new ActionListener<>() {
                             @Override
                             public void onResponse(RedisKnnService.PartitionResult result) {
+                                if (completed.compareAndSet(false, true) == false) {
+                                    return;
+                                }
                                 try {
                                     String partialWarning = null;
                                     if (result != null && result.partialFailureMessage() != null) {
@@ -1018,12 +1044,16 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
 
                             @Override
                             public void onFailure(Exception ex) {
-                                handleError(holder, listener, allowFallback, ex);
+                                if (completed.compareAndSet(false, true)) {
+                                    handleError(holder, listener, allowFallback, ex);
+                                }
                             }
                         }
                     );
                 } catch (Exception ex) {
-                    handleError(holder, listener, allowFallback, ex);
+                    if (completed.compareAndSet(false, true)) {
+                        handleError(holder, listener, allowFallback, ex);
+                    }
                 }
             });
         }

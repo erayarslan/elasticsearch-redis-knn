@@ -192,7 +192,7 @@ final class BenchmarkClasspathFilter implements Spec<File> {
 
 tasks.register('runLocalBenchmark', JavaExec) {
   group = 'verification'
-  description = 'Runs the local benchmark comparing 3-node ES native KNN vs ES + redis_knn + 3-master Redis Cluster HNSW.'
+  description = 'Runs the local benchmark comparing 3-node ES native KNN vs ES + redis_knn + 3 standalone Redis shards HNSW.'
   dependsOn tasks.named('testClasses')
   classpath = sourceSets.test.runtimeClasspath.filter(new BenchmarkClasspathFilter())
   mainClass = 'org.elasticsearch.plugin.redisknn.benchmark.RedisVsEsKnnLocalBenchmark'

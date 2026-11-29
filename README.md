@@ -9,9 +9,9 @@ An Elasticsearch `SearchPlugin` that offloads HNSW vector search to an external 
 - **Zero Third-Party Dependencies:** Implements a lightweight, non-blocking RESP2 client over JDK NIO (`Selector` + `SocketChannel`) running on an Elasticsearch-managed `redis_knn` thread pool. Requires only the `outbound_network` plugin entitlement.
 - **Striped Multiplexing & Auto-Pipelining:** Maintains persistent TCP channels per Redis endpoint (`channels_per_node`, default `2`), coalescing concurrent in-flight `FT.SEARCH` commands into single OS `writev` gathering syscalls with per-channel backpressure (`max_in_flight_per_channel`, default `128`).
 - **Open-Source Redis Topologies & Replica Reads:**
-  - **Redis Cluster:** Auto-discovers all shards (masters + replicas) via `CLUSTER SLOTS`, issues `READONLY` automatically on replica channels, and supports both **`coordinator` mode** (recommended for **Redis 8+ Cluster** with built-in cluster-wide `FT.SEARCH`: round-robins a single `FT.SEARCH` across healthy cluster nodes with failover, eliminating $N^2$ query amplification) and **`scatter` mode** (client-side parallel scatter-gather + `HitGatherer` top-`k` merge for legacy RediSearch 2.x OSS clusters).
-  - **Redis Sentinel:** Resolves master(s) and healthy replicas via `SENTINEL GET-MASTER-ADDR-BY-NAME` and `SENTINEL REPLICAS` (single master or multi-shard `sentinel.masters`) with separate optional Sentinel keystore auth and automatic failover refresh.
-  - **Static Multi-Master & Standalone:** Direct scatter-gather across a fixed list of Redis nodes or a single Redis host.
+  - **Redis Cluster:** Auto-discovers all shards (masters + replicas) via `CLUSTER SLOTS`, issues `READONLY` automatically on replica channels, and probes `MODULE LIST` to auto-detect **Redis 8+ built-in cluster search** (dispatching one round-robin `FT.SEARCH` with automatic failover to prevent $N^2$ amplification, while legacy RediSearch 2.x OSS clusters run parallel plugin-side scatter-gather + `HitGatherer` top-`k` merge). For full plugin-side scatter-gather on Redis 8+ without Redis coordinator hops, run independent standalone or Sentinel-managed shards (`cluster-enabled no`).
+  - **Redis Sentinel:** Auto-discovers all monitored shards via `SENTINEL MASTERS` (when neither `sentinel.master` nor `sentinel.masters` is configured) or resolves explicit master(s) via `SENTINEL GET-MASTER-ADDR-BY-NAME` and healthy replicas via `SENTINEL REPLICAS`, with separate optional Sentinel keystore auth and automatic failover refresh.
+  - **Static Multi-Master & Standalone:** Direct parallel scatter-gather across a fixed list of independent Redis shards or a single Redis host.
 - **Coordinator Shard Partitioning + `writeVLong` Delta Encoding:** On the coordinator node, vector hits are bucketed by Elasticsearch's exact Murmur3 routing formula (`IndexRouting`) into contiguous per-shard slices and serialized over Elasticsearch binary transport using per-slice `writeVLong` delta encoding.
 - **Native Lucene BKD Scorer (`RedisSliceQuery`):** On each data shard, only that shard's slice is intersected against the `long` `id_field` BKD tree (`PointValues.intersect`) with binary-search `CELL_OUTSIDE_QUERY` subtree pruning. `Weight.isCacheable` always returns `false` so dynamic per-query vector hits never pollute `IndicesQueryCache`.
 - **Exact Elasticsearch KNN Score Equivalence:** Converts RediSearch `__vec_dist` values into the exact same finite, non-negative scores produced by Elasticsearch / Lucene `VectorSimilarityFunction` (`cosine`, `l2_norm`, `max_inner_product`, `dot_product`).
@@ -38,8 +38,8 @@ sequenceDiagram
     Note over Coord: Rewrite Pass 1 - RedisKnnQueryBuilder.doRewrite
     Coord->>NioClient: registerAsyncAction non-blocking FT.SEARCH
     Note over NioClient: Striped channels + writev auto-pipelining
-    NioClient->>Redis: Coordinator mode (1x round-robin) or Scatter mode (parallel per shard)
-    Redis-->>NioClient: Global or per-shard top-k (ext_id, __vec_dist)
+    NioClient->>Redis: Parallel scatter-gather per shard (or auto 1x round-robin on Redis 8+ Cluster)
+    Redis-->>NioClient: Per-shard or cluster top-k (ext_id, __vec_dist)
     NioClient->>Coord: HitGatherer top-k dedup + ES score conversion
 
     alt Redis healthy or partial results allowed
@@ -157,10 +157,10 @@ All topology settings can be placed in `config/elasticsearch.yml` or updated dyn
 
 ### 1. Sharded Standalone Redis Nodes (Recommended for Redis 8+)
 
-`redis_knn` always coordinates parallel scatter-gather and global top-`k` merging itself via `HitGatherer` over striped non-blocking NIO channels. For Redis 8+, run independent standalone Redis shards (`cluster-enabled no`) and configure `redis_knn.nodes` with `redis_knn.cluster.enabled: false` to avoid RediSearch's internal cluster coordinator hop and CPU overhead:
+For maximum throughput on Redis 8+, run independent standalone Redis shards (`cluster-enabled no`) so `redis_knn` coordinates parallel scatter-gather and global top-`k` merging directly via `HitGatherer` without RediSearch's internal cluster coordinator hop:
 
 ```yaml
-# config/elasticsearch.yml
+# config/elasticsearch.yml (nodes can also be updated dynamically via PUT /_cluster/settings)
 redis_knn.cluster.enabled: false
 redis_knn.nodes:
   - "10.0.1.11:6379"
@@ -173,13 +173,30 @@ redis_knn.channels_per_node: 4
 redis_knn.max_in_flight_per_channel: 256
 ```
 
-For legacy RediSearch 2.x clusters without built-in cluster coordination, set `redis_knn.cluster.enabled: true` to discover shards via `CLUSTER SLOTS` (with `redis_knn.cluster.read_from` and automatic `READONLY` on replicas) while `redis_knn` still performs parallel scatter-gather across every shard.
+### 2. Redis Sentinel (Auto-Discovered HA Shards, Zero Redis Coordinator)
 
-### 2. Redis Sentinel
+Resolves masters and healthy replicas via Redis Sentinel (automatically excluding replicas flagged `s_down`, `o_down`, `disconnected`, `role-reported != slave`, or with `master-link-status != ok`). On failover or topology-related shard errors, the cached topology is marked dirty (500ms cooldown) and refreshed automatically.
 
-Resolves the current master and healthy replicas via `SENTINEL GET-MASTER-ADDR-BY-NAME` and `SENTINEL REPLICAS` (automatically excluding replicas flagged `s_down`, `o_down`, `disconnected`, `role-reported != slave`, or with `master-link-status != ok`). On failover or topology-related shard errors, the cached topology is marked dirty (subject to a 500ms cooldown) and refreshed on the next request.
+#### Full Auto-Discovery Across All Monitored Shards (`SENTINEL MASTERS`)
 
-#### Single Sentinel-Monitored Master
+Leave both `redis_knn.sentinel.master` and `redis_knn.sentinel.masters` unset to auto-discover every monitored shard master via `SENTINEL MASTERS` (and replicas via `SENTINEL REPLICAS`). Adding or failing over standalone Redis 8+ shards in Sentinel requires zero Elasticsearch configuration changes while keeping 100% plugin-side scatter-gather:
+
+```yaml
+# config/elasticsearch.yml
+redis_knn.sentinel.enabled: true
+redis_knn.sentinel.nodes:
+  - "10.0.2.10:26379"
+  - "10.0.2.11:26379"
+  - "10.0.2.12:26379"
+redis_knn.cluster.read_from: replica_preferred   # master | replica_preferred | any | replica_only
+redis_knn.cluster.topology_refresh_interval: 30s
+redis_knn.timeout: 50ms
+redis_knn.fallback_on_error: true
+```
+
+#### Explicit Single or Multi-Shard Sentinel Master(s)
+
+You can also target specific Sentinel master name(s) using `redis_knn.sentinel.master` or `redis_knn.sentinel.masters`:
 
 ```yaml
 # config/elasticsearch.yml
@@ -195,9 +212,9 @@ redis_knn.timeout: 50ms
 redis_knn.fallback_on_error: true
 ```
 
-#### Multi-Shard Sentinel (Independent Monitored Masters)
+#### Multi-Shard Sentinel (Explicit Master List)
 
-If you shard vectors across multiple independent Sentinel-monitored master groups, configure `redis_knn.sentinel.masters` instead of `redis_knn.sentinel.master`. The plugin discovers all masters/replicas and scatters `FT.SEARCH` across all shards in parallel:
+If you want to target a specific subset of Sentinel-monitored master groups instead of auto-discovering all masters via `SENTINEL MASTERS`, configure `redis_knn.sentinel.masters`:
 
 ```yaml
 # config/elasticsearch.yml
@@ -215,20 +232,22 @@ redis_knn.cluster.read_from: any
 redis_knn.cluster.allow_partial_results: true
 ```
 
-### 3. Static Multi-Master Scatter-Gather
+### 3. Open-Source Redis Cluster (`CLUSTER SLOTS` Auto-Discovery)
 
-Use when running multiple independent RediSearch instances behind static endpoints without Redis Cluster or Sentinel:
+Set `redis_knn.cluster.enabled: true` to auto-discover all masters and replicas via `CLUSTER SLOTS` (automatically issuing `READONLY` on replica channels):
+- **Legacy RediSearch 2.x clusters:** `redis_knn` scatters `FT.SEARCH` to every discovered shard in parallel and merges the global top-`k` in `HitGatherer`.
+- **Redis 8+ clusters:** `redis_knn` automatically detects built-in cluster search (`MODULE LIST` `search >= 80000`) during topology discovery and dispatches a single round-robin `FT.SEARCH` with automatic failover across healthy nodes—preventing $N^2$ query amplification with zero manual tuning.
 
 ```yaml
 # config/elasticsearch.yml
-redis_knn.cluster.enabled: false
-redis_knn.sentinel.enabled: false
+redis_knn.cluster.enabled: true
 redis_knn.nodes:
   - "10.0.3.1:6379"
   - "10.0.3.2:6379"
   - "10.0.3.3:6379"
-  - "10.0.3.4:6379"
+redis_knn.cluster.read_from: replica_preferred   # master | replica_preferred | any | replica_only
 redis_knn.cluster.allow_partial_results: true
+redis_knn.cluster.topology_refresh_interval: 30s
 redis_knn.timeout: 50ms
 ```
 
@@ -271,11 +290,11 @@ PUT /_cluster/settings
 | `redis_knn.max_connections` | Integer | `16` | Static | Upper bound (`1`–`1024`) on worker pool sizing and channels per node. |
 | `redis_knn.channels_per_node` | Integer | `2` | Static | Number of striped persistent multiplexed TCP channels per Redis endpoint (`1`–`32`). |
 | `redis_knn.max_in_flight_per_channel` | Integer | `128` | Static | Maximum pipelined in-flight commands per channel before backpressure (`1`–`4096`). |
-| `redis_knn.cluster.enabled` | Boolean | `false` | Dynamic | Enable Redis Cluster shard discovery via `CLUSTER SLOTS` (for legacy RediSearch 2.x clusters; `redis_knn` always coordinates scatter-gather). |
+| `redis_knn.cluster.enabled` | Boolean | `false` | Dynamic | Enable Redis Cluster shard discovery via `CLUSTER SLOTS` (auto-detects Redis 8+ built-in cluster search via `MODULE LIST` to prevent $N^2$ amplification, and scatters across legacy RediSearch 2.x shards). |
 | `redis_knn.cluster.read_from` | Enum | `master` | Dynamic | Per-shard node selection: `master`, `replica_preferred`, `any`, or `replica_only`. |
 | `redis_knn.cluster.allow_partial_results` | Boolean | `true` | Dynamic | When `true`, return gathered hits from responsive shards if a subset of shards fail (attaching `Warning` + `X-Redis-Knn-Degraded` HTTP headers). |
 | `redis_knn.cluster.topology_refresh_interval` | TimeValue | `30s` | Dynamic | Cache TTL (`100ms`–`24h`) for discovered Redis Cluster or Sentinel topology. |
-| `redis_knn.sentinel.enabled` | Boolean | `false` | Dynamic | Enable Redis Sentinel discovery (mutually exclusive with `cluster.enabled`). |
+| `redis_knn.sentinel.enabled` | Boolean | `false` | Dynamic | Enable Redis Sentinel discovery (mutually exclusive with `cluster.enabled`). Auto-discovers all monitored shards via `SENTINEL MASTERS` when `master` and `masters` are both empty. |
 | `redis_knn.sentinel.master` | String | `""` | Dynamic | Single Sentinel-monitored master name (e.g. `mymaster`). |
 | `redis_knn.sentinel.masters` | List (String) | `[]` | Dynamic | List of Sentinel-monitored master names for multi-shard Sentinel scatter-gather (overrides `sentinel.master`). |
 | `redis_knn.sentinel.nodes` | List (`host:port`) | `[]` | Dynamic | Sentinel endpoints (falls back to `redis_knn.nodes` or `host:port` if empty). |
@@ -618,11 +637,12 @@ if (isRedisKnnDegraded) {
 
 - **Under-the-hood RediSearch command:**
   ```text
-  FT.SEARCH <index> "(<redis_filter>)=>[KNN <k> @<vector_field> $vec AS __vec_dist]" PARAMS 2 vec <little_endian_float32_bytes> RETURN 2 <id_field> __vec_dist SORTBY __vec_dist ASC LIMIT 0 <k> DIALECT 2
+  FT.SEARCH <index> "(<redis_filter>)=>[KNN <k> @<vector_field> $vec [HYBRID_POLICY <BATCHES|ADHOC_BF>] [EF_RUNTIME <ef>] AS __vec_dist]" PARAMS 2 vec <little_endian_float32_bytes> RETURN 2 <id_field> __vec_dist SORTBY __vec_dist ASC LIMIT 0 <k> DIALECT 2
   ```
+  (When `key_id_prefix` is set, the command uses `RETURN 1 __vec_dist` and parses `ext_id` directly from Redis keys without hash-field lookups.)
 - **Alias Rollover Safety:** If `target_index` points to an alias that rolls over between coordinator rewrite and shard execution, each shard verifies `indexUuid` before slicing. On a UUID mismatch, the shard automatically falls back to scanning the globally sorted, deduplicated union of all returned hits so semantic results are never silently dropped.
 - **Query Cache Protection:** `RedisSliceQuery`'s `Weight#isCacheable` unconditionally returns `false` to prevent ephemeral per-query vector hit sets from evicting reusable filter bitsets in `IndicesQueryCache`.
-- **Local Performance Benchmark (3-Node ES Native KNN vs. 3-Node ES + `redis_knn` + 3-Master Redis Cluster HNSW):** See [benchmark/README.md](benchmark/README.md) for the CPU-pinned Docker Compose benchmark harness and usage instructions:
+- **Local Performance Benchmark (3-Node ES Native KNN vs. 3-Node ES + `redis_knn` + 3 Standalone Redis 8 Shards HNSW):** See [benchmark/README.md](benchmark/README.md) for the CPU-pinned Docker Compose benchmark harness and usage instructions:
   ```bash
   ./benchmark/run-benchmark.sh
   ```

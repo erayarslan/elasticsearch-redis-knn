@@ -50,7 +50,6 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -69,7 +68,9 @@ final class RedisEventLoop implements Closeable {
 
     private static final int MAX_WRITEV_BATCH = 32;
     private static final long MIN_STALLED_CONN_RESET_NANOS = TimeUnit.SECONDS.toNanos(2);
-    private static final int MAX_CONCURRENT_DNS_LOOKUPS = 2;
+    private static final long MAX_CONNECT_HANDSHAKE_NANOS = TimeUnit.SECONDS.toNanos(5);
+    static final int MAX_CONCURRENT_DNS_HOSTS_CAP = 32;
+    private static final int MAX_PENDING_DNS_HOSTS = 256;
 
     /** Non-retryable exception signaling that the Redis KNN client or event loop has been closed. */
     static final class ClientClosedException extends IOException {
@@ -168,17 +169,63 @@ final class RedisEventLoop implements Closeable {
         CLOSED
     }
 
+    @FunctionalInterface
+    interface DnsResolver {
+        InetAddress resolve(String host) throws IOException;
+    }
+
+    static int computeMaxConcurrentDnsHosts(int maxConnectionsPerNode) {
+        int workerThreads = Math.max(3, maxConnectionsPerNode);
+        return Math.min(MAX_CONCURRENT_DNS_HOSTS_CAP, Math.min(workerThreads - 1, Math.max(2, workerThreads / 2)));
+    }
+
     private final Executor executor;
     @Nullable
     private final ThreadContext threadContext;
     private final int channelsPerNode;
     private final int maxInFlightPerChannel;
+    private final int maxConcurrentDnsHosts;
+    private final DnsResolver dnsResolver;
     private final Function<ConnectionRole, AuthCredentials> credentialsProvider;
 
     private final ConcurrentLinkedQueue<Runnable> controlTasks = new ConcurrentLinkedQueue<>();
     private final Map<PoolKey, ConnectionStripe> stripes = new HashMap<>();
     private final List<ConnectionStripe> drainingStripes = new ArrayList<>();
-    private final AtomicInteger inFlightDnsLookups = new AtomicInteger(0);
+    // Owned exclusively by the selector thread: coalesces concurrent DNS lookups per hostname
+    // and bounds active blocking DNS worker tasks so callback/timeout threads are never starved.
+    private final Map<String, DnsLookupFlight> inFlightDnsByHost = new HashMap<>();
+    private final ArrayDeque<DnsLookupFlight> pendingDnsQueue = new ArrayDeque<>();
+    private int activeDnsLookups;
+
+    private record DnsWaiter(MultiplexedConnection conn, long attemptId, int port) {}
+
+    private static final class DnsLookupFlight {
+        final String host;
+        final List<DnsWaiter> waiters = new ArrayList<>(4);
+
+        DnsLookupFlight(String host) {
+            this.host = host;
+        }
+
+        void addOrReplaceWaiter(MultiplexedConnection conn, long attemptId, int port) {
+            for (int i = 0; i < waiters.size(); i++) {
+                if (waiters.get(i).conn == conn) {
+                    waiters.set(i, new DnsWaiter(conn, attemptId, port));
+                    return;
+                }
+            }
+            waiters.add(new DnsWaiter(conn, attemptId, port));
+        }
+
+        boolean hasLiveWaiter() {
+            for (DnsWaiter w : waiters) {
+                if (w.conn.isWaitingForDns(w.attemptId)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
 
     private final Object lifecycleLock = new Object();
     private volatile LifecycleState lifecycle = LifecycleState.NEW;
@@ -193,7 +240,7 @@ final class RedisEventLoop implements Closeable {
         int maxInFlightPerChannel,
         Function<ConnectionRole, AuthCredentials> credentialsProvider
     ) {
-        this(executor, null, channelsPerNode, maxInFlightPerChannel, credentialsProvider);
+        this(executor, null, channelsPerNode, maxInFlightPerChannel, 2, credentialsProvider);
     }
 
     RedisEventLoop(
@@ -201,12 +248,27 @@ final class RedisEventLoop implements Closeable {
         @Nullable ThreadContext threadContext,
         int channelsPerNode,
         int maxInFlightPerChannel,
+        int maxConcurrentDnsHosts,
+        Function<ConnectionRole, AuthCredentials> credentialsProvider
+    ) {
+        this(executor, threadContext, channelsPerNode, maxInFlightPerChannel, maxConcurrentDnsHosts, InetAddress::getByName, credentialsProvider);
+    }
+
+    RedisEventLoop(
+        Executor executor,
+        @Nullable ThreadContext threadContext,
+        int channelsPerNode,
+        int maxInFlightPerChannel,
+        int maxConcurrentDnsHosts,
+        DnsResolver dnsResolver,
         Function<ConnectionRole, AuthCredentials> credentialsProvider
     ) {
         this.executor = Objects.requireNonNull(executor, "executor must not be null");
         this.threadContext = threadContext;
         this.channelsPerNode = Math.max(1, channelsPerNode);
         this.maxInFlightPerChannel = Math.max(1, maxInFlightPerChannel);
+        this.maxConcurrentDnsHosts = Math.max(1, Math.min(MAX_CONCURRENT_DNS_HOSTS_CAP, maxConcurrentDnsHosts));
+        this.dnsResolver = Objects.requireNonNull(dnsResolver, "dnsResolver must not be null");
         this.credentialsProvider = Objects.requireNonNull(credentialsProvider, "credentialsProvider must not be null");
     }
 
@@ -461,6 +523,78 @@ final class RedisEventLoop implements Closeable {
         conn.submit(cmd);
     }
 
+    private void finishDnsFlight(DnsLookupFlight flight, @Nullable InetAddress resolved, @Nullable IOException dnsErr) {
+        if (lifecycle == LifecycleState.CLOSED) {
+            return;
+        }
+        if (activeDnsLookups > 0) {
+            activeDnsLookups--;
+        }
+        inFlightDnsByHost.remove(flight.host, flight);
+        pumpPendingDnsQueue();
+        for (DnsWaiter waiter : flight.waiters) {
+            waiter.conn.onDnsResolved(waiter.attemptId, resolved, waiter.port, dnsErr);
+        }
+    }
+
+    private void dispatchDnsFlight(DnsLookupFlight flight) {
+        activeDnsLookups++;
+        try {
+            executeClean(() -> {
+                InetAddress resolved = null;
+                IOException dnsErr = null;
+                try {
+                    resolved = dnsResolver.resolve(flight.host);
+                } catch (IOException e) {
+                    dnsErr = e;
+                } catch (RuntimeException e) {
+                    dnsErr = new IOException("DNS resolution failed for [" + flight.host + "]", e);
+                }
+                final InetAddress finalAddr = resolved;
+                final IOException finalErr = dnsErr;
+                controlTasks.add(() -> finishDnsFlight(flight, finalAddr, finalErr));
+                wakeup();
+            });
+        } catch (RuntimeException e) {
+            if (activeDnsLookups > 0) {
+                activeDnsLookups--;
+            }
+            inFlightDnsByHost.remove(flight.host, flight);
+            IOException scheduleErr = new IOException("Failed to schedule DNS resolution for [" + flight.host + "]", e);
+            for (DnsWaiter waiter : flight.waiters) {
+                waiter.conn.onDnsResolved(waiter.attemptId, null, waiter.port, scheduleErr);
+            }
+        }
+    }
+
+    private void pruneDeadQueuedDnsFlights() {
+        Iterator<DnsLookupFlight> it = pendingDnsQueue.iterator();
+        while (it.hasNext()) {
+            DnsLookupFlight queued = it.next();
+            if (queued.hasLiveWaiter() == false) {
+                it.remove();
+                inFlightDnsByHost.remove(queued.host, queued);
+            }
+        }
+    }
+
+    private void pumpPendingDnsQueue() {
+        while (lifecycle == LifecycleState.RUNNING && activeDnsLookups < maxConcurrentDnsHosts) {
+            DnsLookupFlight next = pendingDnsQueue.pollFirst();
+            if (next == null) {
+                return;
+            }
+            if (inFlightDnsByHost.get(next.host) != next) {
+                continue;
+            }
+            if (next.hasLiveWaiter() == false) {
+                inFlightDnsByHost.remove(next.host, next);
+                continue;
+            }
+            dispatchDnsFlight(next);
+        }
+    }
+
     private void runLoop(Selector sel) {
         // Wait until ensureStarted() releases lifecycleLock after committing RUNNING (or CLOSED).
         synchronized (lifecycleLock) {
@@ -538,6 +672,9 @@ final class RedisEventLoop implements Closeable {
                     } catch (Throwable ignored) {}
                 }
                 drainingStripes.clear();
+                inFlightDnsByHost.clear();
+                pendingDnsQueue.clear();
+                activeDnsLookups = 0;
             } finally {
                 closeQuietly(sel);
                 this.loopThread = null;
@@ -947,6 +1084,8 @@ final class RedisEventLoop implements Closeable {
         private boolean hasWrittenCurrentHead;
         private boolean receivedAnyReplySinceConnect;
         private long connectAttemptId;
+        private long connectStartNanos;
+        private long connectBudgetNanos;
         private long connectDeadlineNanos;
 
         MultiplexedConnection(PoolKey key) {
@@ -980,14 +1119,35 @@ final class RedisEventLoop implements Closeable {
                 connect();
             } else if (state == ConnState.READY) {
                 flushWrites();
+            } else {
+                // Anchor connectDeadlineNanos to connectStartNanos so a short-budget retry never
+                // prematurely aborts a handshake for co-queued normal-budget commands, while still
+                // preventing continuous traffic from sliding the handshake deadline indefinitely.
+                long now = System.nanoTime();
+                long cmdBudget = Math.min(MAX_CONNECT_HANDSHAKE_NANOS, Math.max(0L, cmd.deadlineNanos - now));
+                if (cmdBudget > connectBudgetNanos) {
+                    connectBudgetNanos = cmdBudget;
+                    connectDeadlineNanos = connectStartNanos + connectBudgetNanos;
+                }
             }
         }
 
         private void connect() {
             RedisEndpoint ep = key.endpoint();
             final long attemptId = ++this.connectAttemptId;
-            PendingCommand firstPending = pendingWrite.peekFirst();
-            this.connectDeadlineNanos = firstPending != null ? firstPending.deadlineNanos : (System.nanoTime() + MIN_STALLED_CONN_RESET_NANOS);
+            long now = System.nanoTime();
+            this.connectStartNanos = now;
+            long maxBudget = 0L;
+            for (PendingCommand cmd : pendingWrite) {
+                long b = cmd.deadlineNanos - now;
+                if (b > maxBudget) {
+                    maxBudget = b;
+                }
+            }
+            this.connectBudgetNanos = maxBudget > 0L
+                ? Math.min(MAX_CONNECT_HANDSHAKE_NANOS, maxBudget)
+                : MIN_STALLED_CONN_RESET_NANOS;
+            this.connectDeadlineNanos = now + this.connectBudgetNanos;
             InetAddress literalAddr = parseIpLiteral(ep.host());
             if (literalAddr != null) {
                 try {
@@ -998,39 +1158,39 @@ final class RedisEventLoop implements Closeable {
                 return;
             }
 
-            if (inFlightDnsLookups.incrementAndGet() > MAX_CONCURRENT_DNS_LOOKUPS) {
-                inFlightDnsLookups.decrementAndGet();
+            // Singleflight DNS coalescing per hostname with bounded active worker concurrency so
+            // multi-shard cold starts resolve smoothly without ever exhausting callback threads.
+            String host = ep.host();
+            DnsLookupFlight existingFlight = inFlightDnsByHost.get(host);
+            if (existingFlight != null) {
+                existingFlight.addOrReplaceWaiter(this, attemptId, ep.port());
+                this.state = ConnState.RESOLVING;
+                return;
+            }
+            if (inFlightDnsByHost.size() >= MAX_PENDING_DNS_HOSTS) {
+                pruneDeadQueuedDnsFlights();
+            }
+            if (inFlightDnsByHost.size() >= MAX_PENDING_DNS_HOSTS) {
                 resetConnection(
-                    new PipelineSaturatedException("Too many concurrent DNS lookups in flight for [" + ep.host() + "]"),
+                    new PipelineSaturatedException("Too many distinct concurrent DNS lookups pending for [" + host + "]"),
                     false
                 );
                 return;
             }
 
-            // Offload potentially blocking DNS resolution off the single NIO selector thread.
+            DnsLookupFlight flight = new DnsLookupFlight(host);
+            flight.addOrReplaceWaiter(this, attemptId, ep.port());
+            inFlightDnsByHost.put(host, flight);
             this.state = ConnState.RESOLVING;
-            try {
-                executeClean(() -> {
-                    InetAddress resolved = null;
-                    IOException dnsErr = null;
-                    try {
-                        resolved = InetAddress.getByName(ep.host());
-                    } catch (IOException e) {
-                        dnsErr = e;
-                    } catch (RuntimeException e) {
-                        dnsErr = new IOException("DNS resolution failed for [" + ep.host() + "]", e);
-                    } finally {
-                        inFlightDnsLookups.decrementAndGet();
-                    }
-                    final InetAddress finalAddr = resolved;
-                    final IOException finalErr = dnsErr;
-                    controlTasks.add(() -> onDnsResolved(attemptId, finalAddr, ep.port(), finalErr));
-                    wakeup();
-                });
-            } catch (RuntimeException e) {
-                inFlightDnsLookups.decrementAndGet();
-                resetConnection(new IOException("Failed to schedule DNS resolution for [" + ep.host() + "]", e), false);
+            if (activeDnsLookups < maxConcurrentDnsHosts) {
+                dispatchDnsFlight(flight);
+            } else {
+                pendingDnsQueue.addLast(flight);
             }
+        }
+
+        boolean isWaitingForDns(long attemptId) {
+            return this.state == ConnState.RESOLVING && this.connectAttemptId == attemptId;
         }
 
         private void onDnsResolved(long attemptId, @Nullable InetAddress resolved, int port, @Nullable IOException dnsErr) {

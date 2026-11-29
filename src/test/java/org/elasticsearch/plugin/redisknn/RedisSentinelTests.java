@@ -24,6 +24,7 @@ import org.elasticsearch.test.ESTestCase;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -323,6 +324,234 @@ public class RedisSentinelTests extends ESTestCase {
                 assertThat(gathered.size(), equalTo(2));
                 RedisHitList sorted = HitGatherer.sortByScoreDesc(gathered);
                 assertArrayEquals(new long[] { 4003L, 4002L }, sorted.ids());
+            }
+        } finally {
+            closeAll(servers);
+            terminate(executor);
+        }
+    }
+
+    public void testSentinelAutoDiscoversAllShardsAndReplicasViaSentinelMasters() throws Exception {
+        ExecutorService executor = Executors.newFixedThreadPool(4);
+        List<MockRedisServer> servers = new ArrayList<>();
+        try {
+            final int numShards = 3;
+            List<MockRedisServer.SentinelMasterEntry> masterEntries = new ArrayList<>(numShards);
+            Map<String, List<MockRedisServer.SentinelReplicaInfo>> replicasByMaster = new HashMap<>();
+            AtomicInteger[] masterCalls = new AtomicInteger[numShards];
+            AtomicInteger[] replicaCalls = new AtomicInteger[numShards];
+            AtomicInteger sentinelMastersCalls = new AtomicInteger();
+
+            for (int i = 0; i < numShards; i++) {
+                final int shardIdx = i;
+                final String name = "shard-" + i;
+                masterCalls[i] = new AtomicInteger();
+                replicaCalls[i] = new AtomicInteger();
+
+                MockRedisServer master = new MockRedisServer(args -> {
+                    masterCalls[shardIdx].incrementAndGet();
+                    return MockRedisServer.encodeFtSearchReply("ext_id", new long[] { 5000L + shardIdx }, new float[] { 0.4f });
+                });
+                MockRedisServer replica = new MockRedisServer(args -> {
+                    replicaCalls[shardIdx].incrementAndGet();
+                    // Shard 2 has best score (dist=0.1), shard 1 second (0.2), shard 0 third (0.3)
+                    return MockRedisServer.encodeFtSearchReply(
+                        "ext_id",
+                        new long[] { 6000L + shardIdx },
+                        new float[] { 0.3f - 0.1f * shardIdx }
+                    );
+                });
+                servers.add(master);
+                servers.add(replica);
+                masterEntries.add(new MockRedisServer.SentinelMasterEntry(name, new RedisEndpoint("127.0.0.1", master.port()), "master"));
+                replicasByMaster.put(
+                    name,
+                    List.of(new MockRedisServer.SentinelReplicaInfo(new RedisEndpoint("127.0.0.1", replica.port()), "slave", "ok"))
+                );
+            }
+
+            MockRedisServer sentinel = new MockRedisServer(args -> {
+                String cmd = new String(args.get(0), StandardCharsets.US_ASCII);
+                String sub = args.size() > 1 ? new String(args.get(1), StandardCharsets.US_ASCII) : "";
+                if ("SENTINEL".equals(cmd) && "MASTERS".equals(sub)) {
+                    sentinelMastersCalls.incrementAndGet();
+                    return MockRedisServer.encodeSentinelMastersReply(masterEntries);
+                }
+                if ("SENTINEL".equals(cmd) && "REPLICAS".equals(sub)) {
+                    String masterName = new String(args.get(2), StandardCharsets.UTF_8);
+                    return MockRedisServer.encodeSentinelReplicasReply(replicasByMaster.getOrDefault(masterName, List.of()));
+                }
+                return MockRedisServer.errorReply("ERR unexpected command: " + cmd + " " + sub);
+            });
+            servers.add(sentinel);
+
+            // Both sentinel.master and sentinel.masters are empty -> triggers SENTINEL MASTERS auto-discovery!
+            try (
+                AsyncRedisKnnClient client = new AsyncRedisKnnClient(
+                    executor,
+                    null,
+                    "127.0.0.1",
+                    6379,
+                    List.of(),
+                    null,
+                    null,
+                    TimeValue.timeValueSeconds(3),
+                    4,
+                    2,
+                    128,
+                    false,
+                    TimeValue.timeValueSeconds(60),
+                    false,
+                    RedisReadFrom.REPLICA_PREFERRED,
+                    true,
+                    "",
+                    List.of(),
+                    List.of("127.0.0.1:" + sentinel.port()),
+                    null,
+                    null
+                )
+            ) {
+                RedisHitList gathered = searchSync(client, 2);
+                assertThat(sentinelMastersCalls.get(), equalTo(1));
+                assertThat(gathered.size(), equalTo(2));
+                RedisHitList sorted = HitGatherer.sortByScoreDesc(gathered);
+                assertArrayEquals(new long[] { 6002L, 6001L }, sorted.ids());
+                for (int i = 0; i < numShards; i++) {
+                    assertThat("master " + i + " must not be queried with replica_preferred", masterCalls[i].get(), equalTo(0));
+                    assertThat("replica " + i + " must receive parallel FT.SEARCH", replicaCalls[i].get(), equalTo(1));
+                }
+            }
+        } finally {
+            closeAll(servers);
+            terminate(executor);
+        }
+    }
+
+    public void testSentinelAutoDiscoveryRotatesOffPartitionedSentinelAndShortTtlOnFailover() throws Exception {
+        ExecutorService executor = Executors.newFixedThreadPool(4);
+        List<MockRedisServer> servers = new ArrayList<>();
+        try {
+            MockRedisServer shard0 = new MockRedisServer(
+                args -> MockRedisServer.encodeFtSearchReply("ext_id", new long[] { 7001L }, new float[] { 0.3f })
+            );
+            MockRedisServer shard1Old = new MockRedisServer(
+                args -> MockRedisServer.encodeFtSearchReply("ext_id", new long[] { 7002L }, new float[] { 0.2f })
+            );
+            MockRedisServer shard1New = new MockRedisServer(
+                args -> MockRedisServer.encodeFtSearchReply("ext_id", new long[] { 7099L }, new float[] { 0.05f })
+            );
+            servers.addAll(List.of(shard0, shard1Old, shard1New));
+            final int shard0Port = shard0.port();
+            final int shard1OldPort = shard1Old.port();
+            final int shard1NewPort = shard1New.port();
+
+            // Sentinel 0 is partitioned and sees shard-1 as s_down; Sentinel 1 sees both healthy!
+            AtomicBoolean failoverComplete = new AtomicBoolean(false);
+            AtomicInteger sentinel0Calls = new AtomicInteger();
+            AtomicInteger sentinel1Calls = new AtomicInteger();
+            MockRedisServer sentinel0 = new MockRedisServer(args -> {
+                sentinel0Calls.incrementAndGet();
+                return MockRedisServer.encodeSentinelMastersReply(
+                    List.of(
+                        new MockRedisServer.SentinelMasterEntry("shard-0", new RedisEndpoint("127.0.0.1", shard0Port), "master"),
+                        new MockRedisServer.SentinelMasterEntry(
+                            "shard-1",
+                            new RedisEndpoint("127.0.0.1", shard1OldPort),
+                            "master,s_down"
+                        )
+                    )
+                );
+            });
+            MockRedisServer sentinel1 = new MockRedisServer(args -> {
+                sentinel1Calls.incrementAndGet();
+                if (failoverComplete.get() == false) {
+                    // Healthy shards, but shard-1 has failover_in_progress -> must cache with short 500ms TTL!
+                    return MockRedisServer.encodeSentinelMastersReply(
+                        List.of(
+                            new MockRedisServer.SentinelMasterEntry("shard-0", new RedisEndpoint("127.0.0.1", shard0Port), "master"),
+                            new MockRedisServer.SentinelMasterEntry(
+                                "shard-1",
+                                new RedisEndpoint("127.0.0.1", shard1OldPort),
+                                "master,failover_in_progress"
+                            )
+                        )
+                    );
+                }
+                return MockRedisServer.encodeSentinelMastersReply(
+                    List.of(
+                        new MockRedisServer.SentinelMasterEntry("shard-0", new RedisEndpoint("127.0.0.1", shard0Port), "master"),
+                        new MockRedisServer.SentinelMasterEntry("shard-1", new RedisEndpoint("127.0.0.1", shard1NewPort), "master")
+                    )
+                );
+            });
+            servers.addAll(List.of(sentinel0, sentinel1));
+
+            try (
+                AsyncRedisKnnClient client = new AsyncRedisKnnClient(
+                    executor,
+                    null,
+                    "127.0.0.1",
+                    6379,
+                    List.of(),
+                    null,
+                    null,
+                    TimeValue.timeValueSeconds(3),
+                    4,
+                    2,
+                    128,
+                    false,
+                    TimeValue.timeValueSeconds(60),
+                    false, // allowPartialResults=false -> would fail if pinned to partitioned sentinel0!
+                    RedisReadFrom.MASTER,
+                    true,
+                    "",
+                    List.of(),
+                    List.of("127.0.0.1:" + sentinel0.port(), "127.0.0.1:" + sentinel1.port()),
+                    null,
+                    null
+                )
+            ) {
+                RedisHitList initial = searchSync(client, 5);
+                assertThat("must rotate off partitioned sentinel0 to sentinel1", sentinel0Calls.get(), equalTo(1));
+                assertThat("must query healthy sentinel1", sentinel1Calls.get(), equalTo(1));
+                RedisHitList sortedInitial = HitGatherer.sortByScoreDesc(initial);
+                assertArrayEquals(new long[] { 7002L, 7001L }, sortedInitial.ids());
+
+                // Complete failover and wait past 500ms short TTL (much less than 60s normal TTL)
+                failoverComplete.set(true);
+                Thread.sleep(600L);
+                RedisHitList refreshed = searchSync(client, 5);
+                RedisHitList sortedRefreshed = HitGatherer.sortByScoreDesc(refreshed);
+                assertArrayEquals(new long[] { 7099L, 7001L }, sortedRefreshed.ids());
+            }
+
+            // Also verify allowPartialResults=false fails cleanly when the ONLY Sentinel sees an unhealthy shard
+            try (
+                AsyncRedisKnnClient strictClient = new AsyncRedisKnnClient(
+                    executor,
+                    null,
+                    "127.0.0.1",
+                    6379,
+                    List.of(),
+                    null,
+                    null,
+                    TimeValue.timeValueSeconds(2),
+                    4,
+                    2,
+                    128,
+                    false,
+                    TimeValue.timeValueSeconds(60),
+                    false,
+                    RedisReadFrom.MASTER,
+                    true,
+                    "",
+                    List.of(),
+                    List.of("127.0.0.1:" + sentinel0.port()),
+                    null,
+                    null
+                )
+            ) {
+                expectSearchFailure(strictClient, 5);
             }
         } finally {
             closeAll(servers);

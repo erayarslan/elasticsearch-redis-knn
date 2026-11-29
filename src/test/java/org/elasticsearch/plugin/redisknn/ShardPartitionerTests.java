@@ -273,6 +273,21 @@ public class ShardPartitionerTests extends ESTestCase {
             .putMapping("{\"properties\":{\"rel\":{\"type\":\"join\",\"relations\":{\"parent\":\"child\"}}}}")
             .build();
         assertFalse("Index with join (parent-child) mapping must not be shard-partitioned", ShardPartitioner.isPartitionable(joinIdx));
+        // Repeated check exercises WeakHashMap join-field cache
+        assertFalse("Cached join-field check must remain non-partitionable", ShardPartitioner.isPartitionable(joinIdx));
+
+        IndexMetadata normalMappedIdx = IndexMetadata.builder("normal-mapped-idx")
+            .settings(
+                Settings.builder()
+                    .put(IndexMetadata.SETTING_VERSION_CREATED, IndexVersion.current())
+                    .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 3)
+                    .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0)
+                    .put(IndexMetadata.SETTING_INDEX_UUID, "uuid-normal-mapped")
+            )
+            .putMapping("{\"properties\":{\"ext_id\":{\"type\":\"long\"},\"title\":{\"type\":\"text\"}}}")
+            .build();
+        assertTrue(ShardPartitioner.isPartitionable(normalMappedIdx));
+        assertTrue("Cached non-join mapping must remain partitionable", ShardPartitioner.isPartitionable(normalMappedIdx));
 
         expectThrows(
             IllegalArgumentException.class,

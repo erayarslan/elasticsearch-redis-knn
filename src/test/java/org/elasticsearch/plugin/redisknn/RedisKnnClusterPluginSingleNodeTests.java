@@ -100,6 +100,9 @@ public class RedisKnnClusterPluginSingleNodeTests extends ESSingleNodeTestCase {
                 if ("CLUSTER".equals(cmd)) {
                     return MockRedisServer.encodeClusterShardsReply(clusterShards);
                 }
+                if ("MODULE".equals(cmd)) {
+                    return MockRedisServer.encodeModuleListReply("search", 21012L);
+                }
                 masterFtSearchCount.incrementAndGet();
                 return MockRedisServer.encodeFtSearchReply("ext_id", new long[] { extId }, new float[] { dist });
             });

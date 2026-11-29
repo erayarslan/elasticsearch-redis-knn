@@ -31,6 +31,7 @@ import org.elasticsearch.index.IndexMode;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.WeakHashMap;
 
 /**
  * Partitions Redis KNN hits on the coordinator node using Elasticsearch's Murmur3
@@ -41,6 +42,18 @@ import java.util.Map;
  * and sorts + deduplicates each slice ascending by non-negative {@code ext_id} (keeping the highest score).
  */
 public final class ShardPartitioner {
+
+    private static final int JOIN_CACHE_STRIPES = 16;
+
+    private static final class JoinCacheStripe extends WeakHashMap<MappingMetadata, Boolean> {}
+
+    private static final JoinCacheStripe[] JOIN_FIELD_CACHE = new JoinCacheStripe[JOIN_CACHE_STRIPES];
+
+    static {
+        for (int i = 0; i < JOIN_CACHE_STRIPES; i++) {
+            JOIN_FIELD_CACHE[i] = new JoinCacheStripe();
+        }
+    }
 
     private ShardPartitioner() {}
 
@@ -132,7 +145,7 @@ public final class ShardPartitioner {
             if (mapping.routingRequired()) {
                 return false;
             }
-            if (hasJoinField(mapping.sourceAsMap())) {
+            if (hasJoinFieldCached(mapping)) {
                 return false;
             }
         }
@@ -142,6 +155,21 @@ public final class ShardPartitioner {
             }
         }
         return true;
+    }
+
+    private static boolean hasJoinFieldCached(MappingMetadata mapping) {
+        JoinCacheStripe stripe = JOIN_FIELD_CACHE[System.identityHashCode(mapping) & (JOIN_CACHE_STRIPES - 1)];
+        synchronized (stripe) {
+            Boolean cached = stripe.get(mapping);
+            if (cached != null) {
+                return cached;
+            }
+        }
+        boolean computed = hasJoinField(mapping.sourceAsMap());
+        synchronized (stripe) {
+            stripe.put(mapping, computed);
+        }
+        return computed;
     }
 
     private static boolean hasJoinField(@Nullable Map<String, Object> mappingMap) {
@@ -183,7 +211,10 @@ public final class ShardPartitioner {
             return PartitionedHits.EMPTY;
         }
         IndexMetadata meta = resolvePartitionableIndex(clusterState, targetIndex);
-        return partition(hits, meta);
+        if (meta == null) {
+            return sortAndDeduplicate(hits.ids(), hits.scores(), hits.size());
+        }
+        return partitionVerified(hits, meta);
     }
 
     /**
@@ -194,13 +225,16 @@ public final class ShardPartitioner {
         if (hits == null || hits.isEmpty()) {
             return PartitionedHits.EMPTY;
         }
+        if (isPartitionable(meta) == false) {
+            return sortAndDeduplicate(hits.ids(), hits.scores(), hits.size());
+        }
+        return partitionVerified(hits, meta);
+    }
+
+    private static PartitionedHits partitionVerified(RedisHitList hits, IndexMetadata meta) {
         final int count = hits.size();
         final long[] rawIds = hits.ids();
         final float[] rawScores = hits.scores();
-
-        if (isPartitionable(meta) == false) {
-            return sortAndDeduplicate(rawIds, rawScores, count);
-        }
 
         final int numShards = meta.getNumberOfShards();
         final IndexRouting indexRouting = IndexRouting.fromIndexMetadata(meta);

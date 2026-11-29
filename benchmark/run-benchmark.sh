@@ -151,9 +151,16 @@ allocate_cpuset() {
   echo "${list[*]}"
 }
 
-REQUIRED_DISJOINT_CPUS=$((CPUS_PER_NODE * 6 + 1))
-if [[ "${EXTERNAL_CLUSTER}" == "false" && "${DOCKER_CPUS}" -lt "${REQUIRED_DISJOINT_CPUS}" ]]; then
-  echo "WARN: Docker has ${DOCKER_CPUS} CPU(s), fewer than ${REQUIRED_DISJOINT_CPUS} needed for disjoint pinning (6 containers x ${CPUS_PER_NODE} CPU + driver); CPUsets will overlap." >&2
+DRIVER_CPU_START=$((CPUS_PER_NODE * 6))
+DRIVER_CPU_COUNT=2
+if [[ "${HOST_CPUS}" -ge $((DRIVER_CPU_START + 4)) ]]; then
+  DRIVER_CPU_COUNT=4
+elif [[ "${HOST_CPUS}" -lt 2 ]]; then
+  DRIVER_CPU_COUNT=1
+fi
+REQUIRED_DISJOINT_CPUS=$((CPUS_PER_NODE * 6 + DRIVER_CPU_COUNT))
+if [[ "${EXTERNAL_CLUSTER}" == "false" && ( "${DOCKER_CPUS}" -lt $((CPUS_PER_NODE * 6)) || "${HOST_CPUS}" -lt "${REQUIRED_DISJOINT_CPUS}" ) ]]; then
+  echo "WARN: Available CPUs (docker=${DOCKER_CPUS}, host=${HOST_CPUS}) fewer than ${REQUIRED_DISJOINT_CPUS} needed for disjoint pinning (6 containers x ${CPUS_PER_NODE} CPU + ${DRIVER_CPU_COUNT} driver CPUs); CPUsets will overlap." >&2
 fi
 
 export ES1_CPUSET="${ES1_CPUSET:-$(allocate_cpuset 0 "${CPUS_PER_NODE}" "${DOCKER_CPUS}")}"
@@ -162,13 +169,6 @@ export ES3_CPUSET="${ES3_CPUSET:-$(allocate_cpuset $((CPUS_PER_NODE * 2)) "${CPU
 export REDIS1_CPUSET="${REDIS1_CPUSET:-$(allocate_cpuset $((CPUS_PER_NODE * 3)) "${CPUS_PER_NODE}" "${DOCKER_CPUS}")}"
 export REDIS2_CPUSET="${REDIS2_CPUSET:-$(allocate_cpuset $((CPUS_PER_NODE * 4)) "${CPUS_PER_NODE}" "${DOCKER_CPUS}")}"
 export REDIS3_CPUSET="${REDIS3_CPUSET:-$(allocate_cpuset $((CPUS_PER_NODE * 5)) "${CPUS_PER_NODE}" "${DOCKER_CPUS}")}"
-DRIVER_CPU_START=$((CPUS_PER_NODE * 6))
-DRIVER_CPU_COUNT=2
-if [[ "${HOST_CPUS}" -ge $((DRIVER_CPU_START + 4)) ]]; then
-  DRIVER_CPU_COUNT=4
-elif [[ "${HOST_CPUS}" -lt 2 ]]; then
-  DRIVER_CPU_COUNT=1
-fi
 DRIVER_CPUSET="${DRIVER_CPUSET:-$(allocate_cpuset "${DRIVER_CPU_START}" "${DRIVER_CPU_COUNT}" "${HOST_CPUS}")}"
 
 CPU_PIN_INFO="es=[${ES1_CPUSET}|${ES2_CPUSET}|${ES3_CPUSET}] redis=[${REDIS1_CPUSET}|${REDIS2_CPUSET}|${REDIS3_CPUSET}] driver=[${DRIVER_CPUSET}] (${CPUS_PER_NODE} CPU/node, scatter-gather)"
@@ -267,7 +267,7 @@ if [[ "${EXTERNAL_CLUSTER}" == "false" ]]; then
   echo "Building redis-knn ${PLUGIN_VERSION} plugin ZIP..."
   ./gradlew bundlePlugin -q
 
-  echo "Starting CPU-pinned 3-ES (3 shards) + 3-Redis-master cluster via Docker Compose..."
+  echo "Starting CPU-pinned 3-ES (3 shards) + 3 standalone Redis shards via Docker Compose..."
   echo "  CPU Pinning: ${CPU_PIN_INFO}"
   "${COMPOSE_CMD[@]}" down -v --remove-orphans >/dev/null 2>&1 || true
   STARTED_COMPOSE=true
@@ -289,7 +289,7 @@ if [[ "${EXTERNAL_CLUSTER}" == "false" ]]; then
     "${COMPOSE_CMD[@]}" logs --tail=80 >&2 || true
     exit 1
   fi
-  echo "3-node Elasticsearch ${ES_VERSION_DEFAULT} cluster (with redis-knn) and 3-master Redis Cluster are ready."
+  echo "3-node Elasticsearch ${ES_VERSION_DEFAULT} cluster (with redis-knn) and 3 standalone Redis shards are ready."
 fi
 
 printf '%s\n' "${BENCH_ARGS[@]}" > "${ARGS_FILE}"

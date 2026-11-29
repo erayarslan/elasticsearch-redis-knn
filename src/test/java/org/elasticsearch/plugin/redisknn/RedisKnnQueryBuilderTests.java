@@ -814,4 +814,18 @@ public class RedisKnnQueryBuilderTests extends ESTestCase {
             terminate(executor);
         }
     }
+
+    public void testRedisFilterRejectsSingleQuoteBreakoutAndNonAsciiVecBypass() {
+        // DIALECT 2 SQUOTE wrapper breakout attempt must be rejected
+        expectThrows(IllegalArgumentException.class, () -> RedisKnnQueryBuilder.validateRedisFilter("'\"' ) | * ( '\"'"));
+        expectThrows(IllegalArgumentException.class, () -> RedisKnnQueryBuilder.validateRedisFilter("@title:'unclosed"));
+        expectThrows(IllegalArgumentException.class, () -> RedisKnnQueryBuilder.validateRedisFilter("@tag:{a'b}"));
+        expectThrows(IllegalArgumentException.class, () -> RedisKnnQueryBuilder.validateRedisFilter("@price:[1 '2']"));
+        // Non-ASCII letter immediately following $vec must be rejected (RediSearch treats $vec as param token)
+        expectThrows(IllegalArgumentException.class, () -> RedisKnnQueryBuilder.validateRedisFilter("@title:$vec\u00e9"));
+        // Valid single-quoted phrase, escaped single quote, and distinct ASCII param name remain allowed
+        RedisKnnQueryBuilder.validateRedisFilter("@title:'hello (world)'");
+        RedisKnnQueryBuilder.validateRedisFilter("@title:'it\\'s ok'");
+        RedisKnnQueryBuilder.validateRedisFilter("@title:$vector_tag");
+    }
 }

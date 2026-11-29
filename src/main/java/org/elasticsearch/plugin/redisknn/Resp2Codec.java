@@ -185,6 +185,13 @@ public final class Resp2Codec {
     }
 
     /**
+     * Encodes {@code SENTINEL MASTERS} to auto-discover all monitored Redis shard masters.
+     */
+    public static ByteBuffer encodeSentinelMastersCommand() {
+        return encodeCommand(ascii("SENTINEL"), ascii("MASTERS"));
+    }
+
+    /**
      * Encodes {@code SENTINEL GET-MASTER-ADDR-BY-NAME <masterName>}.
      */
     public static ByteBuffer encodeSentinelGetMasterAddrByNameCommand(String masterName) {
@@ -196,6 +203,229 @@ public final class Resp2Codec {
      */
     public static ByteBuffer encodeSentinelReplicasCommand(String masterName) {
         return encodeCommand(ascii("SENTINEL"), ascii("REPLICAS"), utf8(masterName));
+    }
+
+    /**
+     * A monitored master entry discovered via {@code SENTINEL MASTERS}.
+     */
+    public record SentinelMasterInfo(String name, RedisEndpoint endpoint) {}
+
+    /**
+     * Parsed outcome of {@code SENTINEL MASTERS}, separating healthy shards from unhealthy/down shards
+     * and flagging whether any monitored master currently reports an active failover.
+     */
+    public record SentinelMastersResult(
+        List<SentinelMasterInfo> healthyMasters,
+        int unhealthyCount,
+        @Nullable String firstUnhealthyName,
+        boolean failoverInProgress
+    ) {}
+
+    /**
+     * Parses a RESP2 {@code SENTINEL MASTERS} reply into healthy {@link SentinelMasterInfo} entries,
+     * deduplicated by both master name and {@link RedisEndpoint}.
+     * Masters flagged {@code s_down}, {@code o_down}, {@code disconnected}, {@code slave}, or
+     * {@code sentinel}, or whose {@code role-reported} is not {@code master}, as well as malformed
+     * entries, are counted in {@link SentinelMastersResult#unhealthyCount()} so callers can enforce
+     * {@code allow_partial_results}. Masters with {@code failover_in_progress} or {@code force_failover}
+     * remain usable while setting {@link SentinelMastersResult#failoverInProgress()} so callers shorten
+     * topology cache TTL until promotion completes.
+     */
+    public static SentinelMastersResult parseSentinelMastersResponse(Object resp, String sentinelHost) throws RedisProtocolException {
+        if (resp instanceof RespError error) {
+            throw new RedisProtocolException("Redis SENTINEL MASTERS error: " + error.message());
+        }
+        if (!(resp instanceof List<?> masterEntries)) {
+            throw new RedisProtocolException("Expected RESP2 array for SENTINEL MASTERS reply, got [" + typeOf(resp) + "]");
+        }
+        if (masterEntries.isEmpty()) {
+            throw new RedisProtocolException("Redis SENTINEL MASTERS returned no monitored masters");
+        }
+        LinkedHashMap<String, SentinelMasterInfo> healthyByName = new LinkedHashMap<>(masterEntries.size());
+        LinkedHashMap<RedisEndpoint, SentinelMasterInfo> healthyByEndpoint = new LinkedHashMap<>(masterEntries.size());
+        int unhealthyCount = 0;
+        String firstUnhealthyName = null;
+        boolean failoverInProgress = false;
+        for (Object entryObj : masterEntries) {
+            if (!(entryObj instanceof List<?> fields)) {
+                unhealthyCount++;
+                if (firstUnhealthyName == null) {
+                    firstUnhealthyName = "<malformed>";
+                }
+                continue;
+            }
+            String name = null;
+            String ip = null;
+            String portStr = null;
+            String flags = null;
+            String roleReported = null;
+            for (int i = 0; i + 1 < fields.size(); i += 2) {
+                String key = asUtf8String(fields.get(i));
+                if (key == null) {
+                    continue;
+                }
+                switch (key) {
+                    case "name" -> name = asUtf8String(fields.get(i + 1));
+                    case "ip" -> ip = asUtf8String(fields.get(i + 1));
+                    case "port" -> portStr = asUtf8String(fields.get(i + 1));
+                    case "flags" -> flags = asUtf8String(fields.get(i + 1));
+                    case "role-reported" -> roleReported = asUtf8String(fields.get(i + 1));
+                    default -> {
+                    }
+                }
+            }
+            if (name == null || name.isBlank()) {
+                unhealthyCount++;
+                if (firstUnhealthyName == null) {
+                    firstUnhealthyName = "<unnamed>";
+                }
+                continue;
+            }
+            if (isUnhealthySentinelMaster(flags, roleReported)) {
+                unhealthyCount++;
+                if (firstUnhealthyName == null) {
+                    firstUnhealthyName = name;
+                }
+                continue;
+            }
+            if (isSentinelMasterFailoverInProgress(flags)) {
+                failoverInProgress = true;
+            }
+            ip = normalizeReportedHost(ip, sentinelHost);
+            if (portStr == null) {
+                unhealthyCount++;
+                if (firstUnhealthyName == null) {
+                    firstUnhealthyName = name;
+                }
+                continue;
+            }
+            try {
+                int port = Integer.parseInt(portStr);
+                RedisEndpoint ep = new RedisEndpoint(ip, port);
+                SentinelMasterInfo info = new SentinelMasterInfo(name, ep);
+                if (healthyByName.containsKey(name) == false && healthyByEndpoint.containsKey(ep) == false) {
+                    healthyByName.put(name, info);
+                    healthyByEndpoint.put(ep, info);
+                }
+            } catch (IllegalArgumentException e) {
+                logger.debug("Skipping malformed Sentinel master [{}] [{}:{}]: {}", name, ip, portStr, e.getMessage());
+                unhealthyCount++;
+                if (firstUnhealthyName == null) {
+                    firstUnhealthyName = name;
+                }
+            }
+        }
+        if (healthyByEndpoint.isEmpty()) {
+            throw new RedisProtocolException(
+                "Redis SENTINEL MASTERS returned no healthy masters"
+                    + (firstUnhealthyName != null ? " (first unhealthy: " + firstUnhealthyName + ")" : "")
+            );
+        }
+        return new SentinelMastersResult(List.copyOf(healthyByEndpoint.values()), unhealthyCount, firstUnhealthyName, failoverInProgress);
+    }
+
+    private static boolean isUnhealthySentinelMaster(@Nullable String flags, @Nullable String roleReported) {
+        if (flags != null) {
+            for (String flag : flags.split(",")) {
+                String trimmed = flag.trim().toLowerCase(Locale.ROOT);
+                if ("s_down".equals(trimmed)
+                    || "o_down".equals(trimmed)
+                    || "disconnected".equals(trimmed)
+                    || "slave".equals(trimmed)
+                    || "sentinel".equals(trimmed)) {
+                    return true;
+                }
+            }
+        }
+        if (roleReported != null && "master".equalsIgnoreCase(roleReported.trim()) == false) {
+            return true;
+        }
+        return false;
+    }
+
+    private static boolean isSentinelMasterFailoverInProgress(@Nullable String flags) {
+        if (flags == null) {
+            return false;
+        }
+        for (String flag : flags.split(",")) {
+            String trimmed = flag.trim().toLowerCase(Locale.ROOT);
+            if ("failover_in_progress".equals(trimmed) || "force_failover".equals(trimmed)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Returns {@code true} if a {@code MODULE LIST} reply or exception indicates ACL permission denial.
+     */
+    public static boolean isModuleListPermissionDenied(@Nullable Object replyOrError) {
+        String msg = null;
+        if (replyOrError instanceof RespError error) {
+            msg = error.message();
+        } else if (replyOrError instanceof RedisProtocolException ex) {
+            msg = ex.getMessage();
+            if (msg != null && msg.startsWith("Redis returned error: ")) {
+                msg = msg.substring("Redis returned error: ".length());
+            }
+        }
+        if (msg == null) {
+            return false;
+        }
+        String upper = msg.trim().toUpperCase(Locale.ROOT);
+        return upper.startsWith("NOPERM") || upper.contains("NO PERMISSION") || upper.contains("ACL");
+    }
+
+    /**
+     * Encodes {@code MODULE LIST} to detect Redis 8+ built-in cluster search coordination.
+     */
+    public static ByteBuffer encodeModuleListCommand() {
+        return encodeCommand(ascii("MODULE"), ascii("LIST"));
+    }
+
+    /**
+     * Returns {@code true} if a {@code MODULE LIST} RESP2 reply reports the RediSearch {@code search}
+     * module at version {@code >= 80000} (Redis 8.0+, which enforces built-in cluster search coordination
+     * whenever {@code cluster-enabled yes} is active). Returns {@code false} gracefully on errors,
+     * ACL restrictions, or older RediSearch 2.x versions.
+     */
+    public static boolean parseModuleListHasClusterSearchCoordinator(Object resp) {
+        if (!(resp instanceof List<?> modules)) {
+            return false;
+        }
+        for (Object modObj : modules) {
+            if (!(modObj instanceof List<?> fields)) {
+                continue;
+            }
+            String modName = null;
+            long modVer = -1L;
+            for (int i = 0; i + 1 < fields.size(); i += 2) {
+                String key = asUtf8String(fields.get(i));
+                if (key == null) {
+                    continue;
+                }
+                if ("name".equalsIgnoreCase(key)) {
+                    modName = asUtf8String(fields.get(i + 1));
+                } else if ("ver".equalsIgnoreCase(key)) {
+                    Object verObj = fields.get(i + 1);
+                    if (verObj instanceof Long l) {
+                        modVer = l;
+                    } else {
+                        String verStr = asUtf8String(verObj);
+                        if (verStr != null) {
+                            try {
+                                modVer = Long.parseLong(verStr);
+                            } catch (NumberFormatException ignored) {
+                            }
+                        }
+                    }
+                }
+            }
+            if ("search".equalsIgnoreCase(modName) && modVer >= 80_000L) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**

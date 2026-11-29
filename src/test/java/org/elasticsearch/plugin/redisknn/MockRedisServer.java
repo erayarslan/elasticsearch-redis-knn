@@ -320,6 +320,42 @@ final class MockRedisServer implements Closeable {
 
     record SentinelReplicaInfo(RedisEndpoint endpoint, String flags, String masterLinkStatus) {}
 
+    record SentinelMasterEntry(String name, RedisEndpoint endpoint, String flags) {}
+
+    /**
+     * Helper to build a RESP2 {@code SENTINEL MASTERS} reply with explicit per-master flags.
+     */
+    static byte[] encodeSentinelMastersReply(List<SentinelMasterEntry> masters) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        writeLine(out, "*" + masters.size());
+        for (SentinelMasterEntry m : masters) {
+            writeLine(out, "*8");
+            writeBulk(out, "name");
+            writeBulk(out, m.name());
+            writeBulk(out, "ip");
+            writeBulk(out, m.endpoint().host());
+            writeBulk(out, "port");
+            writeBulk(out, Integer.toString(m.endpoint().port()));
+            writeBulk(out, "flags");
+            writeBulk(out, m.flags());
+        }
+        return out.toByteArray();
+    }
+
+    /**
+     * Helper to build a RESP2 {@code MODULE LIST} reply containing a single module name and version.
+     */
+    static byte[] encodeModuleListReply(String moduleName, long version) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        writeLine(out, "*1");
+        writeLine(out, "*4");
+        writeBulk(out, "name");
+        writeBulk(out, moduleName);
+        writeBulk(out, "ver");
+        writeLine(out, ":" + version);
+        return out.toByteArray();
+    }
+
     private static void writeLine(ByteArrayOutputStream out, String s) {
         out.writeBytes(s.getBytes(StandardCharsets.UTF_8));
         out.write('\r');

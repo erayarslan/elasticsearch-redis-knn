@@ -540,6 +540,123 @@ public class Resp2CodecTests extends ESTestCase {
         }
     }
 
+    public void testSentinelMastersAndModuleListParsing() throws Exception {
+        Resp2Codec.IncrementalDecoder dec = new Resp2Codec.IncrementalDecoder();
+
+        // 1. SENTINEL MASTERS command encoding
+        dec.append(Resp2Codec.encodeSentinelMastersCommand());
+        @SuppressWarnings("unchecked")
+        List<byte[]> mastersCmd = (List<byte[]>) dec.tryDecode();
+        assertThat(mastersCmd.size(), equalTo(2));
+        assertThat(str(mastersCmd.get(0)), equalTo("SENTINEL"));
+        assertThat(str(mastersCmd.get(1)), equalTo("MASTERS"));
+
+        // 2. SENTINEL MASTERS parsing separates healthy masters from o_down/s_down masters
+        byte[] mastersReply = MockRedisServer.encodeSentinelMastersReply(
+            List.of(
+                new MockRedisServer.SentinelMasterEntry("shard-0", new RedisEndpoint("10.0.1.1", 6379), "master"),
+                new MockRedisServer.SentinelMasterEntry("shard-1", new RedisEndpoint("10.0.1.2", 6379), "master,o_down"),
+                new MockRedisServer.SentinelMasterEntry("shard-2", new RedisEndpoint("10.0.1.3", 6379), "master")
+            )
+        );
+        dec.reset();
+        dec.append(mastersReply, 0, mastersReply.length);
+        Resp2Codec.SentinelMastersResult parsed = Resp2Codec.parseSentinelMastersResponse(dec.tryDecode(), "127.0.0.1");
+        assertThat(parsed.healthyMasters().size(), equalTo(2));
+        assertThat(parsed.healthyMasters().get(0).name(), equalTo("shard-0"));
+        assertThat(parsed.healthyMasters().get(0).endpoint(), equalTo(new RedisEndpoint("10.0.1.1", 6379)));
+        assertThat(parsed.healthyMasters().get(1).name(), equalTo("shard-2"));
+        assertThat(parsed.unhealthyCount(), equalTo(1));
+        assertThat(parsed.firstUnhealthyName(), equalTo("shard-1"));
+        assertThat(parsed.failoverInProgress(), equalTo(false));
+
+        // 2b. SENTINEL MASTERS strict validation: failover_in_progress flag, role-reported != master, duplicate endpoint dedup, malformed entries
+        List<Object> rawMasters = new ArrayList<>();
+        rawMasters.add(
+            List.of(
+                "name".getBytes(StandardCharsets.UTF_8),
+                "shard-a".getBytes(StandardCharsets.UTF_8),
+                "ip".getBytes(StandardCharsets.UTF_8),
+                "10.0.2.1".getBytes(StandardCharsets.UTF_8),
+                "port".getBytes(StandardCharsets.UTF_8),
+                "6379".getBytes(StandardCharsets.UTF_8),
+                "flags".getBytes(StandardCharsets.UTF_8),
+                "master,failover_in_progress".getBytes(StandardCharsets.UTF_8),
+                "role-reported".getBytes(StandardCharsets.UTF_8),
+                "master".getBytes(StandardCharsets.UTF_8)
+            )
+        );
+        // Duplicate endpoint under different alias -> deduplicated
+        rawMasters.add(
+            List.of(
+                "name".getBytes(StandardCharsets.UTF_8),
+                "shard-a-dup".getBytes(StandardCharsets.UTF_8),
+                "ip".getBytes(StandardCharsets.UTF_8),
+                "10.0.2.1".getBytes(StandardCharsets.UTF_8),
+                "port".getBytes(StandardCharsets.UTF_8),
+                "6379".getBytes(StandardCharsets.UTF_8),
+                "flags".getBytes(StandardCharsets.UTF_8),
+                "master".getBytes(StandardCharsets.UTF_8),
+                "role-reported".getBytes(StandardCharsets.UTF_8),
+                "master".getBytes(StandardCharsets.UTF_8)
+            )
+        );
+        // Demoted master reporting role-reported=slave -> unhealthy
+        rawMasters.add(
+            List.of(
+                "name".getBytes(StandardCharsets.UTF_8),
+                "shard-demoted".getBytes(StandardCharsets.UTF_8),
+                "ip".getBytes(StandardCharsets.UTF_8),
+                "10.0.2.2".getBytes(StandardCharsets.UTF_8),
+                "port".getBytes(StandardCharsets.UTF_8),
+                "6379".getBytes(StandardCharsets.UTF_8),
+                "flags".getBytes(StandardCharsets.UTF_8),
+                "master".getBytes(StandardCharsets.UTF_8),
+                "role-reported".getBytes(StandardCharsets.UTF_8),
+                "slave".getBytes(StandardCharsets.UTF_8)
+            )
+        );
+        // Malformed scalar entry -> counted as unhealthy
+        rawMasters.add("corrupt-entry");
+        Resp2Codec.SentinelMastersResult strictParsed = Resp2Codec.parseSentinelMastersResponse(rawMasters, "127.0.0.1");
+        assertThat(strictParsed.healthyMasters().size(), equalTo(1));
+        assertThat(strictParsed.healthyMasters().get(0).name(), equalTo("shard-a"));
+        assertThat(strictParsed.unhealthyCount(), equalTo(2));
+        assertThat(strictParsed.firstUnhealthyName(), equalTo("shard-demoted"));
+        assertThat(strictParsed.failoverInProgress(), equalTo(true));
+
+        // 3. MODULE LIST detects Redis 8+ Search (>= 80000) vs legacy RediSearch 2.x (< 80000) and degrades gracefully on errors
+        dec.reset();
+        dec.append(Resp2Codec.encodeModuleListCommand());
+        @SuppressWarnings("unchecked")
+        List<byte[]> modCmd = (List<byte[]>) dec.tryDecode();
+        assertThat(str(modCmd.get(0)), equalTo("MODULE"));
+        assertThat(str(modCmd.get(1)), equalTo("LIST"));
+
+        byte[] redis8Reply = MockRedisServer.encodeModuleListReply("search", 80410L);
+        dec.reset();
+        dec.append(redis8Reply, 0, redis8Reply.length);
+        assertThat(Resp2Codec.parseModuleListHasClusterSearchCoordinator(dec.tryDecode()), equalTo(true));
+
+        byte[] redisearch2Reply = MockRedisServer.encodeModuleListReply("search", 21012L);
+        dec.reset();
+        dec.append(redisearch2Reply, 0, redisearch2Reply.length);
+        assertThat(Resp2Codec.parseModuleListHasClusterSearchCoordinator(dec.tryDecode()), equalTo(false));
+
+        assertThat(Resp2Codec.parseModuleListHasClusterSearchCoordinator(new Resp2Codec.RespError("NOPERM")), equalTo(false));
+        assertThat(Resp2Codec.isModuleListPermissionDenied(new Resp2Codec.RespError("NOPERM user cannot run module|list")), equalTo(true));
+        assertThat(
+            Resp2Codec.isModuleListPermissionDenied(
+                new Resp2Codec.RedisProtocolException("Redis returned error: NOPERM this user has no permissions")
+            ),
+            equalTo(true)
+        );
+        assertThat(
+            Resp2Codec.isModuleListPermissionDenied(new Resp2Codec.RedisProtocolException("Redis returned error: LOADING")),
+            equalTo(false)
+        );
+    }
+
     private static Object trickleDecodeFtSearch(String resp, Resp2Codec.FtSearchDecodeSpec spec) throws Exception {
         Resp2Codec.IncrementalDecoder dec = new Resp2Codec.IncrementalDecoder(16);
         byte[] bytes = resp.getBytes(StandardCharsets.UTF_8);

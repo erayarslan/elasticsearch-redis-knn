@@ -65,6 +65,9 @@ public class RedisClusterScatterGatherTests extends ESTestCase {
                         clusterSlotsCalls.incrementAndGet();
                         return MockRedisServer.encodeClusterSlotsReply(endpoints, true);
                     }
+                    if ("MODULE".equals(cmd)) {
+                        return MockRedisServer.encodeModuleListReply("search", 21012L);
+                    }
                     synchronized (ftSearchCalls) {
                         ftSearchCalls[masterIdx]++;
                     }
@@ -202,6 +205,9 @@ public class RedisClusterScatterGatherTests extends ESTestCase {
                     if ("CLUSTER".equals(cmd)) {
                         return MockRedisServer.encodeClusterSlotsReply(activeEndpointsRef.get(), false);
                     }
+                    if ("MODULE".equals(cmd)) {
+                        return MockRedisServer.encodeModuleListReply("search", 21012L);
+                    }
                     return MockRedisServer.encodeFtSearchReply("ext_id", new long[] { extId }, new float[] { dist });
                 });
                 masters.add(server);
@@ -305,6 +311,9 @@ public class RedisClusterScatterGatherTests extends ESTestCase {
                     if ("CLUSTER".equals(cmd)) {
                         return MockRedisServer.encodeClusterShardsReply(shards);
                     }
+                    if ("MODULE".equals(cmd)) {
+                        return MockRedisServer.encodeModuleListReply("search", 21012L);
+                    }
                     masterSearchCalls.incrementAndGet();
                     return MockRedisServer.encodeFtSearchReply("ext_id", new long[] { 9000L + idx }, new float[] { 0.5f });
                 });
@@ -405,6 +414,9 @@ public class RedisClusterScatterGatherTests extends ESTestCase {
                 String cmd = new String(args.get(0), StandardCharsets.US_ASCII);
                 if ("CLUSTER".equals(cmd)) {
                     return MockRedisServer.encodeClusterShardsReply(shards);
+                }
+                if ("MODULE".equals(cmd)) {
+                    return MockRedisServer.encodeModuleListReply("search", 21012L);
                 }
                 if ("READONLY".equals(cmd)) {
                     master0ReadOnly.incrementAndGet();
@@ -510,6 +522,9 @@ public class RedisClusterScatterGatherTests extends ESTestCase {
                 }
                 if ("CLUSTER".equals(cmd)) {
                     return MockRedisServer.encodeClusterShardsReply(shards);
+                }
+                if ("MODULE".equals(cmd)) {
+                    return MockRedisServer.encodeModuleListReply("search", 21012L);
                 }
                 return MockRedisServer.encodeFtSearchReply("ext_id", new long[] { 101L }, new float[] { 0.2f });
             });
@@ -738,6 +753,94 @@ public class RedisClusterScatterGatherTests extends ESTestCase {
         }
     }
 
+    public void testClusterAutoDetectsRedis8BuiltInSearchAndAvoidsN2Amplification() throws Exception {
+        final int numMasters = 3;
+        List<MockRedisServer> masters = new ArrayList<>(numMasters);
+        List<RedisEndpoint> endpoints = new ArrayList<>(numMasters);
+        AtomicInteger clusterSlotsCalls = new AtomicInteger();
+        AtomicInteger moduleListCalls = new AtomicInteger();
+        AtomicInteger[] ftSearchCalls = new AtomicInteger[numMasters];
+        ExecutorService executor = Executors.newFixedThreadPool(4);
+
+        try {
+            for (int m = 0; m < numMasters; m++) {
+                final int idx = m;
+                ftSearchCalls[idx] = new AtomicInteger();
+                MockRedisServer server = new MockRedisServer(args -> {
+                    String cmd = new String(args.get(0), StandardCharsets.US_ASCII);
+                    if ("CLUSTER".equals(cmd)) {
+                        clusterSlotsCalls.incrementAndGet();
+                        return MockRedisServer.encodeClusterSlotsReply(endpoints, false);
+                    }
+                    if ("MODULE".equals(cmd)) {
+                        moduleListCalls.incrementAndGet();
+                        return MockRedisServer.encodeModuleListReply("search", 80410L);
+                    }
+                    ftSearchCalls[idx].incrementAndGet();
+                    return MockRedisServer.encodeFtSearchReply("ext_id", new long[] { 10L + idx, 20L }, new float[] { 0.1f, 0.2f });
+                });
+                masters.add(server);
+                endpoints.add(new RedisEndpoint("127.0.0.1", server.port()));
+            }
+
+            try (
+                AsyncRedisKnnClient client = new AsyncRedisKnnClient(
+                    executor,
+                    null,
+                    "127.0.0.1",
+                    endpoints.get(0).port(),
+                    List.of(),
+                    null,
+                    null,
+                    TimeValue.timeValueSeconds(3),
+                    4,
+                    2,
+                    128,
+                    true,
+                    TimeValue.timeValueSeconds(60),
+                    false,
+                    RedisReadFrom.MASTER,
+                    false,
+                    "",
+                    List.of(),
+                    List.of(),
+                    null,
+                    null
+                )
+            ) {
+                // 9 queries -> auto-detected Redis 8+ cluster sends exactly 1 FT.SEARCH per query (3 per master, zero N^2!)
+                for (int q = 0; q < 9; q++) {
+                    RedisHitList hits = searchSync(client, 2);
+                    assertThat(hits.size(), equalTo(2));
+                }
+                assertThat(clusterSlotsCalls.get(), equalTo(1));
+                assertThat(moduleListCalls.get(), equalTo(1));
+                for (int m = 0; m < numMasters; m++) {
+                    assertThat("master " + m + " should serve 3 of 9 queries", ftSearchCalls[m].get(), equalTo(3));
+                }
+
+                // Transient CLUSTERDOWN on master 0 fails over transparently to master 1
+                masters.get(0).setHandler(args -> {
+                    String cmd = new String(args.get(0), StandardCharsets.US_ASCII);
+                    if ("CLUSTER".equals(cmd)) {
+                        return MockRedisServer.encodeClusterSlotsReply(endpoints, false);
+                    }
+                    if ("MODULE".equals(cmd)) {
+                        return MockRedisServer.encodeModuleListReply("search", 80410L);
+                    }
+                    ftSearchCalls[0].incrementAndGet();
+                    return MockRedisServer.errorReply("CLUSTERDOWN The cluster is down");
+                });
+                RedisHitList failoverHits = searchSync(client, 2);
+                assertThat(failoverHits.size(), equalTo(2));
+                assertThat(failoverHits.ids()[0], equalTo(11L));
+            }
+        } finally {
+            closeAll(masters);
+            terminate(executor);
+        }
+    }
+
     public void testSingleflightDiscoveryPreservesPerUserThreadContextIsolation() throws Exception {
         ExecutorService executor = Executors.newFixedThreadPool(4);
         ThreadContext threadContext = new ThreadContext(Settings.EMPTY);
@@ -962,6 +1065,181 @@ public class RedisClusterScatterGatherTests extends ESTestCase {
         );
         assertFalse(AsyncRedisKnnClient.isTopologyTriggeringError(new RedisEventLoop.ClientClosedException("closed")));
         assertFalse(AsyncRedisKnnClient.isTopologyTriggeringError(new RedisEventLoop.PipelineSaturatedException("saturated")));
+        // READONLY handshake failures and AUTH LOADING must trigger failover/refresh; AUTH WRONGPASS must not
+        assertTrue(
+            AsyncRedisKnnClient.isTopologyTriggeringError(
+                new Resp2Codec.RedisProtocolException("Redis READONLY failed: ERR This instance has cluster support disabled")
+            )
+        );
+        assertTrue(
+            AsyncRedisKnnClient.isTopologyTriggeringError(
+                new Resp2Codec.RedisProtocolException("Redis AUTH failed: LOADING Redis is loading the dataset in memory")
+            )
+        );
+        assertFalse(
+            AsyncRedisKnnClient.isTopologyTriggeringError(
+                new Resp2Codec.RedisProtocolException("Redis AUTH failed: WRONGPASS invalid username-password pair")
+            )
+        );
+    }
+
+    public void testTransientModuleListFailurePreservesBuiltInClusterSearchAndReplicaPreferredFailover() throws Exception {
+        ExecutorService executor = Executors.newFixedThreadPool(4);
+        List<MockRedisServer> servers = new ArrayList<>();
+        try {
+            final int numShards = 3;
+            AtomicBoolean failModuleList = new AtomicBoolean(false);
+            AtomicBoolean failAllReplicas = new AtomicBoolean(false);
+            AtomicBoolean failReplica2Only = new AtomicBoolean(false);
+            AtomicInteger[] masterSearchCalls = new AtomicInteger[numShards];
+            AtomicInteger[] replicaSearchCalls = new AtomicInteger[numShards];
+            List<ClusterShard> shards = new ArrayList<>(numShards);
+            AtomicReference<List<ClusterShard>> topologyRef = new AtomicReference<>();
+
+            for (int i = 0; i < numShards; i++) {
+                final int shardIdx = i;
+                masterSearchCalls[i] = new AtomicInteger();
+                replicaSearchCalls[i] = new AtomicInteger();
+                MockRedisServer master = new MockRedisServer(args -> {
+                    String cmd = new String(args.get(0), StandardCharsets.US_ASCII);
+                    if ("CLUSTER".equals(cmd)) {
+                        return MockRedisServer.encodeClusterShardsReply(topologyRef.get());
+                    }
+                    if ("MODULE".equals(cmd)) {
+                        if (failModuleList.get()) {
+                            return MockRedisServer.errorReply("LOADING Redis is loading the dataset in memory");
+                        }
+                        return MockRedisServer.encodeModuleListReply("search", 80410L);
+                    }
+                    masterSearchCalls[shardIdx].incrementAndGet();
+                    return MockRedisServer.encodeFtSearchReply("ext_id", new long[] { 8000L + shardIdx }, new float[] { 0.1f });
+                });
+                MockRedisServer replica = new MockRedisServer(args -> {
+                    String cmd = new String(args.get(0), StandardCharsets.US_ASCII);
+                    if ("READONLY".equals(cmd)) {
+                        return MockRedisServer.simpleOk();
+                    }
+                    if (failAllReplicas.get() || (shardIdx == 2 && failReplica2Only.get())) {
+                        return MockRedisServer.errorReply("CLUSTERDOWN Hash slot not served");
+                    }
+                    replicaSearchCalls[shardIdx].incrementAndGet();
+                    return MockRedisServer.encodeFtSearchReply("ext_id", new long[] { 9000L + shardIdx }, new float[] { 0.1f });
+                });
+                servers.add(master);
+                servers.add(replica);
+                shards.add(
+                    new ClusterShard(
+                        new RedisEndpoint("127.0.0.1", master.port()),
+                        List.of(new RedisEndpoint("127.0.0.1", replica.port()))
+                    )
+                );
+            }
+            topologyRef.set(List.copyOf(shards));
+
+            try (
+                AsyncRedisKnnClient client = new AsyncRedisKnnClient(
+                    executor,
+                    null,
+                    "127.0.0.1",
+                    shards.get(0).master().port(),
+                    List.of(),
+                    null,
+                    null,
+                    TimeValue.timeValueSeconds(3),
+                    4,
+                    2,
+                    128,
+                    true,
+                    TimeValue.timeValueMillis(200),
+                    false,
+                    RedisReadFrom.REPLICA_PREFERRED,
+                    false,
+                    "",
+                    List.of(),
+                    List.of(),
+                    null,
+                    null
+                )
+            ) {
+                // 1. Cold discovery detects Redis 8+ built-in cluster search -> exactly 1 replica query (no N^2!)
+                RedisHitList first = searchSync(client, 5);
+                assertThat(first.size(), equalTo(1));
+                int totalReplica1 = replicaSearchCalls[0].get() + replicaSearchCalls[1].get() + replicaSearchCalls[2].get();
+                int totalMaster1 = masterSearchCalls[0].get() + masterSearchCalls[1].get() + masterSearchCalls[2].get();
+                assertThat(totalReplica1, equalTo(1));
+                assertThat(totalMaster1, equalTo(0));
+
+                // 2. Transient MODULE LIST failure on refresh MUST preserve builtInClusterSearch=true (still 1 query, NOT 3!)
+                failModuleList.set(true);
+                Thread.sleep(250L);
+                RedisHitList second = searchSync(client, 5);
+                assertThat(second.size(), equalTo(1));
+                int totalReplica2 = replicaSearchCalls[0].get() + replicaSearchCalls[1].get() + replicaSearchCalls[2].get();
+                int totalMaster2 = masterSearchCalls[0].get() + masterSearchCalls[1].get() + masterSearchCalls[2].get();
+                assertThat("transient MODULE LIST failure must not regress to N^2 scatter", totalReplica2, equalTo(2));
+                assertThat(totalMaster2, equalTo(0));
+
+                // 3. Only replica 2 fails: requests starting on R2 must wrap to R0 (never spilling prematurely to master)
+                failModuleList.set(false);
+                failReplica2Only.set(true);
+                for (int q = 0; q < 6; q++) {
+                    assertThat(searchSync(client, 5).size(), equalTo(1));
+                }
+                int totalMasterAfterSingleReplicaFail = masterSearchCalls[0].get() + masterSearchCalls[1].get() + masterSearchCalls[2].get();
+                assertThat("single replica failure must wrap to healthy replicas first", totalMasterAfterSingleReplicaFail, equalTo(0));
+
+                // 4. All 3 replicas fail: REPLICA_PREFERRED must reserve a fallback attempt and distribute across ALL 3 masters
+                failReplica2Only.set(false);
+                failAllReplicas.set(true);
+                for (int q = 0; q < 6; q++) {
+                    assertThat(searchSync(client, 5).size(), equalTo(1));
+                }
+                for (int m = 0; m < numShards; m++) {
+                    assertThat(
+                        "master " + m + " must receive round-robin fallback traffic (no M0 hotspotting)",
+                        masterSearchCalls[m].get(),
+                        greaterThan(0)
+                    );
+                }
+
+                // 5. Atomic updateTopologySettings rejects cluster+sentinel together without corrupting existing state
+                expectThrows(
+                    IllegalArgumentException.class,
+                    () -> client.updateTopologySettings(
+                        "127.0.0.1",
+                        shards.get(0).master().port(),
+                        List.of(),
+                        true,
+                        TimeValue.timeValueSeconds(30),
+                        true,
+                        RedisReadFrom.MASTER,
+                        true,
+                        "",
+                        List.of(),
+                        List.of()
+                    )
+                );
+                // Switching atomically to static mode works immediately
+                client.updateTopologySettings(
+                    "127.0.0.1",
+                    shards.get(0).master().port(),
+                    List.of(),
+                    false,
+                    TimeValue.timeValueSeconds(30),
+                    true,
+                    RedisReadFrom.MASTER,
+                    false,
+                    "",
+                    List.of(),
+                    List.of()
+                );
+                RedisHitList staticHit = searchSync(client, 5);
+                assertThat(staticHit.ids()[0], equalTo(8000L));
+            }
+        } finally {
+            closeAll(servers);
+            terminate(executor);
+        }
     }
 
     private static RedisHitList searchSync(AsyncRedisKnnClient client, int k) throws Exception {

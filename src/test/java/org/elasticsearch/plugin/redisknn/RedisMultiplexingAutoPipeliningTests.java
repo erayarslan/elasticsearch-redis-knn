@@ -17,13 +17,18 @@
 package org.elasticsearch.plugin.redisknn;
 
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.common.settings.SecureString;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.test.ESTestCase;
 
 import java.io.IOException;
+import java.net.InetAddress;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -141,6 +146,9 @@ public class RedisMultiplexingAutoPipeliningTests extends ESTestCase {
                     if ("CLUSTER".equals(cmd)) {
                         clusterSlotsCount.incrementAndGet();
                         return MockRedisServer.encodeClusterSlotsReply(endpoints, false);
+                    }
+                    if ("MODULE".equals(cmd)) {
+                        return MockRedisServer.encodeModuleListReply("search", 21012L);
                     }
                     String idxName = new String(args.get(1), StandardCharsets.UTF_8);
                     long reqId = Long.parseLong(idxName.substring("q_".length()));
@@ -396,6 +404,280 @@ public class RedisMultiplexingAutoPipeliningTests extends ESTestCase {
             assertTrue(allDone.await(5, TimeUnit.SECONDS));
         } finally {
             releaseServer.countDown();
+            terminate(executor);
+        }
+    }
+
+    public void testHostnameDnsCoalescingHandlesManyShardsWithoutSaturation() throws Exception {
+        final int numShards = 6;
+        ExecutorService executor = Executors.newFixedThreadPool(4);
+        List<MockRedisServer> servers = new ArrayList<>(numShards);
+        List<String> nodeSpecs = new ArrayList<>(numShards);
+        try {
+            for (int i = 0; i < numShards; i++) {
+                final int shardIdx = i;
+                MockRedisServer server = new MockRedisServer(
+                    args -> MockRedisServer.encodeFtSearchReply("ext_id", new long[] { 100L + shardIdx }, new float[] { 0.1f + 0.01f * shardIdx })
+                );
+                servers.add(server);
+                // Non-IP hostname forces async DNS lookup path + singleflight coalescing across all 6 shards
+                nodeSpecs.add("localhost:" + server.port());
+            }
+            try (
+                AsyncRedisKnnClient client = new AsyncRedisKnnClient(
+                    executor,
+                    null,
+                    "localhost",
+                    servers.get(0).port(),
+                    nodeSpecs,
+                    null,
+                    null,
+                    TimeValue.timeValueSeconds(3),
+                    4,
+                    2,
+                    128,
+                    false,
+                    TimeValue.timeValueSeconds(30),
+                    false, // allowPartialResults=false -> every single shard must succeed with zero DNS saturation
+                    RedisReadFrom.MASTER,
+                    false,
+                    "",
+                    List.of(),
+                    List.of(),
+                    null,
+                    null
+                )
+            ) {
+                CountDownLatch latch = new CountDownLatch(1);
+                AtomicReference<RedisHitList> hitsRef = new AtomicReference<>();
+                AtomicReference<Exception> errRef = new AtomicReference<>();
+                client.searchKnn("idx", "emb", new float[] { 1.0f }, "ext_id", numShards, "*", DistanceMetric.COSINE, ActionListener.wrap(h -> {
+                    hitsRef.set(h);
+                    latch.countDown();
+                }, e -> {
+                    errRef.set(e);
+                    latch.countDown();
+                }));
+                assertTrue(latch.await(5, TimeUnit.SECONDS));
+                assertNull("hostname DNS coalescing must not throw PipelineSaturatedException: " + errRef.get(), errRef.get());
+                assertThat(hitsRef.get().size(), equalTo(numShards));
+            }
+        } finally {
+            closeAll(servers);
+            terminate(executor);
+        }
+    }
+
+    public void testShortDeadlineRetryDoesNotAbortCoQueuedHandshake() throws Exception {
+        ExecutorService executor = Executors.newFixedThreadPool(4);
+        try (
+            MockRedisServer server = new MockRedisServer((ctx, args) -> {
+                String cmd = new String(args.get(0), StandardCharsets.US_ASCII);
+                if ("AUTH".equals(cmd)) {
+                    try {
+                        Thread.sleep(120L);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                    ctx.authenticated = true;
+                    return MockRedisServer.simpleOk();
+                }
+                return MockRedisServer.encodeFtSearchReply("ext_id", new long[] { 777L }, new float[] { 0.1f });
+            });
+            SecureString pass = new SecureString("secret".toCharArray());
+            AsyncRedisKnnClient client = new AsyncRedisKnnClient(
+                executor,
+                null,
+                "127.0.0.1",
+                server.port(),
+                List.of(),
+                null,
+                pass,
+                TimeValue.timeValueMillis(40),
+                1,
+                1,
+                128,
+                false,
+                TimeValue.timeValueSeconds(30),
+                false,
+                RedisReadFrom.MASTER,
+                false,
+                "",
+                List.of(),
+                List.of(),
+                null,
+                null
+            )
+        ) {
+            // Request 1 starts TCP+AUTH with a tight 40ms timeout
+            CountDownLatch shortDone = new CountDownLatch(1);
+            AtomicReference<Exception> shortErr = new AtomicReference<>();
+            client.searchKnn("idx", "emb", new float[] { 1.0f }, "ext_id", 1, "*", DistanceMetric.COSINE, ActionListener.wrap(
+                h -> shortDone.countDown(),
+                e -> {
+                    shortErr.set(e);
+                    shortDone.countDown();
+                }
+            ));
+            // 10ms later, Request 2 joins the same in-progress handshake with a generous 2s budget
+            Thread.sleep(10L);
+            client.updateTimeout(TimeValue.timeValueSeconds(2));
+            CountDownLatch longDone = new CountDownLatch(1);
+            AtomicReference<RedisHitList> longHits = new AtomicReference<>();
+            AtomicReference<Exception> longErr = new AtomicReference<>();
+            client.searchKnn("idx", "emb", new float[] { 1.0f }, "ext_id", 1, "*", DistanceMetric.COSINE, ActionListener.wrap(
+                h -> {
+                    longHits.set(h);
+                    longDone.countDown();
+                },
+                e -> {
+                    longErr.set(e);
+                    longDone.countDown();
+                }
+            ));
+
+            assertTrue(shortDone.await(3, TimeUnit.SECONDS));
+            assertTrue(longDone.await(3, TimeUnit.SECONDS));
+            assertThat("tight-budget request must time out individually", shortErr.get(), instanceOf(TimeoutException.class));
+            assertNull("co-queued normal-budget request must succeed without handshake abort: " + longErr.get(), longErr.get());
+            assertThat(longHits.get().ids()[0], equalTo(777L));
+            assertThat("handshake must not have been torn down prematurely", server.acceptedConnections(), equalTo(1));
+        } finally {
+            terminate(executor);
+        }
+    }
+
+    public void testBoundedDnsWorkerCapPreventsCallbackStarvationAndPrunesExpiredQueuedLookups() throws Exception {
+        // Verify worker-pool DNS concurrency cap leaves callback threads free across all pool sizes
+        assertThat(RedisEventLoop.computeMaxConcurrentDnsHosts(1), equalTo(2));
+        assertThat(RedisEventLoop.computeMaxConcurrentDnsHosts(3), equalTo(2));
+        assertThat(RedisEventLoop.computeMaxConcurrentDnsHosts(16), equalTo(8));
+        assertThat(RedisEventLoop.computeMaxConcurrentDnsHosts(128), equalTo(32));
+
+        // 4 threads = 1 selector + 3 workers, maxConcurrentDnsHosts = 2 -> strictly 1 worker always free for callbacks!
+        ExecutorService executor = Executors.newFixedThreadPool(4);
+        CountDownLatch twoDnsBlocked = new CountDownLatch(2);
+        CountDownLatch releaseDns = new CountDownLatch(1);
+        AtomicInteger activeDns = new AtomicInteger();
+        AtomicInteger peakDns = new AtomicInteger();
+        Set<String> resolvedHosts = ConcurrentHashMap.newKeySet();
+
+        try (
+            MockRedisServer server = new MockRedisServer(
+                args -> MockRedisServer.encodeFtSearchReply("ext_id", new long[] { 888L }, new float[] { 0.1f })
+            );
+            RedisEventLoop loop = new RedisEventLoop(
+                executor,
+                null,
+                1,
+                16,
+                2,
+                host -> {
+                    int now = activeDns.incrementAndGet();
+                    peakDns.accumulateAndGet(now, Math::max);
+                    resolvedHosts.add(host);
+                    try {
+                        if ("host-a".equals(host) || "host-b".equals(host)) {
+                            twoDnsBlocked.countDown();
+                            releaseDns.await(5, TimeUnit.SECONDS);
+                        }
+                        return InetAddress.getLoopbackAddress();
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new IOException("interrupted", e);
+                    } finally {
+                        activeDns.decrementAndGet();
+                    }
+                },
+                role -> RedisEventLoop.AuthCredentials.NONE
+            )
+        ) {
+            ByteBuffer pingCmd = Resp2Codec.encodeFtSearchCommand("idx", "emb", new float[] { 1.0f }, "ext_id", 1, "*");
+            long longDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(4);
+            long shortDeadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(40);
+
+            CountDownLatch aDone = new CountDownLatch(1);
+            CountDownLatch bDone = new CountDownLatch(1);
+            CountDownLatch cDone = new CountDownLatch(1);
+            CountDownLatch dDone = new CountDownLatch(1);
+            AtomicReference<Exception> aErr = new AtomicReference<>();
+            AtomicReference<Exception> bErr = new AtomicReference<>();
+            AtomicReference<Exception> cErr = new AtomicReference<>();
+            AtomicReference<Exception> dErr = new AtomicReference<>();
+
+            // Fill both active DNS worker slots with host-a and host-b
+            loop.send(
+                new RedisEventLoop.PoolKey(new RedisEndpoint("host-a", server.port()), RedisEventLoop.ConnectionRole.DATA_MASTER),
+                pingCmd.duplicate(),
+                longDeadline,
+                ActionListener.wrap(r -> aDone.countDown(), e -> {
+                    aErr.set(e);
+                    aDone.countDown();
+                })
+            );
+            loop.send(
+                new RedisEventLoop.PoolKey(new RedisEndpoint("host-b", server.port()), RedisEventLoop.ConnectionRole.DATA_MASTER),
+                pingCmd.duplicate(),
+                longDeadline,
+                ActionListener.wrap(r -> bDone.countDown(), e -> {
+                    bErr.set(e);
+                    bDone.countDown();
+                })
+            );
+            assertTrue("both active DNS slots should be occupied", twoDnsBlocked.await(3, TimeUnit.SECONDS));
+
+            // Queue host-c (short 40ms deadline -> will expire while queued) and host-d (long deadline -> runs after release)
+            loop.send(
+                new RedisEventLoop.PoolKey(new RedisEndpoint("host-c", server.port()), RedisEventLoop.ConnectionRole.DATA_MASTER),
+                pingCmd.duplicate(),
+                shortDeadline,
+                ActionListener.wrap(r -> cDone.countDown(), e -> {
+                    cErr.set(e);
+                    cDone.countDown();
+                })
+            );
+            loop.send(
+                new RedisEventLoop.PoolKey(new RedisEndpoint("host-d", server.port()), RedisEventLoop.ConnectionRole.DATA_MASTER),
+                pingCmd.duplicate(),
+                longDeadline,
+                ActionListener.wrap(r -> dDone.countDown(), e -> {
+                    dErr.set(e);
+                    dDone.countDown();
+                })
+            );
+
+            // While DNS is completely stalled, an IP-literal healthy shard MUST still complete immediately on the reserved worker!
+            CountDownLatch healthyDone = new CountDownLatch(1);
+            AtomicReference<Exception> healthyErr = new AtomicReference<>();
+            loop.send(
+                new RedisEventLoop.PoolKey(new RedisEndpoint("127.0.0.1", server.port()), RedisEventLoop.ConnectionRole.DATA_MASTER),
+                pingCmd.duplicate(),
+                longDeadline,
+                ActionListener.wrap(r -> healthyDone.countDown(), e -> {
+                    healthyErr.set(e);
+                    healthyDone.countDown();
+                })
+            );
+            assertTrue("healthy IP shard must not be starved during DNS stall", healthyDone.await(2, TimeUnit.SECONDS));
+            assertNull(healthyErr.get());
+
+            // host-c must time out cleanly on the reserved worker while DNS is still stalled!
+            assertTrue("queued host-c must time out without waiting for stalled DNS", cDone.await(2, TimeUnit.SECONDS));
+            assertThat(cErr.get(), instanceOf(TimeoutException.class));
+
+            // Release DNS -> host-a, host-b, and queued host-d all succeed; expired host-c is pruned without invoking DNS!
+            releaseDns.countDown();
+            assertTrue(aDone.await(3, TimeUnit.SECONDS));
+            assertTrue(bDone.await(3, TimeUnit.SECONDS));
+            assertTrue(dDone.await(3, TimeUnit.SECONDS));
+            assertNull(aErr.get());
+            assertNull(bErr.get());
+            assertNull(dErr.get());
+            assertThat("active DNS concurrency must never exceed maxConcurrentDnsHosts=2", peakDns.get(), lessThanOrEqualTo(2));
+            assertFalse("expired queued host-c must be pruned before invoking DNS", resolvedHosts.contains("host-c"));
+            assertTrue("live queued host-d must drain and resolve", resolvedHosts.contains("host-d"));
+        } finally {
+            releaseDns.countDown();
             terminate(executor);
         }
     }

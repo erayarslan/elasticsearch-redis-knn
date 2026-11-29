@@ -27,6 +27,7 @@ import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.threadpool.ThreadPool;
 
+import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
@@ -101,28 +102,39 @@ public class RedisKnnService extends AbstractLifecycleComponent {
         this.threadContext = threadPool.getThreadContext();
 
         ClusterSettings clusterSettings = clusterService.getClusterSettings();
-        clusterSettings.addSettingsUpdateConsumer(RedisKnnSettings.REDIS_HOST, client::updateHost);
-        clusterSettings.addSettingsUpdateConsumer(RedisKnnSettings.REDIS_PORT, client::updatePort);
-        clusterSettings.addSettingsUpdateConsumer(RedisKnnSettings.REDIS_NODES, client::updateNodes);
         clusterSettings.addSettingsUpdateConsumer(RedisKnnSettings.REDIS_TIMEOUT, client::updateTimeout);
         clusterSettings.addSettingsUpdateConsumer(RedisKnnSettings.FALLBACK_ON_ERROR, fallbackOnError::set);
+        // Apply all endpoint and topology settings atomically in a single callback so multi-setting
+        // PUT /_cluster/settings updates never expose torn host:port, mode, or Sentinel master states.
         clusterSettings.addSettingsUpdateConsumer(
-            RedisKnnSettings.CLUSTER_TOPOLOGY_REFRESH_INTERVAL,
-            client::updateTopologyRefreshInterval
-        );
-        clusterSettings.addSettingsUpdateConsumer(RedisKnnSettings.CLUSTER_ALLOW_PARTIAL_RESULTS, client::updateAllowPartialResults);
-        clusterSettings.addSettingsUpdateConsumer(RedisKnnSettings.CLUSTER_READ_FROM, client::updateReadFrom);
-        clusterSettings.addSettingsUpdateConsumer(RedisKnnSettings.SENTINEL_MASTER, client::updateSentinelMaster);
-        clusterSettings.addSettingsUpdateConsumer(RedisKnnSettings.SENTINEL_MASTERS, client::updateSentinelMasters);
-        clusterSettings.addSettingsUpdateConsumer(RedisKnnSettings.SENTINEL_NODES, client::updateSentinelNodes);
-        // Register topology mode activation LAST so a single PUT /_cluster/settings enabling Cluster or
-        // Sentinel alongside its nodes/master applies the configuration before switching modes.
-        clusterSettings.addSettingsUpdateConsumer(
-            RedisKnnSettings.CLUSTER_ENABLED,
-            RedisKnnSettings.SENTINEL_ENABLED,
-            client::updateTopologyMode,
-            (cluster, sentinel) -> {
-                if (cluster && sentinel) {
+            updatedSettings -> client.updateTopologySettings(
+                RedisKnnSettings.REDIS_HOST.get(updatedSettings),
+                RedisKnnSettings.REDIS_PORT.get(updatedSettings),
+                RedisKnnSettings.REDIS_NODES.get(updatedSettings),
+                RedisKnnSettings.CLUSTER_ENABLED.get(updatedSettings),
+                RedisKnnSettings.CLUSTER_TOPOLOGY_REFRESH_INTERVAL.get(updatedSettings),
+                RedisKnnSettings.CLUSTER_ALLOW_PARTIAL_RESULTS.get(updatedSettings),
+                RedisKnnSettings.CLUSTER_READ_FROM.get(updatedSettings),
+                RedisKnnSettings.SENTINEL_ENABLED.get(updatedSettings),
+                RedisKnnSettings.SENTINEL_MASTER.get(updatedSettings),
+                RedisKnnSettings.SENTINEL_MASTERS.get(updatedSettings),
+                RedisKnnSettings.SENTINEL_NODES.get(updatedSettings)
+            ),
+            List.of(
+                RedisKnnSettings.REDIS_HOST,
+                RedisKnnSettings.REDIS_PORT,
+                RedisKnnSettings.REDIS_NODES,
+                RedisKnnSettings.CLUSTER_ENABLED,
+                RedisKnnSettings.CLUSTER_TOPOLOGY_REFRESH_INTERVAL,
+                RedisKnnSettings.CLUSTER_ALLOW_PARTIAL_RESULTS,
+                RedisKnnSettings.CLUSTER_READ_FROM,
+                RedisKnnSettings.SENTINEL_ENABLED,
+                RedisKnnSettings.SENTINEL_MASTER,
+                RedisKnnSettings.SENTINEL_MASTERS,
+                RedisKnnSettings.SENTINEL_NODES
+            ),
+            updatedSettings -> {
+                if (RedisKnnSettings.CLUSTER_ENABLED.get(updatedSettings) && RedisKnnSettings.SENTINEL_ENABLED.get(updatedSettings)) {
                     throw new IllegalArgumentException("redis_knn.cluster.enabled and redis_knn.sentinel.enabled cannot both be true");
                 }
             }

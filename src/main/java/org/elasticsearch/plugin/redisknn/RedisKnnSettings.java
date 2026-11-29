@@ -137,11 +137,13 @@ public final class RedisKnnSettings {
 
     /**
      * When {@code true}, discovers all shards (masters + replicas) of a Redis Cluster
-     * via {@code CLUSTER SLOTS} and coordinates parallel {@code FT.SEARCH} scatter-gather
-     * across every shard inside {@code redis_knn} (with global top-k merge in {@link HitGatherer}).
-     * For Redis 8+ deployments where RediSearch enforces built-in cluster coordination under
-     * {@code cluster-enabled yes}, prefer independent standalone Redis shards configured via
-     * {@link #REDIS_NODES} with {@code redis_knn.cluster.enabled: false}.
+     * via {@code CLUSTER SLOTS}. Legacy RediSearch 2.x clusters execute parallel plugin-side
+     * scatter-gather across every shard; Redis 8+ clusters with built-in cluster search
+     * ({@code search} module {@code >= 80000}) are auto-detected via {@code MODULE LIST} and
+     * queried round-robin with automatic failover to prevent {@code N^2} query amplification.
+     * For maximum throughput with full plugin-side scatter-gather on Redis 8+, run independent
+     * standalone shards ({@code cluster-enabled no}) via {@link #REDIS_NODES} or Sentinel
+     * auto-discovery ({@link #SENTINEL_ENABLED}).
      */
     public static final Setting<Boolean> CLUSTER_ENABLED = Setting.boolSetting(
         "redis_knn.cluster.enabled",
@@ -188,9 +190,11 @@ public final class RedisKnnSettings {
     );
 
     /**
-     * When {@code true}, resolves Redis master(s) and healthy replicas via Redis Sentinel
-     * ({@code SENTINEL GET-MASTER-ADDR-BY-NAME} / {@code SENTINEL REPLICAS}). Mutually exclusive
-     * with {@link #CLUSTER_ENABLED}.
+     * When {@code true}, resolves Redis master(s) and healthy replicas via Redis Sentinel.
+     * When both {@link #SENTINEL_MASTER} and {@link #SENTINEL_MASTERS} are empty, auto-discovers
+     * all monitored shard masters via {@code SENTINEL MASTERS} (and healthy replicas via
+     * {@code SENTINEL REPLICAS}) for zero-config plugin-side scatter-gather across standalone
+     * HA Redis shards. Mutually exclusive with {@link #CLUSTER_ENABLED}.
      */
     public static final Setting<Boolean> SENTINEL_ENABLED = Setting.boolSetting(
         "redis_knn.sentinel.enabled",
