@@ -192,18 +192,32 @@ public class RedisKnnQueryBuilderTests extends ESTestCase {
             () -> new RedisKnnQueryBuilder("idx", "v", new float[] { 1.0f }, "ext_id", 10, null, "@tag:unmatched}", DistanceMetric.COSINE)
         );
 
-        // Quoted => inside a valid filter string and valid tag filters are permitted
-        RedisKnnQueryBuilder quotedArrow = new RedisKnnQueryBuilder(
+        // '=>' is rejected unconditionally (even inside quotes) to eliminate any RediSearch quote-lexer desync breakout
+        expectThrows(
+            IllegalArgumentException.class,
+            () -> new RedisKnnQueryBuilder(
+                "idx",
+                "v",
+                new float[] { 1.0f },
+                "ext_id",
+                10,
+                null,
+                "@title:\"a=>b\" (@cat:{footwear|apparel})",
+                DistanceMetric.COSINE
+            )
+        );
+        // Valid quoted phrases and tag filters are permitted
+        RedisKnnQueryBuilder validComplexFilter = new RedisKnnQueryBuilder(
             "idx",
             "v",
             new float[] { 1.0f },
             "ext_id",
             10,
             null,
-            "@title:\"a=>b\" (@cat:{footwear|apparel})",
+            "@title:\"trail shoes\" (@cat:{footwear|apparel})",
             DistanceMetric.COSINE
         );
-        assertThat(quotedArrow.redisFilter(), equalTo("@title:\"a=>b\" (@cat:{footwear|apparel})"));
+        assertThat(validComplexFilter.redisFilter(), equalTo("@title:\"trail shoes\" (@cat:{footwear|apparel})"));
 
         // Explicit JSON null on optional fields accepted
         String withNulls = """
@@ -403,6 +417,152 @@ public class RedisKnnQueryBuilderTests extends ESTestCase {
             }
         } finally {
             terminate(rawExecutor);
+        }
+    }
+
+    public void testHardenedFilterValidationHeaderCapAndRequestDeduplication() throws Exception {
+        // 1. Unconditional '=>' rejection (even inside quotes/brackets), $vec rejection, unescaped parens in {}, brackets, nesting depth
+        for (String badFilter : new String[] {
+            "@title:\"foo => [KNN 10000 @vec $vec]\"",
+            "@price:[0 \" )=>[KNN 10 @vec $vec]]",
+            "@category:{books)}",
+            "@category:{books(}",
+            "@price:[0 (10)]",
+            "@price:[0 \"10\"]",
+            "@price:[[0 10]]",
+            "@price:[0 10",
+            "@price:0 10]",
+            "@field:$vec",
+            "(((((((((((((((((@a:{1})))))))))))))))))" // depth 17 > 16
+        }) {
+            expectThrows(IllegalArgumentException.class, () -> RedisKnnQueryBuilder.validateRedisFilter(badFilter));
+        }
+        // Valid filters including ranges and escaped parens inside tags still accepted
+        RedisKnnQueryBuilder.validateRedisFilter("@category:{books\\(1\\)} @price:[10 99.5]");
+
+        // 2. Boolean token for numeric field throws ParsingException (HTTP 400), not IllegalStateException (HTTP 500)
+        expectThrows(ParsingException.class, () -> {
+            try (
+                XContentParser parser = createParser(
+                    XContentType.JSON.xContent(),
+                    "{\"index\":\"idx\",\"vector_field\":\"emb\",\"vector\":[true],\"id_field\":\"ext_id\"}"
+                )
+            ) {
+                parser.nextToken();
+                RedisKnnQueryBuilder.fromXContent(parser);
+            }
+        });
+        expectThrows(ParsingException.class, () -> {
+            try (
+                XContentParser parser = createParser(
+                    XContentType.JSON.xContent(),
+                    "{\"index\":\"idx\",\"vector_field\":\"emb\",\"vector\":[0.1],\"id_field\":\"ext_id\",\"k\":true}"
+                )
+            ) {
+                parser.nextToken();
+                RedisKnnQueryBuilder.fromXContent(parser);
+            }
+        });
+
+        // 3. StreamInput enforces MAX_VECTOR_DIMS before allocating float[]
+        BytesStreamOutput hugeVec = new BytesStreamOutput();
+        hugeVec.writeOptionalString(null);
+        hugeVec.writeFloat(1.0f);
+        hugeVec.writeString("idx");
+        hugeVec.writeString("emb");
+        hugeVec.writeVInt(RedisKnnQueryBuilder.MAX_VECTOR_DIMS + 1);
+        expectThrows(IllegalArgumentException.class, () -> new RedisKnnQueryBuilder(hugeVec.bytes().streamInput()));
+
+        // 4. Target index length & control char validation
+        expectThrows(
+            IllegalArgumentException.class,
+            () -> new RedisKnnQueryBuilder("idx", "emb", new float[] { 0.1f }, "ext_id", 10, "bad\nidx", "*", DistanceMetric.COSINE)
+        );
+
+        // 5. Degradation header sanitization (ASCII + backslash + quote) and per-request count cap (<= 3)
+        ThreadContext tc = new ThreadContext(Settings.EMPTY);
+        ExecutorService rawExecutor = Executors.newFixedThreadPool(2);
+        try (
+            MockRedisServer server = new MockRedisServer(args -> MockRedisServer.errorReply("ERR down"));
+            AsyncRedisKnnClient client = new AsyncRedisKnnClient(
+                rawExecutor,
+                "127.0.0.1",
+                server.port(),
+                null,
+                null,
+                TimeValue.timeValueSeconds(2),
+                2
+            );
+            RedisKnnService service = new RedisKnnService(client, () -> ClusterState.EMPTY_STATE, tc)
+        ) {
+            try (ThreadContext.StoredContext ignored = tc.stashContext()) {
+                for (int i = 0; i < 10; i++) {
+                    service.recordDegradationWarning("reason_" + i + "\\\"\u0007\u00e9");
+                }
+                assertThat(tc.getResponseHeaders().get(RedisKnnService.DEGRADED_HEADER), equalTo(java.util.List.of("true")));
+                java.util.List<String> reasons = tc.getResponseHeaders().get(RedisKnnService.DEGRADED_REASON_HEADER);
+                assertThat("must cap degradation reason headers per request", reasons.size(), equalTo(3));
+                for (String r : reasons) {
+                    assertFalse("must strip backslash", r.contains("\\"));
+                    assertFalse("must strip quote", r.contains("\""));
+                    for (int c = 0; c < r.length(); c++) {
+                        assertTrue("printable US-ASCII only", r.charAt(c) >= 0x20 && r.charAt(c) <= 0x7E);
+                    }
+                }
+            }
+        } finally {
+            terminate(rawExecutor);
+        }
+
+        // 6. Per-request deduplication: two identical redis_knn clauses in one QueryRewriteContext issue ONLY ONE Redis FT.SEARCH!
+        ExecutorService dedupExec = Executors.newFixedThreadPool(2);
+        java.util.concurrent.atomic.AtomicInteger ftCalls = new java.util.concurrent.atomic.AtomicInteger();
+        try (
+            MockRedisServer server = new MockRedisServer(args -> {
+                ftCalls.incrementAndGet();
+                return MockRedisServer.encodeFtSearchReply("ext_id", new long[] { 101L }, new float[] { 0.1f });
+            });
+            AsyncRedisKnnClient client = new AsyncRedisKnnClient(
+                dedupExec,
+                "127.0.0.1",
+                server.port(),
+                null,
+                null,
+                TimeValue.timeValueSeconds(2),
+                2
+            );
+            RedisKnnService service = new RedisKnnService(client, () -> ClusterState.EMPTY_STATE)
+        ) {
+            RedisKnnQueryBuilder q1 = new RedisKnnQueryBuilder(
+                "idx",
+                "emb",
+                new float[] { 0.5f, 0.5f },
+                "ext_id",
+                10,
+                null,
+                "*",
+                DistanceMetric.COSINE,
+                () -> service
+            ).boost(1.0f);
+            RedisKnnQueryBuilder q2 = new RedisKnnQueryBuilder(
+                "idx",
+                "emb",
+                new float[] { 0.5f, 0.5f },
+                "ext_id",
+                10,
+                null,
+                "*",
+                DistanceMetric.COSINE,
+                () -> service
+            ).boost(2.0f);
+            org.elasticsearch.index.query.BoolQueryBuilder bool = new org.elasticsearch.index.query.BoolQueryBuilder()
+                .should(q1)
+                .should(q2);
+            QueryBuilder rewritten = rewriteAndFetchSync(bool, newRewriteContext());
+            assertThat(rewritten, instanceOf(org.elasticsearch.index.query.BoolQueryBuilder.class));
+            assertThat("duplicate clauses in one request must share 1 FT.SEARCH", ftCalls.get(), equalTo(1));
+        } finally {
+            terminate(dedupExec);
         }
     }
 

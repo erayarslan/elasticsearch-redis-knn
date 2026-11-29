@@ -50,9 +50,29 @@ public final class RedisSliceQuery extends Query {
     }
 
     public RedisSliceQuery(String idField, long[] ids, float[] scores, int start, int end, float boost) {
+        this(idField, ids, scores, start, end, boost, true);
+    }
+
+    /**
+     * Zero-copy internal factory for pre-validated, unshared immutable slices produced by
+     * {@link RedisScoreQueryBuilder}.
+     */
+    static RedisSliceQuery createTrusted(String idField, long[] ids, float[] scores, int start, int end, float boost) {
+        return new RedisSliceQuery(idField, ids, scores, start, end, boost, false);
+    }
+
+    private RedisSliceQuery(
+        String idField,
+        long[] ids,
+        float[] scores,
+        int start,
+        int end,
+        float boost,
+        boolean defensiveCopyAndValidate
+    ) {
         this.idField = Objects.requireNonNull(idField, "idField must not be null");
-        this.ids = Objects.requireNonNull(ids, "ids must not be null");
-        this.scores = Objects.requireNonNull(scores, "scores must not be null");
+        Objects.requireNonNull(ids, "ids must not be null");
+        Objects.requireNonNull(scores, "scores must not be null");
         if (ids.length != scores.length) {
             throw new IllegalArgumentException("ids and scores length mismatch: " + ids.length + " vs " + scores.length);
         }
@@ -61,6 +81,26 @@ public final class RedisSliceQuery extends Query {
         }
         if (Float.isFinite(boost) == false || boost < 0.0f) {
             throw new IllegalArgumentException("boost must be finite and non-negative, got [" + boost + "]");
+        }
+        if (defensiveCopyAndValidate) {
+            long[] clonedIds = ids.clone();
+            float[] clonedScores = scores.clone();
+            for (int i = start; i < end; i++) {
+                if (clonedIds[i] < 0L) {
+                    throw new IllegalArgumentException("ids must be non-negative, got [" + clonedIds[i] + "] at index [" + i + "]");
+                }
+                if (i > start && clonedIds[i] <= clonedIds[i - 1]) {
+                    throw new IllegalArgumentException("slice ids must be strictly ascending at index [" + i + "]");
+                }
+                if (Float.isFinite(clonedScores[i]) == false || clonedScores[i] < 0.0f) {
+                    throw new IllegalArgumentException("scores must be finite and non-negative, got [" + clonedScores[i] + "]");
+                }
+            }
+            this.ids = clonedIds;
+            this.scores = clonedScores;
+        } else {
+            this.ids = ids;
+            this.scores = scores;
         }
         this.start = start;
         this.end = end;
@@ -84,11 +124,11 @@ public final class RedisSliceQuery extends Query {
     }
 
     public long[] ids() {
-        return ids;
+        return ids.clone();
     }
 
     public float[] scores() {
-        return scores;
+        return scores.clone();
     }
 
     public float boost() {
@@ -128,10 +168,16 @@ public final class RedisSliceQuery extends Query {
                     return null;
                 }
 
-                SegmentMatchCollector collector = new SegmentMatchCollector(ids, scores, start, end, effectiveBoost);
+                final boolean needsScores = scoreMode.needsScores();
+                SegmentMatchCollector collector = new SegmentMatchCollector(ids, scores, start, end, effectiveBoost, needsScores);
                 values.intersect(collector);
                 if (collector.matchCount == 0) {
                     return null;
+                }
+
+                if (needsScores == false) {
+                    int count = sortAndDeduplicateDocsOnly(collector.matchDocs, collector.matchCount);
+                    return new DefaultScorerSupplier(new RedisSliceNoScoreScorer(collector.matchDocs, count));
                 }
 
                 int count = sortAndDeduplicateDocMatches(collector.matchDocs, collector.matchScores, collector.matchCount);
@@ -171,6 +217,23 @@ public final class RedisSliceQuery extends Query {
         }
         int insertionPoint = -(pos + 1);
         return insertionPoint < end && ids[insertionPoint] <= max;
+    }
+
+    private static int sortAndDeduplicateDocsOnly(int[] docs, int count) {
+        if (count <= 1) {
+            return count;
+        }
+        Arrays.sort(docs, 0, count);
+        int out = 0;
+        int currentDoc = docs[0];
+        for (int i = 1; i < count; i++) {
+            if (docs[i] != currentDoc) {
+                docs[out++] = currentDoc;
+                currentDoc = docs[i];
+            }
+        }
+        docs[out++] = currentDoc;
+        return out;
     }
 
     private static int sortAndDeduplicateDocMatches(int[] docs, float[] scores, int count) {
@@ -355,20 +418,22 @@ public final class RedisSliceQuery extends Query {
         private final int start;
         private final int end;
         private final float effectiveBoost;
+        private final boolean needsScores;
 
         int[] matchDocs;
         float[] matchScores;
         int matchCount;
 
-        SegmentMatchCollector(long[] targetIds, float[] targetScores, int start, int end, float effectiveBoost) {
+        SegmentMatchCollector(long[] targetIds, float[] targetScores, int start, int end, float effectiveBoost, boolean needsScores) {
             this.targetIds = targetIds;
             this.targetScores = targetScores;
             this.start = start;
             this.end = end;
             this.effectiveBoost = effectiveBoost;
+            this.needsScores = needsScores;
             int initialCapacity = Math.min(Math.max(8, end - start), 256);
             this.matchDocs = new int[initialCapacity];
-            this.matchScores = new float[initialCapacity];
+            this.matchScores = needsScores ? new float[initialCapacity] : null;
         }
 
         @Override
@@ -381,13 +446,16 @@ public final class RedisSliceQuery extends Query {
             long val = LongPoint.decodeDimension(packedValue, 0);
             int idx = Arrays.binarySearch(targetIds, start, end, val);
             if (idx >= 0) {
-                float score = sanitizeMultipliedScore(targetScores[idx], effectiveBoost);
                 if (matchCount == matchDocs.length) {
                     matchDocs = ArrayUtil.grow(matchDocs);
-                    matchScores = ArrayUtil.grow(matchScores);
+                    if (needsScores) {
+                        matchScores = ArrayUtil.grow(matchScores);
+                    }
                 }
                 matchDocs[matchCount] = docID;
-                matchScores[matchCount] = score;
+                if (needsScores) {
+                    matchScores[matchCount] = sanitizeMultipliedScore(targetScores[idx], effectiveBoost);
+                }
                 matchCount++;
             }
         }
@@ -399,6 +467,77 @@ public final class RedisSliceQuery extends Query {
             return hasTargetInRange(targetIds, start, end, min, max)
                 ? PointValues.Relation.CELL_CROSSES_QUERY
                 : PointValues.Relation.CELL_OUTSIDE_QUERY;
+        }
+    }
+
+    /**
+     * Zero-score-allocation scorer used when {@link ScoreMode#needsScores()} is {@code false}
+     * (e.g. {@code bool.filter}, {@code post_filter}, or count-only queries).
+     */
+    private static final class RedisSliceNoScoreScorer extends Scorer {
+
+        private final int[] matchDocs;
+        private final int count;
+        private int index = -1;
+
+        private final DocIdSetIterator iterator = new DocIdSetIterator() {
+            @Override
+            public int docID() {
+                if (index < 0) {
+                    return -1;
+                }
+                if (index >= count) {
+                    return NO_MORE_DOCS;
+                }
+                return matchDocs[index];
+            }
+
+            @Override
+            public int nextDoc() {
+                index++;
+                return index < count ? matchDocs[index] : NO_MORE_DOCS;
+            }
+
+            @Override
+            public int advance(int target) {
+                if (index >= count) {
+                    return NO_MORE_DOCS;
+                }
+                int lo = Math.max(index + 1, 0);
+                int pos = Arrays.binarySearch(matchDocs, lo, count, target);
+                index = pos >= 0 ? pos : -(pos + 1);
+                return index < count ? matchDocs[index] : NO_MORE_DOCS;
+            }
+
+            @Override
+            public long cost() {
+                return count;
+            }
+        };
+
+        RedisSliceNoScoreScorer(int[] matchDocs, int count) {
+            this.matchDocs = matchDocs;
+            this.count = count;
+        }
+
+        @Override
+        public int docID() {
+            return iterator.docID();
+        }
+
+        @Override
+        public DocIdSetIterator iterator() {
+            return iterator;
+        }
+
+        @Override
+        public float score() {
+            return 0.0f;
+        }
+
+        @Override
+        public float getMaxScore(int upTo) {
+            return 0.0f;
         }
     }
 
@@ -488,6 +627,9 @@ public final class RedisSliceQuery extends Query {
                 return DocIdSetIterator.NO_MORE_DOCS;
             }
             int blockEndIdx = Math.min(count - 1, ((shallowIndex >>> BLOCK_SHIFT) + 1) * BLOCK_SIZE - 1);
+            if (blockEndIdx == count - 1) {
+                return DocIdSetIterator.NO_MORE_DOCS;
+            }
             return Math.max(target, matchDocs[blockEndIdx]);
         }
 

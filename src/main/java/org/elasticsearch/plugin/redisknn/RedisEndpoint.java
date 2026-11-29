@@ -25,8 +25,10 @@ public record RedisEndpoint(String host, int port) {
         }
         for (int i = 0; i < host.length(); i++) {
             char c = host.charAt(i);
-            if (c <= 0x20 || c == 0x7f) {
-                throw new IllegalArgumentException("Redis endpoint host must not contain whitespace or control characters");
+            if (c <= 0x20 || c == 0x7f || c == '[' || c == ']') {
+                throw new IllegalArgumentException(
+                    "Redis endpoint host must not contain whitespace, control characters, or brackets (use bare IPv6 host without [])"
+                );
             }
         }
         if (port < 1 || port > 65535) {

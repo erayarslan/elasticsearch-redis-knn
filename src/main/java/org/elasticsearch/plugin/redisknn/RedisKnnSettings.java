@@ -26,6 +26,8 @@ import java.util.List;
  */
 public final class RedisKnnSettings {
 
+    public static final int MAX_CONFIGURED_NODES = 256;
+
     public static final Setting<String> REDIS_HOST = new Setting<>("redis_knn.host", "127.0.0.1", value -> {
         if (value == null || value.isBlank()) {
             throw new IllegalArgumentException("redis_knn.host must not be blank");
@@ -33,8 +35,10 @@ public final class RedisKnnSettings {
         String trimmed = value.trim();
         for (int i = 0; i < trimmed.length(); i++) {
             char c = trimmed.charAt(i);
-            if (c <= 0x20 || c == 0x7f) {
-                throw new IllegalArgumentException("redis_knn.host must not contain whitespace or control characters");
+            if (c <= 0x20 || c == 0x7f || c == '[' || c == ']') {
+                throw new IllegalArgumentException(
+                    "redis_knn.host must not contain whitespace, control characters, or brackets (use bare IPv6 host without [])"
+                );
             }
         }
         return trimmed;
@@ -57,6 +61,10 @@ public final class RedisKnnSettings {
     public static final Setting<List<String>> REDIS_NODES = Setting.listSetting("redis_knn.nodes", Collections.emptyList(), spec -> {
         RedisEndpoint.parse(spec);
         return spec.trim();
+    }, list -> {
+        if (list.size() > MAX_CONFIGURED_NODES) {
+            throw new IllegalArgumentException("redis_knn.nodes exceeds maximum size [" + MAX_CONFIGURED_NODES + "]");
+        }
     }, Property.NodeScope, Property.Dynamic);
 
     public static final Setting<SecureString> REDIS_USERNAME = SecureSetting.secureString("redis_knn.username", null);
@@ -75,8 +83,9 @@ public final class RedisKnnSettings {
     /**
      * When {@code true} (default), Redis connection, timeout, or protocol errors do not fail the
      * Elasticsearch search request; instead {@code redis_knn} degrades to {@code match_none} so
-     * native lexical search executes normally, and a {@code phase_failures} entry
-     * ({@code phase: "redis_knn"}) is attached to the successful {@code SearchResponse}.
+     * native lexical search executes normally, and RFC 7234 {@code Warning} plus
+     * {@code X-Redis-Knn-Degraded: true} / {@code X-Redis-Knn-Degraded-Reason} HTTP response headers
+     * are attached to the {@code 200 OK} response.
      * When {@code false}, Redis errors fail the search request unless overridden per query.
      */
     public static final Setting<Boolean> FALLBACK_ON_ERROR = Setting.boolSetting(
@@ -121,8 +130,9 @@ public final class RedisKnnSettings {
 
     /**
      * When {@code true}, discovers all shards (masters + replicas) of an open-source Redis Cluster
-     * via {@code CLUSTER SLOTS} and scatters {@code FT.SEARCH} across every shard in parallel,
-     * gathering the global top-k results in the plugin.
+     * via {@code CLUSTER SLOTS} and executes {@code FT.SEARCH} using {@link #CLUSTER_SEARCH_MODE}
+     * ({@code coordinator} single round-robin query for Redis 8+ Cluster, or {@code scatter} parallel
+     * scatter-gather across all shards for legacy RediSearch 2.x).
      */
     public static final Setting<Boolean> CLUSTER_ENABLED = Setting.boolSetting(
         "redis_knn.cluster.enabled",
@@ -197,45 +207,60 @@ public final class RedisKnnSettings {
     /**
      * Single monitored master name for Redis Sentinel (e.g. {@code mymaster}).
      */
-    public static final Setting<String> SENTINEL_MASTER = Setting.simpleString(
-        "redis_knn.sentinel.master",
-        "",
-        Property.NodeScope,
-        Property.Dynamic
-    );
+    public static final Setting<String> SENTINEL_MASTER = new Setting<>("redis_knn.sentinel.master", "", value -> {
+        if (value == null) {
+            return "";
+        }
+        String trimmed = value.trim();
+        if (trimmed.isEmpty() == false) {
+            validateSentinelMasterName("redis_knn.sentinel.master", trimmed);
+        }
+        return trimmed;
+    }, Property.NodeScope, Property.Dynamic);
 
     /**
      * Optional list of Sentinel-monitored master names when scattering across multiple independent
      * Sentinel-managed Redis shards. Overrides {@link #SENTINEL_MASTER} if non-empty.
      */
-    public static final Setting<List<String>> SENTINEL_MASTERS = Setting.listSetting(
-        "redis_knn.sentinel.masters",
-        Collections.emptyList(),
-        name -> {
-            String trimmed = name.trim();
-            if (trimmed.isEmpty()) {
-                throw new IllegalArgumentException("redis_knn.sentinel.masters entries must not be blank");
-            }
-            return trimmed;
-        },
-        Property.NodeScope,
-        Property.Dynamic
-    );
+    public static final Setting<List<String>> SENTINEL_MASTERS = Setting.listSetting("redis_knn.sentinel.masters", Collections.emptyList(), name -> {
+        String trimmed = name.trim();
+        if (trimmed.isEmpty()) {
+            throw new IllegalArgumentException("redis_knn.sentinel.masters entries must not be blank");
+        }
+        validateSentinelMasterName("redis_knn.sentinel.masters", trimmed);
+        return trimmed;
+    }, list -> {
+        if (list.size() > MAX_CONFIGURED_NODES) {
+            throw new IllegalArgumentException("redis_knn.sentinel.masters exceeds maximum size [" + MAX_CONFIGURED_NODES + "]");
+        }
+    }, Property.NodeScope, Property.Dynamic);
 
     /**
      * List of Redis Sentinel {@code host:port} endpoints (e.g. {@code ["10.0.0.1:26379", "10.0.0.2:26379"]}).
      * If empty, falls back to {@link #REDIS_NODES} or {@link #REDIS_HOST}:{@link #REDIS_PORT}.
      */
-    public static final Setting<List<String>> SENTINEL_NODES = Setting.listSetting(
-        "redis_knn.sentinel.nodes",
-        Collections.emptyList(),
-        spec -> {
-            RedisEndpoint.parse(spec);
-            return spec.trim();
-        },
-        Property.NodeScope,
-        Property.Dynamic
-    );
+    public static final Setting<List<String>> SENTINEL_NODES = Setting.listSetting("redis_knn.sentinel.nodes", Collections.emptyList(), spec -> {
+        RedisEndpoint.parse(spec);
+        return spec.trim();
+    }, list -> {
+        if (list.size() > MAX_CONFIGURED_NODES) {
+            throw new IllegalArgumentException("redis_knn.sentinel.nodes exceeds maximum size [" + MAX_CONFIGURED_NODES + "]");
+        }
+    }, Property.NodeScope, Property.Dynamic);
+
+    private static void validateSentinelMasterName(String settingName, String name) {
+        if (name.length() > RedisKnnQueryBuilder.MAX_IDENTIFIER_LENGTH) {
+            throw new IllegalArgumentException(
+                settingName + " exceeds max length [" + RedisKnnQueryBuilder.MAX_IDENTIFIER_LENGTH + "]"
+            );
+        }
+        for (int i = 0; i < name.length(); i++) {
+            char c = name.charAt(i);
+            if (c <= 0x20 || c == 0x7f) {
+                throw new IllegalArgumentException(settingName + " must not contain whitespace or control characters");
+            }
+        }
+    }
 
     /**
      * Optional ACL username for authenticating to Sentinel nodes (stored in the Elasticsearch keystore).

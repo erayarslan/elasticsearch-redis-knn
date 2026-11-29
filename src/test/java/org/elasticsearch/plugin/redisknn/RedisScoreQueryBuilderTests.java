@@ -264,6 +264,41 @@ public class RedisScoreQueryBuilderTests extends ESTestCase {
             assertNull(parsed.indexUuid());
             assertNull(parsed.queryName());
         }
+
+        // Boolean inside numeric array throws ParsingException, not IllegalStateException
+        expectThrows(org.elasticsearch.common.ParsingException.class, () -> {
+            try (
+                XContentParser parser = createParser(
+                    XContentType.JSON.xContent(),
+                    "{\"id_field\":\"ext_id\",\"ids\":[true],\"scores\":[1.0]}"
+                )
+            ) {
+                parser.nextToken();
+                RedisScoreQueryBuilder.fromXContent(parser);
+            }
+        });
+
+        // Disallowed chars in id_field or oversized index_uuid rejected
+        expectThrows(
+            IllegalArgumentException.class,
+            () -> new RedisScoreQueryBuilder("bad field", null, null, new long[] { 1L }, new float[] { 0.5f })
+        );
+        expectThrows(
+            IllegalArgumentException.class,
+            () -> new RedisScoreQueryBuilder("ext_id", "a".repeat(300), null, new long[] { 1L }, new float[] { 0.5f })
+        );
+
+        // Defensive array cloning prevents post-construction mutation from corrupting builder invariants
+        long[] mutableIds = new long[] { 10L, 20L };
+        float[] mutableScores = new float[] { 0.4f, 0.8f };
+        RedisScoreQueryBuilder immutable = new RedisScoreQueryBuilder("ext_id", null, null, mutableIds, mutableScores);
+        mutableIds[0] = 999L;
+        mutableScores[0] = -1.0f;
+        assertArrayEquals(new long[] { 10L, 20L }, immutable.ids());
+        assertArrayEquals(new float[] { 0.4f, 0.8f }, immutable.scores(), 1e-6f);
+        long[] leaked = immutable.ids();
+        leaked[0] = 777L;
+        assertArrayEquals(new long[] { 10L, 20L }, immutable.ids());
     }
 
     public void testDoToQueryFieldTypeValidationAliasResolutionAndReshardFallback() throws Exception {

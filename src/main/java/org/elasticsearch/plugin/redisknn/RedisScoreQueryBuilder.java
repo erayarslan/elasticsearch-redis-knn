@@ -64,14 +64,18 @@ public final class RedisScoreQueryBuilder extends AbstractQueryBuilder<RedisScor
     private final float[] scores;
 
     public RedisScoreQueryBuilder(String idField, @Nullable String indexUuid, @Nullable int[] shardOffsets, long[] ids, float[] scores) {
-        if (idField == null || idField.isBlank()) {
-            throw new IllegalArgumentException("[" + NAME + "] requires a non-blank [id_field]");
-        }
-        if (idField.length() > RedisKnnQueryBuilder.MAX_IDENTIFIER_LENGTH) {
-            throw new IllegalArgumentException(
-                "[" + NAME + "] [id_field] exceeds max length [" + RedisKnnQueryBuilder.MAX_IDENTIFIER_LENGTH + "]"
-            );
-        }
+        this(idField, indexUuid, shardOffsets, ids, scores, true);
+    }
+
+    private RedisScoreQueryBuilder(
+        String idField,
+        @Nullable String indexUuid,
+        @Nullable int[] shardOffsets,
+        long[] ids,
+        float[] scores,
+        boolean defensiveCopy
+    ) {
+        RedisKnnQueryBuilder.validateIdentifier("id_field", idField);
         Objects.requireNonNull(ids, "ids must not be null");
         Objects.requireNonNull(scores, "scores must not be null");
         if (ids.length != scores.length) {
@@ -83,40 +87,50 @@ public final class RedisScoreQueryBuilder extends AbstractQueryBuilder<RedisScor
             throw new IllegalArgumentException("[" + NAME + "] hit count [" + ids.length + "] exceeds maximum [" + MAX_TOTAL_HITS + "]");
         }
         String normalizedIndexUuid = (indexUuid != null && indexUuid.isBlank()) ? null : indexUuid;
-        if (shardOffsets != null) {
+        if (normalizedIndexUuid != null) {
+            RedisKnnQueryBuilder.validateOptionalBoundedString("index_uuid", normalizedIndexUuid);
+        }
+        int[] storedOffsets = (defensiveCopy && shardOffsets != null) ? shardOffsets.clone() : shardOffsets;
+        long[] storedIds = defensiveCopy ? ids.clone() : ids;
+        float[] storedScores = defensiveCopy ? scores.clone() : scores;
+        if (storedOffsets != null) {
             if (normalizedIndexUuid == null) {
                 throw new IllegalArgumentException("[" + NAME + "] requires non-blank [index_uuid] when [shard_offsets] is present");
             }
-            validateShardOffsets(shardOffsets, ids.length);
-            for (int s = 0; s < shardOffsets.length - 1; s++) {
-                validateSortedSlice(ids, scores, shardOffsets[s], shardOffsets[s + 1]);
+            validateShardOffsets(storedOffsets, storedIds.length);
+            for (int s = 0; s < storedOffsets.length - 1; s++) {
+                validateSortedSlice(storedIds, storedScores, storedOffsets[s], storedOffsets[s + 1]);
             }
         } else {
-            validateSortedSlice(ids, scores, 0, ids.length);
+            validateSortedSlice(storedIds, storedScores, 0, storedIds.length);
         }
         this.idField = idField;
         this.indexUuid = normalizedIndexUuid;
-        this.shardOffsets = shardOffsets;
-        this.ids = ids;
-        this.scores = scores;
+        this.shardOffsets = storedOffsets;
+        this.ids = storedIds;
+        this.scores = storedScores;
     }
 
     public static RedisScoreQueryBuilder empty(String idField) {
-        return new RedisScoreQueryBuilder(idField, null, null, new long[0], new float[0]);
+        return new RedisScoreQueryBuilder(idField, null, null, new long[0], new float[0], false);
     }
 
     public static RedisScoreQueryBuilder fromPartitionedHits(String idField, ShardPartitioner.PartitionedHits hits) {
-        return new RedisScoreQueryBuilder(idField, hits.indexUuid(), hits.shardOffsets(), hits.ids(), hits.scores());
+        return new RedisScoreQueryBuilder(idField, hits.indexUuid(), hits.shardOffsets(), hits.ids(), hits.scores(), false);
     }
 
     public RedisScoreQueryBuilder(StreamInput in) throws IOException {
         super(in);
-        this.idField = in.readString();
-        if (this.idField.isBlank() || this.idField.length() > RedisKnnQueryBuilder.MAX_IDENTIFIER_LENGTH) {
-            throw new IllegalArgumentException("[" + NAME + "] invalid [id_field]");
+        if (Float.isFinite(this.boost) == false) {
+            throw new IllegalArgumentException("[" + NAME + "] boost must be finite, got [" + this.boost + "]");
         }
+        this.idField = in.readString();
+        RedisKnnQueryBuilder.validateIdentifier("id_field", this.idField);
         String rawIndexUuid = in.readOptionalString();
         this.indexUuid = (rawIndexUuid != null && rawIndexUuid.isBlank()) ? null : rawIndexUuid;
+        if (this.indexUuid != null) {
+            RedisKnnQueryBuilder.validateOptionalBoundedString("index_uuid", this.indexUuid);
+        }
         final boolean partitioned = in.readBoolean();
         if (partitioned) {
             if (this.indexUuid == null) {
@@ -214,15 +228,15 @@ public final class RedisScoreQueryBuilder extends AbstractQueryBuilder<RedisScor
 
     @Nullable
     public int[] shardOffsets() {
-        return shardOffsets;
+        return shardOffsets != null ? shardOffsets.clone() : null;
     }
 
     public long[] ids() {
-        return ids;
+        return ids.clone();
     }
 
     public float[] scores() {
-        return scores;
+        return scores.clone();
     }
 
     public boolean isEmpty() {
@@ -260,14 +274,14 @@ public final class RedisScoreQueryBuilder extends AbstractQueryBuilder<RedisScor
 
         XContentParser.Token token;
         String currentFieldName = null;
-        while ((token = parser.nextToken()) != XContentParser.Token.END_OBJECT) {
+        while ((token = parser.nextToken()) != null && token != XContentParser.Token.END_OBJECT) {
             if (token == XContentParser.Token.FIELD_NAME) {
                 currentFieldName = parser.currentName();
             } else if (token == XContentParser.Token.START_ARRAY) {
                 if (SHARD_OFFSETS_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
                     List<Integer> list = new ArrayList<>();
-                    while ((token = parser.nextToken()) != XContentParser.Token.END_ARRAY) {
-                        if (token.isValue() == false || token == XContentParser.Token.VALUE_NULL) {
+                    while ((token = parser.nextToken()) != null && token != XContentParser.Token.END_ARRAY) {
+                        if (token != XContentParser.Token.VALUE_NUMBER) {
                             throw new ParsingException(
                                 parser.getTokenLocation(),
                                 "[" + NAME + "] [shard_offsets] elements must be integers, got [" + token + "]"
@@ -287,8 +301,8 @@ public final class RedisScoreQueryBuilder extends AbstractQueryBuilder<RedisScor
                     }
                 } else if (IDS_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
                     List<Long> list = new ArrayList<>();
-                    while ((token = parser.nextToken()) != XContentParser.Token.END_ARRAY) {
-                        if (token.isValue() == false || token == XContentParser.Token.VALUE_NULL) {
+                    while ((token = parser.nextToken()) != null && token != XContentParser.Token.END_ARRAY) {
+                        if (token != XContentParser.Token.VALUE_NUMBER) {
                             throw new ParsingException(
                                 parser.getTokenLocation(),
                                 "[" + NAME + "] [ids] elements must be longs, got [" + token + "]"
@@ -308,8 +322,8 @@ public final class RedisScoreQueryBuilder extends AbstractQueryBuilder<RedisScor
                     }
                 } else if (SCORES_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
                     List<Float> list = new ArrayList<>();
-                    while ((token = parser.nextToken()) != XContentParser.Token.END_ARRAY) {
-                        if (token.isValue() == false || token == XContentParser.Token.VALUE_NULL) {
+                    while ((token = parser.nextToken()) != null && token != XContentParser.Token.END_ARRAY) {
+                        if (token != XContentParser.Token.VALUE_NUMBER) {
                             throw new ParsingException(
                                 parser.getTokenLocation(),
                                 "[" + NAME + "] [scores] elements must be floats, got [" + token + "]"
@@ -346,12 +360,42 @@ public final class RedisScoreQueryBuilder extends AbstractQueryBuilder<RedisScor
                 }
             } else if (token.isValue()) {
                 if (ID_FIELD_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
+                    if (token != XContentParser.Token.VALUE_STRING) {
+                        throw new ParsingException(
+                            parser.getTokenLocation(),
+                            "[" + NAME + "] field [" + currentFieldName + "] must be a string, got [" + token + "]"
+                        );
+                    }
                     idField = parser.text();
                 } else if (INDEX_UUID_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
+                    if (token != XContentParser.Token.VALUE_STRING) {
+                        throw new ParsingException(
+                            parser.getTokenLocation(),
+                            "[" + NAME + "] field [" + currentFieldName + "] must be a string, got [" + token + "]"
+                        );
+                    }
                     indexUuid = parser.text();
                 } else if (BOOST_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
+                    if (token != XContentParser.Token.VALUE_NUMBER) {
+                        throw new ParsingException(
+                            parser.getTokenLocation(),
+                            "[" + NAME + "] field [" + currentFieldName + "] must be a number, got [" + token + "]"
+                        );
+                    }
                     boost = parser.floatValue();
+                    if (Float.isFinite(boost) == false) {
+                        throw new ParsingException(
+                            parser.getTokenLocation(),
+                            "[" + NAME + "] [boost] must be finite, got [" + boost + "]"
+                        );
+                    }
                 } else if (NAME_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
+                    if (token != XContentParser.Token.VALUE_STRING) {
+                        throw new ParsingException(
+                            parser.getTokenLocation(),
+                            "[" + NAME + "] field [" + currentFieldName + "] must be a string, got [" + token + "]"
+                        );
+                    }
                     queryName = parser.text();
                 } else {
                     throw new ParsingException(
@@ -391,7 +435,9 @@ public final class RedisScoreQueryBuilder extends AbstractQueryBuilder<RedisScor
             || NumberFieldMapper.NumberType.LONG.typeName().equals(nft.typeName()) == false) {
             throw new QueryShardException(
                 context,
-                "[" + NAME + "] field [" + idField + "] must be mapped as [long], got [" + fieldType.typeName() + "]"
+                "[" + NAME + "] field [" + idField + "] must be a mapped indexed [long] field (runtime or non-numeric fields are not supported), got ["
+                    + fieldType.typeName()
+                    + "]"
             );
         }
         if (nft.isIndexed() == false || nft.isSearchable() == false) {
@@ -415,7 +461,7 @@ public final class RedisScoreQueryBuilder extends AbstractQueryBuilder<RedisScor
                 if (start == end) {
                     return new MatchNoDocsQuery("no redis_score hits for shard [" + shardId + "]");
                 }
-                return new RedisSliceQuery(resolvedField, ids, scores, start, end, 1.0f);
+                return RedisSliceQuery.createTrusted(resolvedField, ids, scores, start, end, 1.0f);
             }
             logger.debug(
                 "redis_score indexUuid/shardCount/resharding mismatch (expected uuid [{}], actual [{}], expected shards [{}], "
@@ -427,9 +473,9 @@ public final class RedisScoreQueryBuilder extends AbstractQueryBuilder<RedisScor
                 shardId
             );
             ShardPartitioner.PartitionedHits fullScan = ShardPartitioner.sortAndDeduplicate(ids, scores);
-            return new RedisSliceQuery(resolvedField, fullScan.ids(), fullScan.scores(), 0, fullScan.ids().length, 1.0f);
+            return RedisSliceQuery.createTrusted(resolvedField, fullScan.ids(), fullScan.scores(), 0, fullScan.ids().length, 1.0f);
         }
-        return new RedisSliceQuery(resolvedField, ids, scores, 0, ids.length, 1.0f);
+        return RedisSliceQuery.createTrusted(resolvedField, ids, scores, 0, ids.length, 1.0f);
     }
 
     @Override

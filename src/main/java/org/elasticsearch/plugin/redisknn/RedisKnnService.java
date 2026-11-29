@@ -37,12 +37,15 @@ public class RedisKnnService extends AbstractLifecycleComponent {
     public static final String DEGRADED_HEADER = "X-Redis-Knn-Degraded";
     /** Sanitized degradation reason header emitted alongside {@link #DEGRADED_HEADER}. */
     public static final String DEGRADED_REASON_HEADER = "X-Redis-Knn-Degraded-Reason";
+    private static final int MAX_DEGRADED_REASON_HEADERS = 3;
+    private static final int MAX_DEGRADED_REASON_LENGTH = 512;
 
     private final AsyncRedisKnnClient client;
     private final Supplier<ClusterState> clusterStateSupplier;
     @Nullable
     private final ThreadContext threadContext;
     private final AtomicBoolean fallbackOnError;
+    private final AtomicBoolean stopped = new AtomicBoolean(false);
 
     /**
      * Result of searching Redis and partitioning into {@link RedisScoreQueryBuilder}, including
@@ -141,15 +144,38 @@ public class RedisKnnService extends AbstractLifecycleComponent {
     /**
      * Attaches RFC 7234 {@code Warning} and {@code X-Redis-Knn-Degraded} headers to the active
      * request's {@link ThreadContext} so callers receive an explicit degradation indicator on HTTP 200 OK.
+     * Sanitizes all non-printable-ASCII characters, quotes, and backslashes, and bounds the number of
+     * reason headers emitted per request to protect reverse proxies from header amplification.
      */
     void recordDegradationWarning(String sanitizedReason) {
         if (threadContext == null || sanitizedReason == null || sanitizedReason.isBlank()) {
             return;
         }
-        String safe = sanitizedReason.replace('"', '\'').replace('\r', ' ').replace('\n', ' ');
-        threadContext.addResponseHeader(WARNING_HEADER, "299 Elasticsearch-redis-knn \"" + safe + "\"");
+        String safe = sanitizeHeaderValue(sanitizedReason);
+        if (safe.isBlank()) {
+            return;
+        }
         threadContext.addResponseHeader(DEGRADED_HEADER, "true");
+        var existingReasons = threadContext.getResponseHeaders().get(DEGRADED_REASON_HEADER);
+        if (existingReasons != null && existingReasons.size() >= MAX_DEGRADED_REASON_HEADERS) {
+            return;
+        }
+        threadContext.addResponseHeader(WARNING_HEADER, "299 Elasticsearch-redis-knn \"" + safe + "\"");
         threadContext.addResponseHeader(DEGRADED_REASON_HEADER, safe);
+    }
+
+    static String sanitizeHeaderValue(String raw) {
+        int len = Math.min(raw.length(), MAX_DEGRADED_REASON_LENGTH);
+        StringBuilder sb = new StringBuilder(len);
+        for (int i = 0; i < len; i++) {
+            char c = raw.charAt(i);
+            if (c < 0x20 || c > 0x7E || c == '"' || c == '\\') {
+                sb.append(' ');
+            } else {
+                sb.append(c);
+            }
+        }
+        return sb.toString().trim();
     }
 
     public boolean fallbackOnError() {
@@ -191,7 +217,8 @@ public class RedisKnnService extends AbstractLifecycleComponent {
 
     /**
      * Variant of {@link #searchAndPartition} that also surfaces any partial shard failure message
-     * so the coordinator can attach a {@code SearchPhaseFailure} to the search response.
+     * so the coordinator can attach RFC 7234 {@code Warning} and {@code X-Redis-Knn-Degraded}
+     * HTTP response headers.
      */
     public void searchAndPartitionWithDiagnostics(
         String index,
@@ -204,6 +231,10 @@ public class RedisKnnService extends AbstractLifecycleComponent {
         DistanceMetric metric,
         ActionListener<PartitionResult> listener
     ) {
+        if (stopped.get()) {
+            listener.onFailure(new RedisEventLoop.ClientClosedException("RedisKnnService is stopped"));
+            return;
+        }
         client.searchKnn(index, vectorField, vector, idField, k, redisFilter, metric, listener.delegateFailure((l, hits) -> {
             String partialMsg = hits != null ? hits.partialFailureMessage() : null;
             PartitionResult result;
@@ -239,13 +270,18 @@ public class RedisKnnService extends AbstractLifecycleComponent {
     }
 
     @Override
-    protected void doStart() {}
+    protected void doStart() {
+        stopped.set(false);
+    }
 
     @Override
-    protected void doStop() {}
+    protected void doStop() {
+        stopped.set(true);
+    }
 
     @Override
     protected void doClose() {
+        stopped.set(true);
         client.close();
     }
 }

@@ -327,6 +327,48 @@ public class RedisSliceQueryTests extends ESTestCase {
             }
         });
         assertTrue(visited.contains(q1));
+
+        // Defensive copy & validation in public RedisSliceQuery constructor
+        expectThrows(
+            IllegalArgumentException.class,
+            () -> new RedisSliceQuery("ext_id", new long[] { 20L, 10L }, new float[] { 0.5f, 0.8f }, 0, 2)
+        );
+        expectThrows(
+            IllegalArgumentException.class,
+            () -> new RedisSliceQuery("ext_id", new long[] { -1L, 10L }, new float[] { 0.5f, 0.8f }, 0, 2)
+        );
+        expectThrows(
+            IllegalArgumentException.class,
+            () -> new RedisSliceQuery("ext_id", new long[] { 10L, 20L }, new float[] { Float.NaN, 0.8f }, 0, 2)
+        );
+        long[] rawIds = new long[] { 10L, 20L };
+        float[] rawScores = new float[] { 0.5f, 0.8f };
+        RedisSliceQuery copyCheck = new RedisSliceQuery("ext_id", rawIds, rawScores, 0, 2);
+        rawIds[0] = 999L;
+        assertArrayEquals(new long[] { 10L, 20L }, copyCheck.ids());
+
+        // ScoreMode.COMPLETE_NO_SCORES uses lightweight zero-score scorer and matches identically
+        try (Directory dir = new ByteBuffersDirectory()) {
+            try (IndexWriter writer = new IndexWriter(dir, new IndexWriterConfig())) {
+                for (int i = 0; i < 5; i++) {
+                    Document d = new Document();
+                    d.add(new LongPoint("ext_id", i * 10L));
+                    writer.addDocument(d);
+                }
+                writer.commit();
+            }
+            try (DirectoryReader reader = DirectoryReader.open(dir)) {
+                IndexSearcher searcher = new IndexSearcher(reader);
+                RedisSliceQuery q = new RedisSliceQuery("ext_id", new long[] { 10L, 30L }, new float[] { 0.5f, 0.9f }, 0, 2);
+                Weight noScoreWeight = searcher.createWeight(q, ScoreMode.COMPLETE_NO_SCORES, 1.0f);
+                Scorer s = noScoreWeight.scorer(reader.leaves().get(0));
+                assertNotNull(s);
+                assertThat(s.iterator().nextDoc(), equalTo(1));
+                assertThat(s.score(), equalTo(0.0f));
+                assertThat(s.iterator().advance(3), equalTo(3));
+                assertThat(s.iterator().nextDoc(), equalTo(DocIdSetIterator.NO_MORE_DOCS));
+            }
+        }
     }
 
     public void testHasTargetInRangeBoundaryConditions() {

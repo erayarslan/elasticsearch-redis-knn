@@ -13,6 +13,7 @@ import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.metadata.AliasMetadata;
 import org.elasticsearch.cluster.metadata.IndexAbstraction;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
+import org.elasticsearch.cluster.metadata.MappingMetadata;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.cluster.routing.IndexRouting;
@@ -22,6 +23,7 @@ import org.elasticsearch.index.IndexMode;
 
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Partitions Redis KNN hits on the coordinator node using Elasticsearch's Murmur3
@@ -71,7 +73,9 @@ public final class ShardPartitioner {
         if (type != IndexAbstraction.Type.CONCRETE_INDEX && type != IndexAbstraction.Type.ALIAS) {
             return null;
         }
-        if (type == IndexAbstraction.Type.ALIAS && abstraction.isDataStreamRelated()) {
+        if (abstraction.isDataStreamRelated()
+            || abstraction.getParentDataStream() != null
+            || abstraction.isFailureIndexOfDataStream()) {
             return null;
         }
         List<Index> concreteIndices = abstraction.getIndices();
@@ -92,9 +96,9 @@ public final class ShardPartitioner {
     }
 
     /**
-     * Returns {@code true} iff documents in {@code meta} are routed solely by {@code _id}
-     * without routing partitioning, custom routing paths, required routing, alias index routing,
-     * TSDB mode, or active resharding.
+     * Returns {@code true} iff documents in {@code meta} use {@link IndexMode#STANDARD} and are
+     * routed solely by {@code _id} without routing partitioning, custom routing paths, required
+     * routing, parent-child {@code join} fields, alias index routing, or active resharding.
      */
     public static boolean isPartitionable(@Nullable IndexMetadata meta) {
         if (meta == null) {
@@ -112,11 +116,18 @@ public final class ShardPartitioner {
         if (meta.getReshardingMetadata() != null) {
             return false;
         }
-        if (meta.getIndexMode() == IndexMode.TIME_SERIES) {
+        IndexMode indexMode = meta.getIndexMode();
+        if (indexMode != null && indexMode != IndexMode.STANDARD) {
             return false;
         }
-        if (meta.mapping() != null && meta.mapping().routingRequired()) {
-            return false;
+        MappingMetadata mapping = meta.mapping();
+        if (mapping != null) {
+            if (mapping.routingRequired()) {
+                return false;
+            }
+            if (hasJoinField(mapping.sourceAsMap())) {
+                return false;
+            }
         }
         for (AliasMetadata alias : meta.getAliases().values()) {
             if (alias.indexRouting() != null) {
@@ -124,6 +135,36 @@ public final class ShardPartitioner {
             }
         }
         return true;
+    }
+
+    private static boolean hasJoinField(@Nullable Map<String, Object> mappingMap) {
+        if (mappingMap == null || mappingMap.isEmpty()) {
+            return false;
+        }
+        Object propsObj = mappingMap.get("properties");
+        if (propsObj instanceof Map<?, ?> props) {
+            return containsJoinProperty(props, 0);
+        }
+        return false;
+    }
+
+    private static boolean containsJoinProperty(Map<?, ?> properties, int depth) {
+        if (depth > 32) {
+            return true;
+        }
+        for (Object value : properties.values()) {
+            if (value instanceof Map<?, ?> fieldDef) {
+                Object typeObj = fieldDef.get("type");
+                if ("join".equals(typeObj)) {
+                    return true;
+                }
+                Object nestedProps = fieldDef.get("properties");
+                if (nestedProps instanceof Map<?, ?> nested && containsJoinProperty(nested, depth + 1)) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     /**
@@ -215,6 +256,11 @@ public final class ShardPartitioner {
     public static PartitionedHits sortAndDeduplicate(long[] ids, float[] scores, int count) {
         if (count == 0) {
             return PartitionedHits.EMPTY;
+        }
+        for (int i = 0; i < count; i++) {
+            if (ids[i] < 0L) {
+                throw new IllegalArgumentException("ext_id must be non-negative, got [" + ids[i] + "]");
+            }
         }
         long[] copyIds = Arrays.copyOf(ids, count);
         float[] copyScores = Arrays.copyOf(scores, count);

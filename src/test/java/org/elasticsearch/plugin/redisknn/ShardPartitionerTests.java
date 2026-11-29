@@ -236,4 +236,35 @@ public class ShardPartitionerTests extends ESTestCase {
         assertFalse(ShardPartitioner.partition(hits, state, "search_only_routed").isPartitioned());
         assertTrue(ShardPartitioner.partition(hits, state, "search-routed-idx").isPartitioned());
     }
+
+    public void testLogsDbAndJoinFieldsSkipPartitioningAndNegativeIdRejected() throws Exception {
+        IndexMetadata logsDbIdx = IndexMetadata.builder("logs-idx")
+            .settings(
+                Settings.builder()
+                    .put(IndexMetadata.SETTING_VERSION_CREATED, IndexVersion.current())
+                    .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 3)
+                    .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0)
+                    .put(IndexMetadata.SETTING_INDEX_UUID, "uuid-logsdb")
+                    .put("index.mode", "logsdb")
+            )
+            .build();
+        assertFalse("LOGSDB index must not be shard-partitioned", ShardPartitioner.isPartitionable(logsDbIdx));
+
+        IndexMetadata joinIdx = IndexMetadata.builder("parent-child-idx")
+            .settings(
+                Settings.builder()
+                    .put(IndexMetadata.SETTING_VERSION_CREATED, IndexVersion.current())
+                    .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 3)
+                    .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0)
+                    .put(IndexMetadata.SETTING_INDEX_UUID, "uuid-join")
+            )
+            .putMapping("{\"properties\":{\"rel\":{\"type\":\"join\",\"relations\":{\"parent\":\"child\"}}}}")
+            .build();
+        assertFalse("Index with join (parent-child) mapping must not be shard-partitioned", ShardPartitioner.isPartitionable(joinIdx));
+
+        expectThrows(
+            IllegalArgumentException.class,
+            () -> ShardPartitioner.sortAndDeduplicate(new long[] { -5L, 10L }, new float[] { 0.5f, 0.9f })
+        );
+    }
 }

@@ -22,6 +22,7 @@ import org.elasticsearch.index.query.AbstractQueryBuilder;
 import org.elasticsearch.index.query.MatchNoneQueryBuilder;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.QueryRewriteContext;
+import org.elasticsearch.index.query.QueryShardException;
 import org.elasticsearch.index.query.SearchExecutionContext;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
@@ -32,8 +33,13 @@ import org.elasticsearch.xcontent.XContentParser;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
+import java.util.WeakHashMap;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Supplier;
 
@@ -59,8 +65,92 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
     public static final int MAX_VECTOR_DIMS = 4096;
     public static final int MAX_IDENTIFIER_LENGTH = 256;
     public static final int MAX_REDIS_FILTER_LENGTH = 4096;
+    public static final int MAX_REDIS_FILTER_PAREN_DEPTH = 16;
+    public static final int MAX_CLAUSES_PER_REQUEST = 32;
     public static final String DEFAULT_REDIS_FILTER = "*";
     public static final DistanceMetric DEFAULT_DISTANCE_METRIC = DistanceMetric.COSINE;
+
+    /**
+     * Per-request rewrite deduplication and fanout guard keyed weakly by {@link QueryRewriteContext}
+     * (reclaimed automatically as soon as the search request completes).
+     */
+    private static final Map<QueryRewriteContext, RequestRewriteState> REQUEST_REWRITE_STATES = Collections.synchronizedMap(
+        new WeakHashMap<>()
+    );
+
+    private static final class RequestRewriteState {
+        private final Map<QueryDedupKey, SetOnce<RewrittenResult>> holders = new HashMap<>();
+
+        synchronized DedupLookup getOrCreate(QueryDedupKey key) {
+            SetOnce<RewrittenResult> existing = holders.get(key);
+            if (existing != null) {
+                return new DedupLookup(existing, false);
+            }
+            if (holders.size() >= MAX_CLAUSES_PER_REQUEST) {
+                throw new IllegalArgumentException(
+                    "[" + NAME + "] exceeded maximum distinct clauses per search request [" + MAX_CLAUSES_PER_REQUEST + "]"
+                );
+            }
+            SetOnce<RewrittenResult> created = new SetOnce<>();
+            holders.put(key, created);
+            return new DedupLookup(created, true);
+        }
+    }
+
+    private record DedupLookup(SetOnce<RewrittenResult> holder, boolean isNew) {}
+
+    private static final class QueryDedupKey {
+        private final String index;
+        private final String vectorField;
+        private final float[] vector;
+        private final String idField;
+        private final int k;
+        @Nullable
+        private final String targetIndex;
+        private final String redisFilter;
+        private final DistanceMetric distanceMetric;
+        @Nullable
+        private final Boolean fallbackOnError;
+        private final int hash;
+
+        QueryDedupKey(RedisKnnQueryBuilder qb) {
+            this.index = qb.index;
+            this.vectorField = qb.vectorField;
+            this.vector = qb.vector;
+            this.idField = qb.idField;
+            this.k = qb.k;
+            this.targetIndex = qb.targetIndex;
+            this.redisFilter = qb.redisFilter;
+            this.distanceMetric = qb.distanceMetric;
+            this.fallbackOnError = qb.fallbackOnError;
+            int h = Objects.hash(index, vectorField, idField, k, targetIndex, redisFilter, distanceMetric, fallbackOnError);
+            this.hash = 31 * h + Arrays.hashCode(vector);
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) {
+                return true;
+            }
+            if (!(o instanceof QueryDedupKey other)) {
+                return false;
+            }
+            return k == other.k
+                && distanceMetric == other.distanceMetric
+                && Objects.equals(index, other.index)
+                && Objects.equals(vectorField, other.vectorField)
+                && Objects.equals(idField, other.idField)
+                && Objects.equals(targetIndex, other.targetIndex)
+                && Objects.equals(redisFilter, other.redisFilter)
+                && Objects.equals(fallbackOnError, other.fallbackOnError)
+                && Arrays.equals(vector, other.vector);
+        }
+
+        @Override
+        public int hashCode() {
+            return hash;
+        }
+    }
 
     public static final ParseField INDEX_FIELD = new ParseField("index");
     public static final ParseField VECTOR_FIELD_FIELD = new ParseField("vector_field");
@@ -172,7 +262,11 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
         this.vector = vector.clone();
         this.idField = idField;
         this.k = k;
-        this.targetIndex = (targetIndex != null && targetIndex.isBlank()) ? null : targetIndex;
+        String normalizedTarget = (targetIndex != null && targetIndex.isBlank()) ? null : targetIndex;
+        if (normalizedTarget != null) {
+            validateOptionalBoundedString("target_index", normalizedTarget);
+        }
+        this.targetIndex = normalizedTarget;
         this.redisFilter = redisFilter;
         this.distanceMetric = distanceMetric;
         this.fallbackOnError = fallbackOnError;
@@ -186,9 +280,21 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
 
     public RedisKnnQueryBuilder(StreamInput in, @Nullable Supplier<RedisKnnService> serviceSupplier) throws IOException {
         super(in);
+        if (Float.isFinite(this.boost) == false) {
+            throw new IllegalArgumentException("[" + NAME + "] boost must be finite, got [" + this.boost + "]");
+        }
         this.index = in.readString();
         this.vectorField = in.readString();
-        this.vector = in.readFloatArray();
+        // Wire-compatible with StreamOutput#writeFloatArray, enforcing MAX_VECTOR_DIMS before allocating.
+        int vecLen = in.readVInt();
+        if (vecLen < 1 || vecLen > MAX_VECTOR_DIMS) {
+            throw new IllegalArgumentException("[" + NAME + "] [vector] length [" + vecLen + "] must be in [1, " + MAX_VECTOR_DIMS + "]");
+        }
+        float[] parsedVector = new float[vecLen];
+        for (int i = 0; i < vecLen; i++) {
+            parsedVector[i] = in.readFloat();
+        }
+        this.vector = parsedVector;
         this.idField = in.readString();
         this.k = in.readVInt();
         String rawTargetIndex = in.readOptionalString();
@@ -214,7 +320,26 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
         if (k < MIN_K || k > MAX_K) {
             throw new IllegalArgumentException("[" + NAME + "] deserialized invalid k [" + k + "]");
         }
+        if (targetIndex != null) {
+            validateOptionalBoundedString("target_index", targetIndex);
+        }
         validateRedisFilter(redisFilter);
+    }
+
+    static void validateOptionalBoundedString(String paramName, String value) {
+        if (value.length() > MAX_IDENTIFIER_LENGTH) {
+            throw new IllegalArgumentException(
+                "[" + NAME + "] parameter [" + paramName + "] exceeds max length [" + MAX_IDENTIFIER_LENGTH + "]"
+            );
+        }
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c <= 0x20 || c == 0x7f) {
+                throw new IllegalArgumentException(
+                    "[" + NAME + "] parameter [" + paramName + "] must not contain whitespace or control characters"
+                );
+            }
+        }
     }
 
     private static void validateVector(float[] vector) {
@@ -260,8 +385,9 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
     }
 
     /**
-     * Validates {@code redis_filter} against control characters, unbalanced parentheses,
-     * and unquoted {@code =>} RediSearch KNN clause breakout attempts.
+     * Validates {@code redis_filter} against control characters, unbalanced parentheses/braces/ranges,
+     * excessive nesting depth, {@code $vec} parameter references, and any {@code =>} RediSearch KNN
+     * clause breakout attempts (rejected unconditionally to prevent lexer desync).
      */
     static void validateRedisFilter(String filter) {
         if (filter == null || filter.isBlank()) {
@@ -275,11 +401,18 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
         int parenDepth = 0;
         boolean inQuotes = false;
         boolean inBraces = false;
+        boolean inBrackets = false;
         boolean escaped = false;
-        for (int i = 0; i < filter.length(); i++) {
+        int len = filter.length();
+        for (int i = 0; i < len; i++) {
             char c = filter.charAt(i);
             if (c < 0x20 || c == 0x7f) {
                 throw new IllegalArgumentException("[" + NAME + "] parameter [redis_filter] must not contain control characters");
+            }
+            // Reject '=>' unconditionally (even inside quotes/braces/brackets) to eliminate any
+            // RediSearch DIALECT 2 flex-lexer desync breakout from (<filter>)=>[KNN ...].
+            if (c == '=' && i + 1 < len && filter.charAt(i + 1) == '>') {
+                throw new IllegalArgumentException("[" + NAME + "] parameter [redis_filter] must not contain '=>'");
             }
             if (escaped) {
                 escaped = false;
@@ -289,6 +422,13 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
                 escaped = true;
                 continue;
             }
+            if (c == '$' && i + 3 < len && filter.substring(i, i + 4).toLowerCase(Locale.ROOT).equals("$vec")) {
+                boolean boundary = (i + 4 == len)
+                    || (Character.isLetterOrDigit(filter.charAt(i + 4)) == false && filter.charAt(i + 4) != '_');
+                if (boundary) {
+                    throw new IllegalArgumentException("[" + NAME + "] parameter [redis_filter] must not reference reserved [$vec]");
+                }
+            }
             if (inBraces) {
                 if (c == '}') {
                     inBraces = false;
@@ -296,8 +436,22 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
                     throw new IllegalArgumentException("[" + NAME + "] parameter [redis_filter] must not contain nested unescaped '{'");
                 } else if (c == '"') {
                     throw new IllegalArgumentException("[" + NAME + "] parameter [redis_filter] must escape quotes inside '{...}'");
-                } else if (c == '=' && i + 1 < filter.length() && filter.charAt(i + 1) == '>') {
-                    throw new IllegalArgumentException("[" + NAME + "] parameter [redis_filter] must not contain unescaped '=>'");
+                } else if (c == '(' || c == ')') {
+                    throw new IllegalArgumentException(
+                        "[" + NAME + "] parameter [redis_filter] must escape parentheses inside '{...}'"
+                    );
+                }
+                continue;
+            }
+            if (inBrackets) {
+                if (c == ']') {
+                    inBrackets = false;
+                } else if (c == '[') {
+                    throw new IllegalArgumentException("[" + NAME + "] parameter [redis_filter] must not contain nested unescaped '['");
+                } else if (c == '"' || c == '{' || c == '}' || c == '(' || c == ')') {
+                    throw new IllegalArgumentException(
+                        "[" + NAME + "] parameter [redis_filter] contains disallowed unescaped character inside '[...]'"
+                    );
                 }
                 continue;
             }
@@ -310,15 +464,24 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
                     inBraces = true;
                 } else if (c == '}') {
                     throw new IllegalArgumentException("[" + NAME + "] parameter [redis_filter] has unbalanced closing brace");
+                } else if (c == '[') {
+                    inBrackets = true;
+                } else if (c == ']') {
+                    throw new IllegalArgumentException("[" + NAME + "] parameter [redis_filter] has unbalanced closing bracket");
                 } else if (c == '(') {
                     parenDepth++;
+                    if (parenDepth > MAX_REDIS_FILTER_PAREN_DEPTH) {
+                        throw new IllegalArgumentException(
+                            "[" + NAME + "] parameter [redis_filter] exceeds max parenthesis nesting depth ["
+                                + MAX_REDIS_FILTER_PAREN_DEPTH
+                                + "]"
+                        );
+                    }
                 } else if (c == ')') {
                     parenDepth--;
                     if (parenDepth < 0) {
                         throw new IllegalArgumentException("[" + NAME + "] parameter [redis_filter] has unbalanced closing parenthesis");
                     }
-                } else if (c == '=' && i + 1 < filter.length() && filter.charAt(i + 1) == '>') {
-                    throw new IllegalArgumentException("[" + NAME + "] parameter [redis_filter] must not contain unquoted '=>'");
                 }
             }
         }
@@ -330,6 +493,9 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
         }
         if (inBraces) {
             throw new IllegalArgumentException("[" + NAME + "] parameter [redis_filter] has unterminated brace");
+        }
+        if (inBrackets) {
+            throw new IllegalArgumentException("[" + NAME + "] parameter [redis_filter] has unterminated bracket");
         }
         if (parenDepth != 0) {
             throw new IllegalArgumentException("[" + NAME + "] parameter [redis_filter] has unbalanced parentheses");
@@ -427,14 +593,14 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
 
         XContentParser.Token token;
         String currentFieldName = null;
-        while ((token = parser.nextToken()) != XContentParser.Token.END_OBJECT) {
+        while ((token = parser.nextToken()) != null && token != XContentParser.Token.END_OBJECT) {
             if (token == XContentParser.Token.FIELD_NAME) {
                 currentFieldName = parser.currentName();
             } else if (token == XContentParser.Token.START_ARRAY) {
                 if (VECTOR_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
                     List<Float> values = new ArrayList<>();
-                    while ((token = parser.nextToken()) != XContentParser.Token.END_ARRAY) {
-                        if (token.isValue() == false || token == XContentParser.Token.VALUE_NULL) {
+                    while ((token = parser.nextToken()) != null && token != XContentParser.Token.END_ARRAY) {
+                        if (token != XContentParser.Token.VALUE_NUMBER) {
                             throw new ParsingException(
                                 parser.getTokenLocation(),
                                 "[" + NAME + "] [vector] elements must be numbers, got [" + token + "]"
@@ -473,25 +639,39 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
                 }
             } else if (token.isValue()) {
                 if (INDEX_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
-                    index = parser.text();
+                    index = requireStringToken(parser, token, currentFieldName);
                 } else if (VECTOR_FIELD_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
-                    vectorField = parser.text();
+                    vectorField = requireStringToken(parser, token, currentFieldName);
                 } else if (ID_FIELD_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
-                    idField = parser.text();
+                    idField = requireStringToken(parser, token, currentFieldName);
                 } else if (K_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
+                    requireNumberToken(parser, token, currentFieldName);
                     k = parser.intValue();
                 } else if (TARGET_INDEX_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
-                    targetIndex = parser.text();
+                    targetIndex = requireStringToken(parser, token, currentFieldName);
                 } else if (REDIS_FILTER_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
-                    redisFilter = parser.text();
+                    redisFilter = requireStringToken(parser, token, currentFieldName);
                 } else if (DISTANCE_METRIC_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
-                    distanceMetric = DistanceMetric.fromString(parser.text());
+                    distanceMetric = DistanceMetric.fromString(requireStringToken(parser, token, currentFieldName));
                 } else if (FALLBACK_ON_ERROR_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
+                    if (token != XContentParser.Token.VALUE_BOOLEAN) {
+                        throw new ParsingException(
+                            parser.getTokenLocation(),
+                            "[" + NAME + "] field [" + currentFieldName + "] must be boolean, got [" + token + "]"
+                        );
+                    }
                     fallbackOnError = parser.booleanValue();
                 } else if (BOOST_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
+                    requireNumberToken(parser, token, currentFieldName);
                     boost = parser.floatValue();
+                    if (Float.isFinite(boost) == false) {
+                        throw new ParsingException(
+                            parser.getTokenLocation(),
+                            "[" + NAME + "] [boost] must be finite, got [" + boost + "]"
+                        );
+                    }
                 } else if (NAME_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
-                    queryName = parser.text();
+                    queryName = requireStringToken(parser, token, currentFieldName);
                 } else {
                     throw new ParsingException(
                         parser.getTokenLocation(),
@@ -564,66 +744,70 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
             return scoreQuery;
         }
 
-        // Pass 1: register async Redis KNN query and return a new builder instance carrying the SetOnce holder
-        // so Rewriteable#rewriteAndFetch advances to executeAsyncActions and invokes Pass 2.
-        final SetOnce<RewrittenResult> holder = new SetOnce<>();
-        context.registerAsyncAction((client, listener) -> {
-            RedisKnnService service = serviceSupplier != null ? serviceSupplier.get() : null;
-            boolean allowFallback = resolveFallbackOnError(service);
-            if (service == null) {
-                Exception unavailable = new ElasticsearchException("RedisKnnService unavailable for index [{}]", index);
-                handleError(holder, listener, allowFallback, unavailable);
-                return;
-            }
-            try {
-                service.searchAndPartitionWithDiagnostics(
-                    index,
-                    vectorField,
-                    vector,
-                    idField,
-                    k,
-                    targetIndex,
-                    redisFilter,
-                    distanceMetric,
-                    new ActionListener<>() {
-                        @Override
-                        public void onResponse(RedisKnnService.PartitionResult result) {
-                            try {
-                                String partialWarning = null;
-                                if (result != null && result.partialFailureMessage() != null) {
-                                    logger.warn(
-                                        "Redis KNN partial degradation for index [{}], field [{}]: {}",
-                                        index,
-                                        vectorField,
-                                        result.partialFailureMessage()
-                                    );
-                                    partialWarning = "redis_knn partial degradation for index ["
-                                        + index
-                                        + "], field ["
-                                        + vectorField
-                                        + "]: partial shard failure";
+        // Pass 1: deduplicate identical clauses within the same QueryRewriteContext and cap total
+        // distinct Redis KNN clauses per request before registering the async Redis KNN query.
+        RequestRewriteState rewriteState = REQUEST_REWRITE_STATES.computeIfAbsent(context, k -> new RequestRewriteState());
+        DedupLookup lookup = rewriteState.getOrCreate(new QueryDedupKey(this));
+        final SetOnce<RewrittenResult> holder = lookup.holder();
+        if (lookup.isNew()) {
+            context.registerAsyncAction((client, listener) -> {
+                RedisKnnService service = serviceSupplier != null ? serviceSupplier.get() : null;
+                boolean allowFallback = resolveFallbackOnError(service);
+                if (service == null) {
+                    Exception unavailable = new ElasticsearchException("RedisKnnService unavailable for index [{}]", index);
+                    handleError(holder, listener, allowFallback, unavailable);
+                    return;
+                }
+                try {
+                    service.searchAndPartitionWithDiagnostics(
+                        index,
+                        vectorField,
+                        vector,
+                        idField,
+                        k,
+                        targetIndex,
+                        redisFilter,
+                        distanceMetric,
+                        new ActionListener<>() {
+                            @Override
+                            public void onResponse(RedisKnnService.PartitionResult result) {
+                                try {
+                                    String partialWarning = null;
+                                    if (result != null && result.partialFailureMessage() != null) {
+                                        logger.warn(
+                                            "Redis KNN partial degradation for index [{}], field [{}]: {}",
+                                            index,
+                                            vectorField,
+                                            result.partialFailureMessage()
+                                        );
+                                        partialWarning = "redis_knn partial degradation for index ["
+                                            + index
+                                            + "], field ["
+                                            + vectorField
+                                            + "]: partial shard failure";
+                                    }
+                                    RedisScoreQueryBuilder scoreQuery = result != null && result.scoreQuery() != null
+                                        ? result.scoreQuery()
+                                        : RedisScoreQueryBuilder.empty(idField);
+                                    holder.set(new RewrittenResult(scoreQuery, partialWarning));
+                                } catch (Exception ex) {
+                                    handleError(holder, listener, allowFallback, ex);
+                                    return;
                                 }
-                                RedisScoreQueryBuilder scoreQuery = result != null && result.scoreQuery() != null
-                                    ? result.scoreQuery()
-                                    : RedisScoreQueryBuilder.empty(idField);
-                                holder.set(new RewrittenResult(scoreQuery, partialWarning));
-                            } catch (Exception ex) {
-                                handleError(holder, listener, allowFallback, ex);
-                                return;
+                                listener.onResponse(null);
                             }
-                            listener.onResponse(null);
-                        }
 
-                        @Override
-                        public void onFailure(Exception ex) {
-                            handleError(holder, listener, allowFallback, ex);
+                            @Override
+                            public void onFailure(Exception ex) {
+                                handleError(holder, listener, allowFallback, ex);
+                            }
                         }
-                    }
-                );
-            } catch (Exception ex) {
-                handleError(holder, listener, allowFallback, ex);
-            }
-        });
+                    );
+                } catch (Exception ex) {
+                    handleError(holder, listener, allowFallback, ex);
+                }
+            });
+        }
 
         return new RedisKnnQueryBuilder(
             index,
@@ -638,6 +822,25 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
             serviceSupplier,
             holder
         ).boost(boost).queryName(queryName);
+    }
+
+    private static void requireNumberToken(XContentParser parser, XContentParser.Token token, String fieldName) throws ParsingException {
+        if (token != XContentParser.Token.VALUE_NUMBER) {
+            throw new ParsingException(
+                parser.getTokenLocation(),
+                "[" + NAME + "] field [" + fieldName + "] must be a number, got [" + token + "]"
+            );
+        }
+    }
+
+    private static String requireStringToken(XContentParser parser, XContentParser.Token token, String fieldName) throws IOException {
+        if (token != XContentParser.Token.VALUE_STRING) {
+            throw new ParsingException(
+                parser.getTokenLocation(),
+                "[" + NAME + "] field [" + fieldName + "] must be a string, got [" + token + "]"
+            );
+        }
+        return parser.text();
     }
 
     private boolean resolveFallbackOnError(@Nullable RedisKnnService service) {
@@ -690,7 +893,11 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
 
     @Override
     protected Query doToQuery(SearchExecutionContext context) {
-        throw new IllegalStateException("[" + NAME + "] query must be rewritten on the coordinator node before shard execution");
+        String msg = "[" + NAME + "] query must be rewritten on the coordinator node before shard execution";
+        if (context != null) {
+            throw new QueryShardException(context, msg);
+        }
+        throw new IllegalStateException(msg);
     }
 
     @Override

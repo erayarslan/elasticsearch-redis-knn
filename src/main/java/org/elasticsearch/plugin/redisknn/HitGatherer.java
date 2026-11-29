@@ -40,7 +40,7 @@ public final class HitGatherer {
         RedisHitList singleNonEmpty = null;
         for (RedisHitList list : shardHits) {
             if (list != null && list.isEmpty() == false) {
-                totalCount += list.size();
+                totalCount = Math.addExact(totalCount, list.size());
                 nonEmptyLists++;
                 singleNonEmpty = list;
             }
