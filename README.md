@@ -632,3 +632,9 @@ if (isRedisKnnDegraded) {
   ```bash
   ./gradlew check
   ```
+
+---
+
+## License
+
+`elasticsearch-redis-knn` is open-source software licensed under the [Apache License, Version 2.0](LICENSE.txt).
