@@ -23,6 +23,7 @@ x-es-common: &es-common
     cluster.routing.allocation.disk.threshold_enabled: "false"
     ES_JAVA_OPTS: "-Xms${ES_HEAP_SIZE:-2g} -Xmx${ES_HEAP_SIZE:-2g}"
     redis_knn.cluster.enabled: "true"
+    redis_knn.cluster.search_mode: "${REDIS_CLUSTER_SEARCH_MODE:-coordinator}"
     redis_knn.nodes: "redis-1:6379,redis-2:6379,redis-3:6379"
     redis_knn.channels_per_node: "${REDIS_CHANNELS_PER_NODE:-4}"
     redis_knn.max_in_flight_per_channel: "256"

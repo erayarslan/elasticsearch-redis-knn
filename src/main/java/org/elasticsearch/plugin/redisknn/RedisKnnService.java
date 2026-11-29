@@ -79,6 +79,7 @@ public class RedisKnnService extends AbstractLifecycleComponent {
                 RedisKnnSettings.CLUSTER_TOPOLOGY_REFRESH_INTERVAL.get(settings),
                 RedisKnnSettings.CLUSTER_ALLOW_PARTIAL_RESULTS.get(settings),
                 RedisKnnSettings.CLUSTER_READ_FROM.get(settings),
+                RedisKnnSettings.CLUSTER_SEARCH_MODE.get(settings),
                 RedisKnnSettings.SENTINEL_ENABLED.get(settings),
                 RedisKnnSettings.SENTINEL_MASTER.get(settings),
                 RedisKnnSettings.SENTINEL_MASTERS.get(settings),
@@ -112,6 +113,7 @@ public class RedisKnnService extends AbstractLifecycleComponent {
         );
         clusterSettings.addSettingsUpdateConsumer(RedisKnnSettings.CLUSTER_ALLOW_PARTIAL_RESULTS, client::updateAllowPartialResults);
         clusterSettings.addSettingsUpdateConsumer(RedisKnnSettings.CLUSTER_READ_FROM, client::updateReadFrom);
+        clusterSettings.addSettingsUpdateConsumer(RedisKnnSettings.CLUSTER_SEARCH_MODE, client::updateClusterSearchMode);
         clusterSettings.addSettingsUpdateConsumer(RedisKnnSettings.SENTINEL_MASTER, client::updateSentinelMaster);
         clusterSettings.addSettingsUpdateConsumer(RedisKnnSettings.SENTINEL_MASTERS, client::updateSentinelMasters);
         clusterSettings.addSettingsUpdateConsumer(RedisKnnSettings.SENTINEL_NODES, client::updateSentinelNodes);

@@ -11,6 +11,7 @@ package org.elasticsearch.plugin.redisknn;
 
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.common.settings.SecureString;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.test.ESTestCase;
 
@@ -664,6 +665,344 @@ public class RedisClusterScatterGatherTests extends ESTestCase {
         } finally {
             terminate(executor);
         }
+    }
+
+    public void testClusterCoordinatorModeRoundRobinsSingleFtSearchAndDynamicToggle() throws Exception {
+        final int numMasters = 3;
+        List<MockRedisServer> masters = new ArrayList<>(numMasters);
+        List<RedisEndpoint> endpoints = new ArrayList<>(numMasters);
+        AtomicInteger clusterSlotsCalls = new AtomicInteger();
+        AtomicInteger[] ftSearchCalls = new AtomicInteger[numMasters];
+        ExecutorService executor = Executors.newFixedThreadPool(4);
+
+        try {
+            for (int m = 0; m < numMasters; m++) {
+                final int idx = m;
+                ftSearchCalls[idx] = new AtomicInteger();
+                MockRedisServer server = new MockRedisServer(args -> {
+                    String cmd = new String(args.get(0), StandardCharsets.US_ASCII);
+                    if ("CLUSTER".equals(cmd)) {
+                        clusterSlotsCalls.incrementAndGet();
+                        return MockRedisServer.encodeClusterSlotsReply(endpoints, true);
+                    }
+                    ftSearchCalls[idx].incrementAndGet();
+                    // Simulate Redis 8+ native cluster search returning global top-k from any coordinator
+                    return MockRedisServer.encodeFtSearchReply(
+                        "ext_id",
+                        new long[] { 10L, 20L, 30L },
+                        new float[] { 0.1f, 0.2f, 0.3f }
+                    );
+                });
+                masters.add(server);
+                endpoints.add(new RedisEndpoint("127.0.0.1", server.port()));
+            }
+
+            try (
+                AsyncRedisKnnClient client = new AsyncRedisKnnClient(
+                    executor,
+                    null,
+                    "127.0.0.1",
+                    endpoints.get(0).port(),
+                    List.of(),
+                    null,
+                    null,
+                    TimeValue.timeValueSeconds(3),
+                    4,
+                    2,
+                    128,
+                    true,
+                    TimeValue.timeValueSeconds(60),
+                    false,
+                    RedisReadFrom.MASTER,
+                    RedisClusterSearchMode.COORDINATOR,
+                    false,
+                    "",
+                    List.of(),
+                    List.of(),
+                    null,
+                    null
+                )
+            ) {
+                assertThat(client.clusterSearchMode(), equalTo(RedisClusterSearchMode.COORDINATOR));
+
+                // 9 queries -> exact 1 FT.SEARCH per query, evenly round-robined (3 per master, zero N^2 amplification)
+                for (int q = 0; q < 9; q++) {
+                    RedisHitList hits = searchSync(client, 2);
+                    assertThat(hits.size(), equalTo(2));
+                    RedisHitList sorted = HitGatherer.sortByScoreDesc(hits);
+                    assertArrayEquals(new long[] { 10L, 20L }, sorted.ids());
+                }
+                assertThat(clusterSlotsCalls.get(), equalTo(1));
+                for (int m = 0; m < numMasters; m++) {
+                    assertThat("master " + m + " should coordinate 3 of 9 queries", ftSearchCalls[m].get(), equalTo(3));
+                }
+
+                // Dynamic switch to SCATTER -> 1 query fans out to all 3 masters
+                client.updateClusterSearchMode(RedisClusterSearchMode.SCATTER);
+                assertThat(client.clusterSearchMode(), equalTo(RedisClusterSearchMode.SCATTER));
+                searchSync(client, 2);
+                for (int m = 0; m < numMasters; m++) {
+                    assertThat("scatter mode should hit every master", ftSearchCalls[m].get(), equalTo(4));
+                }
+
+                // Dynamic switch back to COORDINATOR -> 1 query hits only 1 master
+                client.updateClusterSearchMode(RedisClusterSearchMode.COORDINATOR);
+                searchSync(client, 2);
+                int total = ftSearchCalls[0].get() + ftSearchCalls[1].get() + ftSearchCalls[2].get();
+                assertThat("coordinator mode should send exactly 1 FT.SEARCH", total, equalTo(13));
+            }
+        } finally {
+            closeAll(masters);
+            terminate(executor);
+        }
+    }
+
+    public void testClusterCoordinatorModeFailoverAndNoRetryOnQueryError() throws Exception {
+        final int numMasters = 3;
+        List<MockRedisServer> masters = new ArrayList<>(numMasters);
+        List<RedisEndpoint> endpoints = new ArrayList<>(numMasters);
+        AtomicInteger clusterSlotsCalls = new AtomicInteger();
+        AtomicInteger[] ftSearchCalls = new AtomicInteger[numMasters];
+        ExecutorService executor = Executors.newFixedThreadPool(4);
+
+        try {
+            for (int m = 0; m < numMasters; m++) {
+                final int idx = m;
+                ftSearchCalls[idx] = new AtomicInteger();
+                MockRedisServer server = new MockRedisServer(args -> {
+                    String cmd = new String(args.get(0), StandardCharsets.US_ASCII);
+                    if ("CLUSTER".equals(cmd)) {
+                        clusterSlotsCalls.incrementAndGet();
+                        return MockRedisServer.encodeClusterSlotsReply(endpoints, true);
+                    }
+                    ftSearchCalls[idx].incrementAndGet();
+                    return MockRedisServer.encodeFtSearchReply("ext_id", new long[] { 100L + idx }, new float[] { 0.1f });
+                });
+                masters.add(server);
+                endpoints.add(new RedisEndpoint("127.0.0.1", server.port()));
+            }
+
+            // Master 0 returns transient CLUSTERDOWN -> coordinator mode should fail over to Master 1 transparently!
+            masters.get(0).setHandler(args -> {
+                String cmd = new String(args.get(0), StandardCharsets.US_ASCII);
+                if ("CLUSTER".equals(cmd)) {
+                    clusterSlotsCalls.incrementAndGet();
+                    return MockRedisServer.encodeClusterSlotsReply(endpoints, true);
+                }
+                ftSearchCalls[0].incrementAndGet();
+                return MockRedisServer.errorReply("CLUSTERDOWN The cluster is down");
+            });
+
+            try (
+                AsyncRedisKnnClient client = new AsyncRedisKnnClient(
+                    executor,
+                    null,
+                    "127.0.0.1",
+                    endpoints.get(0).port(),
+                    List.of(),
+                    null,
+                    null,
+                    TimeValue.timeValueSeconds(3),
+                    4,
+                    2,
+                    128,
+                    true,
+                    TimeValue.timeValueSeconds(60),
+                    false,
+                    RedisReadFrom.MASTER,
+                    RedisClusterSearchMode.COORDINATOR,
+                    false,
+                    "",
+                    List.of(),
+                    List.of(),
+                    null,
+                    null
+                )
+            ) {
+                RedisHitList hits = searchSync(client, 5);
+                assertThat(hits.size(), equalTo(1));
+                assertThat("should fail over from master 0 to master 1", hits.ids()[0], equalTo(101L));
+                assertThat(ftSearchCalls[0].get(), equalTo(1));
+                assertThat(ftSearchCalls[1].get(), equalTo(1));
+                assertThat(ftSearchCalls[2].get(), equalTo(0));
+
+                // Deterministic user query error on next round-robin target (master 1) must NOT fail over to master 2
+                masters.get(1).setHandler(args -> {
+                    String cmd = new String(args.get(0), StandardCharsets.US_ASCII);
+                    if ("CLUSTER".equals(cmd)) {
+                        clusterSlotsCalls.incrementAndGet();
+                        return MockRedisServer.encodeClusterSlotsReply(endpoints, true);
+                    }
+                    ftSearchCalls[1].incrementAndGet();
+                    return MockRedisServer.errorReply("Unknown index name");
+                });
+                Exception err = searchExpectFailure(client, 5);
+                assertTrue(err.getMessage().contains("Unknown index name"));
+                assertThat("must not retry non-topology error on master 2", ftSearchCalls[2].get(), equalTo(0));
+            }
+        } finally {
+            closeAll(masters);
+            terminate(executor);
+        }
+    }
+
+    public void testClusterCoordinatorModeHonorsReadFromReplicaPreferred() throws Exception {
+        final int numShards = 3;
+        List<MockRedisServer> masters = new ArrayList<>(numShards);
+        List<MockRedisServer> replicas = new ArrayList<>(numShards);
+        List<ClusterShard> shards = new ArrayList<>(numShards);
+        AtomicInteger masterSearchCalls = new AtomicInteger();
+        AtomicInteger[] replicaSearchCalls = new AtomicInteger[numShards];
+        ExecutorService executor = Executors.newFixedThreadPool(4);
+
+        try {
+            for (int s = 0; s < numShards; s++) {
+                final int idx = s;
+                replicaSearchCalls[idx] = new AtomicInteger();
+                MockRedisServer master = new MockRedisServer(args -> {
+                    String cmd = new String(args.get(0), StandardCharsets.US_ASCII);
+                    if ("CLUSTER".equals(cmd)) {
+                        return MockRedisServer.encodeClusterShardsReply(shards);
+                    }
+                    masterSearchCalls.incrementAndGet();
+                    return MockRedisServer.encodeFtSearchReply("ext_id", new long[] { 900L + idx }, new float[] { 0.5f });
+                });
+                MockRedisServer replica = new MockRedisServer((ctx, args) -> {
+                    String cmd = new String(args.get(0), StandardCharsets.US_ASCII);
+                    if ("READONLY".equals(cmd)) {
+                        ctx.readOnly = true;
+                        return MockRedisServer.simpleOk();
+                    }
+                    if (ctx.readOnly == false) {
+                        return MockRedisServer.errorReply("MOVED 0 127.0.0.1:6379");
+                    }
+                    replicaSearchCalls[idx].incrementAndGet();
+                    return MockRedisServer.encodeFtSearchReply("ext_id", new long[] { 500L + idx }, new float[] { 0.1f });
+                });
+                masters.add(master);
+                replicas.add(replica);
+                shards.add(
+                    new ClusterShard(new RedisEndpoint("127.0.0.1", master.port()), List.of(new RedisEndpoint("127.0.0.1", replica.port())))
+                );
+            }
+
+            try (
+                AsyncRedisKnnClient client = new AsyncRedisKnnClient(
+                    executor,
+                    null,
+                    "127.0.0.1",
+                    shards.get(0).master().port(),
+                    List.of(),
+                    null,
+                    null,
+                    TimeValue.timeValueSeconds(3),
+                    4,
+                    2,
+                    128,
+                    true,
+                    TimeValue.timeValueSeconds(60),
+                    false,
+                    RedisReadFrom.REPLICA_PREFERRED,
+                    RedisClusterSearchMode.COORDINATOR,
+                    false,
+                    "",
+                    List.of(),
+                    List.of(),
+                    null,
+                    null
+                )
+            ) {
+                for (int q = 0; q < 6; q++) {
+                    RedisHitList hits = searchSync(client, 5);
+                    assertThat(hits.size(), equalTo(1));
+                }
+                assertThat("masters must not receive FT.SEARCH when replicas exist", masterSearchCalls.get(), equalTo(0));
+                for (int s = 0; s < numShards; s++) {
+                    assertThat("replica " + s + " should coordinate 2 of 6 queries", replicaSearchCalls[s].get(), equalTo(2));
+                }
+            }
+        } finally {
+            closeAll(replicas);
+            closeAll(masters);
+            terminate(executor);
+        }
+    }
+
+    public void testStaticMultiNodeCoordinatorModeRoundRobinAndFailover() throws Exception {
+        final int numNodes = 3;
+        List<MockRedisServer> nodes = new ArrayList<>(numNodes);
+        List<String> specs = new ArrayList<>(numNodes);
+        AtomicInteger[] calls = new AtomicInteger[numNodes];
+        ExecutorService executor = Executors.newFixedThreadPool(4);
+
+        try {
+            for (int i = 0; i < numNodes; i++) {
+                final int idx = i;
+                calls[idx] = new AtomicInteger();
+                MockRedisServer server = new MockRedisServer(args -> {
+                    calls[idx].incrementAndGet();
+                    return MockRedisServer.encodeFtSearchReply("ext_id", new long[] { 700L + idx }, new float[] { 0.2f });
+                });
+                nodes.add(server);
+                specs.add("127.0.0.1:" + server.port());
+            }
+
+            try (
+                AsyncRedisKnnClient client = new AsyncRedisKnnClient(
+                    executor,
+                    null,
+                    "127.0.0.1",
+                    6379,
+                    specs,
+                    null,
+                    null,
+                    TimeValue.timeValueSeconds(3),
+                    4,
+                    2,
+                    128,
+                    false,
+                    TimeValue.timeValueSeconds(30),
+                    false,
+                    RedisReadFrom.MASTER,
+                    RedisClusterSearchMode.COORDINATOR,
+                    false,
+                    "",
+                    List.of(),
+                    List.of(),
+                    null,
+                    null
+                )
+            ) {
+                for (int q = 0; q < 6; q++) {
+                    RedisHitList hits = searchSync(client, 5);
+                    assertThat(hits.size(), equalTo(1));
+                }
+                for (int i = 0; i < numNodes; i++) {
+                    assertThat(calls[i].get(), equalTo(2));
+                }
+
+                // Close node 0 -> next query starting at node 0 fails over to node 1 seamlessly
+                nodes.get(0).close();
+                RedisHitList failoverHits = searchSync(client, 5);
+                assertThat(failoverHits.size(), equalTo(1));
+                assertThat(failoverHits.ids()[0], equalTo(701L));
+            }
+        } finally {
+            closeAll(nodes);
+            terminate(executor);
+        }
+    }
+
+    public void testClusterSearchModeSettingValidation() {
+        assertThat(RedisClusterSearchMode.fromString("scatter"), equalTo(RedisClusterSearchMode.SCATTER));
+        assertThat(RedisClusterSearchMode.fromString("COORDINATOR"), equalTo(RedisClusterSearchMode.COORDINATOR));
+        expectThrows(IllegalArgumentException.class, () -> RedisClusterSearchMode.fromString(null));
+        expectThrows(IllegalArgumentException.class, () -> RedisClusterSearchMode.fromString("invalid"));
+        assertThat(RedisKnnSettings.CLUSTER_SEARCH_MODE.get(Settings.EMPTY), equalTo(RedisClusterSearchMode.SCATTER));
+        assertThat(
+            RedisKnnSettings.CLUSTER_SEARCH_MODE.get(Settings.builder().put("redis_knn.cluster.search_mode", "coordinator").build()),
+            equalTo(RedisClusterSearchMode.COORDINATOR)
+        );
     }
 
     private static RedisHitList searchSync(AsyncRedisKnnClient client, int k) throws Exception {

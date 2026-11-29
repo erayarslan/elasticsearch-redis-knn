@@ -169,6 +169,20 @@ public final class RedisKnnSettings {
     );
 
     /**
+     * Cluster query execution strategy: {@code scatter} (default, client-side parallel scatter-gather
+     * across every shard for legacy RediSearch 2.x or independent shards) or {@code coordinator}
+     * (single round-robin {@code FT.SEARCH} per query for Redis 8+ Cluster / Redis Enterprise with
+     * built-in cluster-wide search coordination, eliminating {@code N^2} amplification).
+     */
+    public static final Setting<RedisClusterSearchMode> CLUSTER_SEARCH_MODE = new Setting<>(
+        "redis_knn.cluster.search_mode",
+        RedisClusterSearchMode.SCATTER.getValue(),
+        RedisClusterSearchMode::fromString,
+        Property.NodeScope,
+        Property.Dynamic
+    );
+
+    /**
      * When {@code true}, resolves Redis master(s) and healthy replicas via Redis Sentinel
      * ({@code SENTINEL GET-MASTER-ADDR-BY-NAME} / {@code SENTINEL REPLICAS}). Mutually exclusive
      * with {@link #CLUSTER_ENABLED}.
@@ -251,6 +265,7 @@ public final class RedisKnnSettings {
             CLUSTER_TOPOLOGY_REFRESH_INTERVAL,
             CLUSTER_ALLOW_PARTIAL_RESULTS,
             CLUSTER_READ_FROM,
+            CLUSTER_SEARCH_MODE,
             SENTINEL_ENABLED,
             SENTINEL_MASTER,
             SENTINEL_MASTERS,

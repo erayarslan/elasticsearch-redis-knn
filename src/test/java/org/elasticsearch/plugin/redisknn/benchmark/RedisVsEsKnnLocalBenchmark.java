@@ -416,9 +416,13 @@ public final class RedisVsEsKnnLocalBenchmark {
             esPayloads.put(s3, buildEsKnnPayloads(data, 10, cfg.efSearch(), "cat_0"));
             redisPayloads.put(s3, buildRedisKnnPayloads(data, 10, "cat_0", "@category:{cat_0}"));
 
-            String s4 = String.format(Locale.ROOT, "4. Hybrid (BM25+KNN+Aggs+Rescore, k=%d)", highK);
-            esPayloads.put(s4, buildEsHybridPayloads(data, highK, highEf));
-            redisPayloads.put(s4, buildRedisHybridPayloads(data, highK));
+            String s4 = String.format(Locale.ROOT, "4. Hybrid 2-Hop (BM25+KNN, k=%d)", highK);
+            esPayloads.put(s4, buildEsHybridPayloads(data, highK, highEf, false));
+            redisPayloads.put(s4, buildRedisHybridPayloads(data, highK, false));
+
+            String s5 = String.format(Locale.ROOT, "5. Hybrid Full 2-Hop (BM25+KNN+Aggs+Rescore, k=%d)", highK);
+            esPayloads.put(s5, buildEsHybridPayloads(data, highK, highEf, true));
+            redisPayloads.put(s5, buildRedisHybridPayloads(data, highK, true));
 
             // 7. Global JVM/JIT + HNSW page-cache warmup across all ES nodes before timing Scenario 1
             int globalWarmup = Math.max(100, cfg.warmupIters() * 2);
@@ -431,8 +435,8 @@ public final class RedisVsEsKnnLocalBenchmark {
             String redisSearchPath = "/" + REDIS_KNN_INDEX + "/_search";
             runWorkload(http, esUrls, esSearchPath, esPayloads.get(s1), 4, globalWarmup, true);
             runWorkload(http, esUrls, redisSearchPath, redisPayloads.get(s1), 4, globalWarmup, false);
-            runWorkload(http, esUrls, esSearchPath, esPayloads.get(s4), 4, globalWarmup / 2, true);
-            runWorkload(http, esUrls, redisSearchPath, redisPayloads.get(s4), 4, globalWarmup / 2, false);
+            runWorkload(http, esUrls, esSearchPath, esPayloads.get(s5), 4, globalWarmup / 2, true);
+            runWorkload(http, esUrls, redisSearchPath, redisPayloads.get(s5), 4, globalWarmup / 2, false);
 
             // 8. Run per-scenario warmup & timed measurements across all scenarios and concurrency levels
             List<LatencyStats> results = new ArrayList<>();
@@ -1292,29 +1296,36 @@ public final class RedisVsEsKnnLocalBenchmark {
         return payloads;
     }
 
-    private static String[] buildEsHybridPayloads(Dataset data, int k, int numCandidates) {
+    /**
+     * Builds Elasticsearch's true 2-hop global top-k Hybrid Search payloads using top-level
+     * {@code "knn"} (Hop 1: global {@code KnnSearchPhase} across all shards) combined with
+     * top-level {@code "query"} (Hop 2: BM25 + score merge + optional aggregations & rescore).
+     */
+    private static String[] buildEsHybridPayloads(Dataset data, int k, int numCandidates, boolean withAggsAndRescore) {
         int qCount = data.queryVectors().length;
         String[] payloads = new String[qCount];
         for (int q = 0; q < qCount; q++) {
             StringBuilder sb = new StringBuilder(4096);
-            sb.append("{\"size\":10,\"_source\":[\"ext_id\",\"title\",\"category\",\"price\"],\"query\":{\"bool\":{\"should\":[");
-            sb.append("{\"match\":{\"title\":\"").append(data.queryLexical()[q]).append("\"}},");
-            sb.append("{\"knn\":{\"field\":\"embedding\",\"query_vector\":");
+            sb.append("{\"size\":10,\"_source\":[\"ext_id\",\"title\",\"category\",\"price\"],");
+            sb.append("\"query\":{\"match\":{\"title\":\"").append(data.queryLexical()[q]).append("\"}},");
+            sb.append("\"knn\":{\"field\":\"embedding\",\"query_vector\":");
             appendFloatArrayJson(sb, data.queryVectors()[q]);
             sb.append(",\"k\":").append(k);
             sb.append(",\"num_candidates\":").append(numCandidates);
-            sb.append(",\"boost\":2.0}}");
-            sb.append("],\"minimum_should_match\":1}},");
-            sb.append("\"aggs\":{\"by_category\":{\"terms\":{\"field\":\"category\"}},\"avg_price\":{\"avg\":{\"field\":\"price\"}}},");
-            sb.append("\"rescore\":{\"window_size\":50,\"query\":{\"rescore_query\":{\"match\":{\"title\":\"")
-                .append(data.queryRescore()[q])
-                .append("\"}},\"query_weight\":0.7,\"rescore_query_weight\":1.5}}}");
+            sb.append(",\"boost\":2.0}");
+            if (withAggsAndRescore) {
+                sb.append(",\"aggs\":{\"by_category\":{\"terms\":{\"field\":\"category\"}},\"avg_price\":{\"avg\":{\"field\":\"price\"}}},");
+                sb.append("\"rescore\":{\"window_size\":50,\"query\":{\"rescore_query\":{\"match\":{\"title\":\"")
+                    .append(data.queryRescore()[q])
+                    .append("\"}},\"query_weight\":0.7,\"rescore_query_weight\":1.5}}");
+            }
+            sb.append("}");
             payloads[q] = sb.toString();
         }
         return payloads;
     }
 
-    private static String[] buildRedisHybridPayloads(Dataset data, int k) {
+    private static String[] buildRedisHybridPayloads(Dataset data, int k, boolean withAggsAndRescore) {
         int qCount = data.queryVectors().length;
         String[] payloads = new String[qCount];
         for (int q = 0; q < qCount; q++) {
@@ -1326,11 +1337,14 @@ public final class RedisVsEsKnnLocalBenchmark {
             sb.append(",\"id_field\":\"ext_id\",\"k\":").append(k);
             sb.append(",\"target_index\":\"").append(REDIS_KNN_INDEX).append("\"");
             sb.append(",\"distance_metric\":\"cosine\",\"boost\":2.0,\"fallback_on_error\":false}}");
-            sb.append("],\"minimum_should_match\":1}},");
-            sb.append("\"aggs\":{\"by_category\":{\"terms\":{\"field\":\"category\"}},\"avg_price\":{\"avg\":{\"field\":\"price\"}}},");
-            sb.append("\"rescore\":{\"window_size\":50,\"query\":{\"rescore_query\":{\"match\":{\"title\":\"")
-                .append(data.queryRescore()[q])
-                .append("\"}},\"query_weight\":0.7,\"rescore_query_weight\":1.5}}}");
+            sb.append("],\"minimum_should_match\":1}}");
+            if (withAggsAndRescore) {
+                sb.append(",\"aggs\":{\"by_category\":{\"terms\":{\"field\":\"category\"}},\"avg_price\":{\"avg\":{\"field\":\"price\"}}},");
+                sb.append("\"rescore\":{\"window_size\":50,\"query\":{\"rescore_query\":{\"match\":{\"title\":\"")
+                    .append(data.queryRescore()[q])
+                    .append("\"}},\"query_weight\":0.7,\"rescore_query_weight\":1.5}}");
+            }
+            sb.append("}");
             payloads[q] = sb.toString();
         }
         return payloads;

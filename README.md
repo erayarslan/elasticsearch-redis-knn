@@ -9,7 +9,7 @@ An Elasticsearch `SearchPlugin` that offloads HNSW vector search to an external 
 - **Zero Third-Party Dependencies:** Implements a lightweight, non-blocking RESP2 client over JDK NIO (`Selector` + `SocketChannel`) running on an Elasticsearch-managed `redis_knn` thread pool. Requires only the `outbound_network` plugin entitlement.
 - **Striped Multiplexing & Auto-Pipelining:** Maintains persistent TCP channels per Redis endpoint (`channels_per_node`, default `2`), coalescing concurrent in-flight `FT.SEARCH` commands into single OS `writev` gathering syscalls with per-channel backpressure (`max_in_flight_per_channel`, default `128`).
 - **Open-Source Redis Topologies & Replica Reads:**
-  - **Redis Cluster:** Auto-discovers all shards (masters + replicas) via `CLUSTER SLOTS`, scatters `FT.SEARCH` across every shard in parallel, issues `READONLY` automatically on replica channels, and merges the global top-`k` inside the plugin.
+  - **Redis Cluster:** Auto-discovers all shards (masters + replicas) via `CLUSTER SLOTS`, issues `READONLY` automatically on replica channels, and supports both **`coordinator` mode** (recommended for **Redis 8+ Cluster** with built-in cluster-wide `FT.SEARCH`: round-robins a single `FT.SEARCH` across healthy cluster nodes with failover, eliminating $N^2$ query amplification) and **`scatter` mode** (client-side parallel scatter-gather + `HitGatherer` top-`k` merge for legacy RediSearch 2.x OSS clusters).
   - **Redis Sentinel:** Resolves master(s) and healthy replicas via `SENTINEL GET-MASTER-ADDR-BY-NAME` and `SENTINEL REPLICAS` (single master or multi-shard `sentinel.masters`) with separate optional Sentinel keystore auth and automatic failover refresh.
   - **Static Multi-Master & Standalone:** Direct scatter-gather across a fixed list of Redis nodes or a single Redis host.
 - **Coordinator Shard Partitioning + `writeVLong` Delta Encoding:** On the coordinator node, vector hits are bucketed by Elasticsearch's exact Murmur3 routing formula (`IndexRouting`) into contiguous per-shard slices and serialized over Elasticsearch binary transport using per-slice `writeVLong` delta encoding.
@@ -157,11 +157,15 @@ All topology settings can be placed in `config/elasticsearch.yml` or updated dyn
 
 ### 1. Open-Source Redis Cluster (Recommended for Sharded Vector Search)
 
-Discovers all cluster masters and replicas via `CLUSTER SLOTS`, scatters `FT.SEARCH` across every shard in parallel, automatically sends `READONLY` once per replica connection, and merges the global top-`k` inside the plugin.
+Discovers all cluster masters and replicas via `CLUSTER SLOTS` and automatically sends `READONLY` once per replica connection. Set `redis_knn.cluster.search_mode` according to your Redis version:
+
+- **`coordinator`** *(recommended for Redis 8+ Cluster / Redis Enterprise)*: Redis 8+ already executes `FT.SEARCH` cluster-wide internally. The plugin sends **one** `FT.SEARCH` per query, round-robined across healthy cluster nodes (honoring `read_from`), with automatic failover to another node on transient transport/topology errors—eliminating $N^2$ query amplification.
+- **`scatter`** *(default, for legacy RediSearch 2.x clusters)*: Scatters `FT.SEARCH` to every discovered shard in parallel and merges the global top-`k` inside the plugin.
 
 ```yaml
 # config/elasticsearch.yml
 redis_knn.cluster.enabled: true
+redis_knn.cluster.search_mode: coordinator         # coordinator (Redis 8+) | scatter (RediSearch 2.x, default)
 redis_knn.nodes:
   - "10.0.1.11:6379"
   - "10.0.1.12:6379"
@@ -271,7 +275,8 @@ PUT /_cluster/settings
 | `redis_knn.max_connections` | Integer | `16` | Static | Upper bound (`1`–`1024`) on worker pool sizing and channels per node. |
 | `redis_knn.channels_per_node` | Integer | `2` | Static | Number of striped persistent multiplexed TCP channels per Redis endpoint (`1`–`32`). |
 | `redis_knn.max_in_flight_per_channel` | Integer | `128` | Static | Maximum pipelined in-flight commands per channel before backpressure (`1`–`4096`). |
-| `redis_knn.cluster.enabled` | Boolean | `false` | Dynamic | Enable open-source Redis Cluster discovery (`CLUSTER SLOTS`) and parallel scatter-gather. |
+| `redis_knn.cluster.enabled` | Boolean | `false` | Dynamic | Enable open-source Redis Cluster discovery (`CLUSTER SLOTS`). |
+| `redis_knn.cluster.search_mode` | Enum | `scatter` | Dynamic | Cluster search execution strategy: `coordinator` (single round-robin `FT.SEARCH` with failover for Redis 8+ Cluster / Redis Enterprise) or `scatter` (client-side parallel scatter-gather across every shard for legacy RediSearch 2.x). |
 | `redis_knn.cluster.read_from` | Enum | `master` | Dynamic | Per-shard node selection: `master`, `replica_preferred`, `any`, or `replica_only`. |
 | `redis_knn.cluster.allow_partial_results` | Boolean | `true` | Dynamic | When `true`, return gathered hits from responsive shards if a subset of shards fail (attaching `Warning` + `X-Redis-Knn-Degraded` HTTP headers). |
 | `redis_knn.cluster.topology_refresh_interval` | TimeValue | `30s` | Dynamic | Cache TTL (`100ms`–`24h`) for discovered Redis Cluster or Sentinel topology. |

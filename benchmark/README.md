@@ -10,7 +10,7 @@ This directory contains a self-contained, CPU-pinned Docker Compose benchmark co
    - Same 3 CPU-pinned Elasticsearch 9.2.1 containers with `redis-knn-9.2.1.zip` installed via `bin/elasticsearch-plugin install`
    - `bench_redis_knn` index with **3 primary shards** (`total_shards_per_node = 1`, **no `dense_vector`**, only `ext_id: long` + lexical/filter fields)
    - Paired with a **3-master open-source Redis 8.4.0 Cluster** (`redis-1`, `redis-2`, `redis-3`), each pinned to its own disjoint `cpuset`, running RediSearch HNSW (`TYPE FLOAT32`, `DISTANCE_METRIC COSINE`)
-   - Queried through `redis_knn` → `CLUSTER SLOTS` auto-discovery → parallel striped NIO scatter-gather across all 3 Redis masters → Murmur3 ES shard partitioning → `RedisSliceQuery` (Lucene BKD `PointValues.intersect`)
+   - Queried through `redis_knn` → `CLUSTER SLOTS` auto-discovery → `redis_knn.cluster.search_mode: coordinator` (single round-robin `FT.SEARCH` across all 3 Redis 8.4.0 masters, avoiding $N^2$ amplification) → Murmur3 ES shard partitioning → `RedisSliceQuery` (Lucene BKD `PointValues.intersect`)
 
 ---
 
@@ -51,7 +51,7 @@ This script:
 3. Starts the CPU-pinned 3-ES + 3-Redis-master stack via [benchmark/docker-compose.yml](docker-compose.yml) (installing `redis-knn-9.2.1.zip` into the official `elasticsearch:9.2.1` image via [benchmark/Dockerfile.elasticsearch](Dockerfile.elasticsearch)) and initializes the 3-master Redis Cluster.
 4. Indexes identical datasets into `bench_es_knn` (3 shards), `bench_redis_knn` (3 shards), and all 3 Redis Cluster masters (`redis_bench`).
 5. Verifies exact brute-force ground-truth **Recall@10** and **score parity**.
-6. Runs all 4 scenarios across concurrency levels (`1` and `8` by default) round-robined across all 3 ES nodes, prints a Markdown table, writes JSON results to `benchmark/results/latest.json`, and tears down the Docker Compose stack on exit.
+6. Runs all 5 scenarios across concurrency levels (`1` and `8` by default) round-robined across all 3 ES nodes, prints a Markdown table, writes JSON results to `benchmark/results/latest.json`, and tears down the Docker Compose stack on exit.
 
 ### Common Customizations
 
@@ -98,5 +98,5 @@ docker compose -f benchmark/docker-compose.yml down -v
 When executed, the runner prints:
 - Indexing time, force-merge time, total 3-shard Elasticsearch index disk size, and total 3-master Redis memory usage (`used_memory` / `RSS`).
 - Exact brute-force ground-truth `Recall@10` for both engines and `max |score_es - score_redis|` across overlapping hits.
-- A Markdown comparison table of QPS and latency (`avg`, `p50`, `p95`, `p99`, `max`) across all 4 scenarios (`Pure KNN`, `High-K KNN`, `Filtered KNN`, `Hybrid BM25+KNN+Aggs+Rescore`) and configured concurrency levels.
+- A Markdown comparison table of QPS and latency (`avg`, `p50`, `p95`, `p99`, `max`) across all 5 scenarios (`Pure KNN`, `High-K KNN`, `Filtered KNN`, `Hybrid 2-Hop BM25+KNN`, `Hybrid Full 2-Hop BM25+KNN+Aggs+Rescore`) and configured concurrency levels. Both engines execute true 2-hop global top-k Hybrid Search (Elasticsearch top-level `"knn" + "query"` vs. `redis_knn` coordinator rewrite + `QueryPhase`).
 - A machine-readable JSON report at `benchmark/results/latest.json` (or `--output-json=<path>`).
