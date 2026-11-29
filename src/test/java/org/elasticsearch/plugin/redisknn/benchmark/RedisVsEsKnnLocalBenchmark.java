@@ -467,26 +467,26 @@ public final class RedisVsEsKnnLocalBenchmark {
 
             String s1 = String.format(Locale.ROOT, "1. Pure KNN (k=%d, ef=%d)", lowK, cfg.efSearch());
             esPayloads.put(s1, buildEsKnnPayloads(data, lowK, cfg.efSearch(), null));
-            redisPayloads.put(s1, buildRedisKnnPayloads(data, lowK, null, null));
+            redisPayloads.put(s1, buildRedisKnnPayloads(data, lowK, cfg.efSearch(), null, null, null));
 
             String s2 = String.format(Locale.ROOT, "2. High-K KNN (k=%d, ef=%d)", highK, highEf);
             esPayloads.put(s2, buildEsKnnPayloads(data, highK, highEf, null));
-            redisPayloads.put(s2, buildRedisKnnPayloads(data, highK, null, null));
+            redisPayloads.put(s2, buildRedisKnnPayloads(data, highK, highEf, null, null, null));
 
             String s3 = String.format(Locale.ROOT, "3. Filtered KNN (10%% cat_0, k=%d, ef=%d)", lowK, cfg.efSearch());
             esPayloads.put(s3, buildEsKnnPayloads(data, lowK, cfg.efSearch(), "cat_0"));
-            redisPayloads.put(s3, buildRedisKnnPayloads(data, lowK, "cat_0", "@category:{cat_0}"));
+            redisPayloads.put(s3, buildRedisKnnPayloads(data, lowK, cfg.efSearch(), "cat_0", "@category:{cat_0}", "batches"));
 
             String s4 = String.format(Locale.ROOT, "4. Hybrid 2-Hop (BM25+KNN, k=%d)", highK);
             esPayloads.put(s4, buildEsHybridPayloads(data, highK, highEf, false));
-            redisPayloads.put(s4, buildRedisHybridPayloads(data, highK, false));
+            redisPayloads.put(s4, buildRedisHybridPayloads(data, highK, highEf, false));
 
             String s5 = String.format(Locale.ROOT, "5. Hybrid Full 2-Hop (BM25+KNN+Aggs+Rescore, k=%d)", highK);
             esPayloads.put(s5, buildEsHybridPayloads(data, highK, highEf, true));
-            redisPayloads.put(s5, buildRedisHybridPayloads(data, highK, true));
+            redisPayloads.put(s5, buildRedisHybridPayloads(data, highK, highEf, true));
 
             // 7. Global JVM/JIT + HNSW page-cache warmup across all ES nodes before timing Scenario 1
-            int globalWarmup = Math.max(100, cfg.warmupIters() * 2);
+            int globalWarmup = cfg.warmupIters() > 0 ? Math.max(300 * esUrls.size(), cfg.warmupIters() * 6) : 0;
             System.out.printf(
                 Locale.ROOT,
                 "%nRunning global JIT & cache warmup (%d requests/engine across pure + hybrid queries)...%n",
@@ -585,8 +585,7 @@ public final class RedisVsEsKnnLocalBenchmark {
             .put("redis_knn.fallback_on_error", false);
         if (cfg.redisNodes().size() > 1) {
             List<String> nodeSpecs = cfg.redisNodes().stream().map(RedisEndpoint::toString).toList();
-            builder.put("redis_knn.cluster.enabled", true)
-                .put("redis_knn.cluster.search_mode", "coordinator")
+            builder.put("redis_knn.cluster.enabled", false)
                 .putList("redis_knn.nodes", nodeSpecs);
         }
         Settings settings = builder.build();
@@ -1004,10 +1003,11 @@ public final class RedisVsEsKnnLocalBenchmark {
         int numNodes = nodes.size();
         int initialCapPerNode = Math.max(100, (cfg.docs() + numNodes - 1) / numNodes);
 
-        // 1. Collect cluster node IDs (if multi-master), drop existing index cleanly across the cluster,
-        //    and create the RediSearch HNSW index without triggering Redis 8 cluster-gossip drop/create races.
+        // 1. Detect whether Redis nodes run as independent standalone shards (cluster-enabled no,
+        //    coordinated by redis_knn scatter-gather) or legacy cluster-enabled shards.
         int[] slotToMaster = new int[16384];
         Map<String, Integer> nodeIdToIdx = new HashMap<>();
+        boolean redisClusterMode = false;
 
         if (numNodes > 1) {
             for (int m = 0; m < numNodes; m++) {
@@ -1017,23 +1017,43 @@ public final class RedisVsEsKnnLocalBenchmark {
                     BufferedInputStream in = new BufferedInputStream(socket.getInputStream(), 1 << 16);
                     Object myIdObj = sendSyncRedis(out, in, ascii("CLUSTER"), ascii("MYID"));
                     if (myIdObj instanceof RespError err) {
+                        String msg = err.message().toLowerCase(Locale.ROOT);
+                        if (msg.contains("cluster support disabled")) {
+                            if (m > 0 && redisClusterMode) {
+                                throw new IllegalStateException("Mixed clustered and standalone Redis nodes configured: " + nodes);
+                            }
+                            redisClusterMode = false;
+                            continue;
+                        }
                         throw new IllegalStateException("CLUSTER MYID failed on " + ep + ": " + err.message());
                     }
+                    if (m > 0 && redisClusterMode == false) {
+                        throw new IllegalStateException("Mixed standalone and clustered Redis nodes configured: " + nodes);
+                    }
+                    redisClusterMode = true;
                     nodeIdToIdx.put(respToString(myIdObj).trim(), m);
                 }
             }
-            // Drop once on master 0 and wait until absence propagates to every cluster master.
-            dropRedisIndex(nodes.get(0));
-            waitForRedisIndexState(nodes, false);
-            // Create once on master 0 (cluster-replicated in Redis 8) and wait until every master sees the schema.
-            createRedisIndex(nodes.get(0), cfg, initialCapPerNode);
-            waitForRedisIndexState(nodes, true);
+            if (redisClusterMode) {
+                // Drop once on master 0 and wait until absence propagates to every cluster master.
+                dropRedisIndex(nodes.get(0));
+                waitForRedisIndexState(nodes, false);
+                // Create once on master 0 and wait until every master sees the schema.
+                createRedisIndex(nodes.get(0), cfg, initialCapPerNode);
+                waitForRedisIndexState(nodes, true);
+            } else {
+                // Independent standalone Redis shards: drop & create local index on each shard.
+                for (RedisEndpoint ep : nodes) {
+                    dropRedisIndex(ep);
+                    createRedisIndex(ep, cfg, initialCapPerNode);
+                }
+            }
         } else {
             dropRedisIndex(nodes.get(0));
             createRedisIndex(nodes.get(0), cfg, initialCapPerNode);
         }
 
-        if (numNodes > 1) {
+        if (numNodes > 1 && redisClusterMode) {
             Arrays.fill(slotToMaster, -1);
             try (Socket socket = openRedisSocket(nodes.get(0), 10_000)) {
                 BufferedOutputStream out = new BufferedOutputStream(socket.getOutputStream(), 1 << 16);
@@ -1066,14 +1086,21 @@ public final class RedisVsEsKnnLocalBenchmark {
             }
         }
 
-        // 2. Bucket document IDs by owning Redis Cluster master and pipeline HSETs in parallel
+        // 2. Bucket document IDs by owning Redis shard and pipeline HSETs in parallel
         List<List<Integer>> docsPerMaster = new ArrayList<>(numNodes);
         for (int m = 0; m < numNodes; m++) {
             docsPerMaster.add(new ArrayList<>(initialCapPerNode));
         }
         int totalDocs = data.docVectors().length;
         for (int i = 0; i < totalDocs; i++) {
-            int masterIdx = numNodes == 1 ? 0 : slotToMaster[redisClusterHashSlot("doc:" + i)];
+            int masterIdx;
+            if (numNodes == 1) {
+                masterIdx = 0;
+            } else if (redisClusterMode) {
+                masterIdx = slotToMaster[redisClusterHashSlot("doc:" + i)];
+            } else {
+                masterIdx = i % numNodes;
+            }
             docsPerMaster.get(masterIdx).add(i);
         }
 
@@ -1201,9 +1228,15 @@ public final class RedisVsEsKnnLocalBenchmark {
                 }
                 if (nodes.size() > 1) {
                     Object infoObj = sendSyncRedis(out, in, ascii("CLUSTER"), ascii("INFO"));
-                    String info = respToString(infoObj);
-                    if (info.contains("cluster_state:ok") == false) {
-                        throw new IllegalStateException("Redis Cluster not healthy on " + ep + ": " + info);
+                    if (infoObj instanceof RespError err) {
+                        if (err.message().toLowerCase(Locale.ROOT).contains("cluster support disabled") == false) {
+                            throw new IllegalStateException("Redis CLUSTER INFO error on " + ep + ": " + err.message());
+                        }
+                    } else {
+                        String info = respToString(infoObj);
+                        if (info.contains("cluster_state:ok") == false) {
+                            throw new IllegalStateException("Redis Cluster not healthy on " + ep + ": " + info);
+                        }
                     }
                 }
             } catch (IOException e) {
@@ -1244,7 +1277,7 @@ public final class RedisVsEsKnnLocalBenchmark {
         int sample = cfg.recallSample();
         int k = Math.min(10, cfg.docs());
         String[] esPayloads = buildEsKnnPayloads(data, k, cfg.efSearch(), null);
-        String[] redisPayloads = buildRedisKnnPayloads(data, k, null, null);
+        String[] redisPayloads = buildRedisKnnPayloads(data, k, cfg.efSearch(), null, null, null);
 
         double esRecallSum = 0.0;
         double redisRecallSum = 0.0;
@@ -1378,7 +1411,14 @@ public final class RedisVsEsKnnLocalBenchmark {
         return payloads;
     }
 
-    private static String[] buildRedisKnnPayloads(Dataset data, int k, String esCategoryFilter, String redisFilter) {
+    private static String[] buildRedisKnnPayloads(
+        Dataset data,
+        int k,
+        int efRuntime,
+        String esCategoryFilter,
+        String redisFilter,
+        String hybridPolicy
+    ) {
         int qCount = data.queryVectors().length;
         String[] payloads = new String[qCount];
         for (int q = 0; q < qCount; q++) {
@@ -1393,10 +1433,15 @@ public final class RedisVsEsKnnLocalBenchmark {
             sb.append("\"vector\":");
             appendFloatArrayJson(sb, data.queryVectors()[q]);
             sb.append(",\"id_field\":\"ext_id\"");
+            sb.append(",\"key_id_prefix\":\"doc:\"");
             sb.append(",\"k\":").append(k);
+            sb.append(",\"ef_runtime\":").append(efRuntime);
             sb.append(",\"target_index\":\"").append(REDIS_KNN_INDEX).append("\"");
             if (redisFilter != null) {
                 sb.append(",\"redis_filter\":\"").append(redisFilter).append("\"");
+            }
+            if (hybridPolicy != null) {
+                sb.append(",\"hybrid_policy\":\"").append(hybridPolicy).append("\"");
             }
             sb.append(",\"distance_metric\":\"cosine\",\"fallback_on_error\":false}}");
             if (esCategoryFilter != null) {
@@ -1437,7 +1482,7 @@ public final class RedisVsEsKnnLocalBenchmark {
         return payloads;
     }
 
-    private static String[] buildRedisHybridPayloads(Dataset data, int k, boolean withAggsAndRescore) {
+    private static String[] buildRedisHybridPayloads(Dataset data, int k, int efRuntime, boolean withAggsAndRescore) {
         int qCount = data.queryVectors().length;
         String[] payloads = new String[qCount];
         for (int q = 0; q < qCount; q++) {
@@ -1446,7 +1491,8 @@ public final class RedisVsEsKnnLocalBenchmark {
             sb.append("{\"match\":{\"title\":\"").append(data.queryLexical()[q]).append("\"}},");
             sb.append("{\"redis_knn\":{\"index\":\"").append(REDIS_FT_INDEX).append("\",\"vector_field\":\"embedding\",\"vector\":");
             appendFloatArrayJson(sb, data.queryVectors()[q]);
-            sb.append(",\"id_field\":\"ext_id\",\"k\":").append(k);
+            sb.append(",\"id_field\":\"ext_id\",\"key_id_prefix\":\"doc:\",\"k\":").append(k);
+            sb.append(",\"ef_runtime\":").append(efRuntime);
             sb.append(",\"target_index\":\"").append(REDIS_KNN_INDEX).append("\"");
             sb.append(",\"distance_metric\":\"cosine\",\"boost\":2.0,\"fallback_on_error\":false}}");
             sb.append("],\"minimum_should_match\":1}}");
@@ -1626,7 +1672,7 @@ public final class RedisVsEsKnnLocalBenchmark {
     }
 
     private static String httpRequest(HttpClient http, String method, String url, String body, boolean ignore404) throws Exception {
-        HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofMinutes(2));
+        HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofMinutes(15));
         if (body != null) {
             builder.header("Content-Type", "application/json");
             builder.method(method, HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8));

@@ -38,11 +38,8 @@ import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentParser;
 
 import java.io.IOException;
-import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collections;
 import java.util.HashMap;
-import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
@@ -69,6 +66,8 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
     public static final int DEFAULT_K = 1000;
     public static final int MIN_K = 1;
     public static final int MAX_K = 10000;
+    public static final int MIN_EF_RUNTIME = 1;
+    public static final int MAX_EF_RUNTIME = 100_000;
     public static final int MAX_VECTOR_DIMS = 4096;
     public static final int MAX_IDENTIFIER_LENGTH = 256;
     public static final int MAX_REDIS_FILTER_LENGTH = 4096;
@@ -77,13 +76,33 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
     public static final String DEFAULT_REDIS_FILTER = "*";
     public static final DistanceMetric DEFAULT_DISTANCE_METRIC = DistanceMetric.COSINE;
 
+    private static final int REWRITE_STATE_STRIPES = 64;
+
+    private static final class RewriteStripe extends WeakHashMap<QueryRewriteContext, RequestRewriteState> {}
+
     /**
-     * Per-request rewrite deduplication and fanout guard keyed weakly by {@link QueryRewriteContext}
-     * (reclaimed automatically as soon as the search request completes).
+     * Striped per-request rewrite deduplication and fanout guard keyed weakly by {@link QueryRewriteContext}
+     * (reclaimed automatically as soon as the search request completes, avoiding single-lock contention).
      */
-    private static final Map<QueryRewriteContext, RequestRewriteState> REQUEST_REWRITE_STATES = Collections.synchronizedMap(
-        new WeakHashMap<>()
-    );
+    private static final RewriteStripe[] REQUEST_REWRITE_STRIPES = new RewriteStripe[REWRITE_STATE_STRIPES];
+
+    static {
+        for (int i = 0; i < REWRITE_STATE_STRIPES; i++) {
+            REQUEST_REWRITE_STRIPES[i] = new RewriteStripe();
+        }
+    }
+
+    private static RequestRewriteState getOrCreateRewriteState(QueryRewriteContext context) {
+        RewriteStripe stripe = REQUEST_REWRITE_STRIPES[System.identityHashCode(context) & (REWRITE_STATE_STRIPES - 1)];
+        synchronized (stripe) {
+            RequestRewriteState existing = stripe.get(context);
+            if (existing == null) {
+                existing = new RequestRewriteState();
+                stripe.put(context, existing);
+            }
+            return existing;
+        }
+    }
 
     private static final class RequestRewriteState {
         private final Map<QueryDedupKey, SetOnce<RewrittenResult>> holders = new HashMap<>();
@@ -118,6 +137,12 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
         private final DistanceMetric distanceMetric;
         @Nullable
         private final Boolean fallbackOnError;
+        @Nullable
+        private final String keyIdPrefix;
+        @Nullable
+        private final Integer efRuntime;
+        @Nullable
+        private final RedisHybridPolicy hybridPolicy;
         private final int hash;
 
         QueryDedupKey(RedisKnnQueryBuilder qb) {
@@ -130,7 +155,22 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
             this.redisFilter = qb.redisFilter;
             this.distanceMetric = qb.distanceMetric;
             this.fallbackOnError = qb.fallbackOnError;
-            int h = Objects.hash(index, vectorField, idField, k, targetIndex, redisFilter, distanceMetric, fallbackOnError);
+            this.keyIdPrefix = qb.keyIdPrefix;
+            this.efRuntime = qb.efRuntime;
+            this.hybridPolicy = qb.hybridPolicy;
+            int h = Objects.hash(
+                index,
+                vectorField,
+                idField,
+                k,
+                targetIndex,
+                redisFilter,
+                distanceMetric,
+                fallbackOnError,
+                keyIdPrefix,
+                efRuntime,
+                hybridPolicy
+            );
             this.hash = 31 * h + Arrays.hashCode(vector);
         }
 
@@ -144,12 +184,15 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
             }
             return k == other.k
                 && distanceMetric == other.distanceMetric
+                && hybridPolicy == other.hybridPolicy
                 && Objects.equals(index, other.index)
                 && Objects.equals(vectorField, other.vectorField)
                 && Objects.equals(idField, other.idField)
                 && Objects.equals(targetIndex, other.targetIndex)
                 && Objects.equals(redisFilter, other.redisFilter)
                 && Objects.equals(fallbackOnError, other.fallbackOnError)
+                && Objects.equals(keyIdPrefix, other.keyIdPrefix)
+                && Objects.equals(efRuntime, other.efRuntime)
                 && Arrays.equals(vector, other.vector);
         }
 
@@ -168,6 +211,9 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
     public static final ParseField REDIS_FILTER_FIELD = new ParseField("redis_filter");
     public static final ParseField DISTANCE_METRIC_FIELD = new ParseField("distance_metric");
     public static final ParseField FALLBACK_ON_ERROR_FIELD = new ParseField("fallback_on_error");
+    public static final ParseField KEY_ID_PREFIX_FIELD = new ParseField("key_id_prefix");
+    public static final ParseField EF_RUNTIME_FIELD = new ParseField("ef_runtime");
+    public static final ParseField HYBRID_POLICY_FIELD = new ParseField("hybrid_policy");
 
     private final String index;
     private final String vectorField;
@@ -180,6 +226,12 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
     private final DistanceMetric distanceMetric;
     @Nullable
     private final Boolean fallbackOnError;
+    @Nullable
+    private final String keyIdPrefix;
+    @Nullable
+    private final Integer efRuntime;
+    @Nullable
+    private final RedisHybridPolicy hybridPolicy;
 
     @Nullable
     private final Supplier<RedisKnnService> serviceSupplier;
@@ -189,7 +241,23 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
     private record RewrittenResult(RedisScoreQueryBuilder scoreQuery, @Nullable String degradationWarning) {}
 
     public RedisKnnQueryBuilder(String index, String vectorField, float[] vector, String idField) {
-        this(index, vectorField, vector, idField, DEFAULT_K, null, DEFAULT_REDIS_FILTER, DEFAULT_DISTANCE_METRIC, null, null, null);
+        this(
+            index,
+            vectorField,
+            vector,
+            idField,
+            DEFAULT_K,
+            null,
+            DEFAULT_REDIS_FILTER,
+            DEFAULT_DISTANCE_METRIC,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            true
+        );
     }
 
     public RedisKnnQueryBuilder(
@@ -202,7 +270,7 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
         String redisFilter,
         DistanceMetric distanceMetric
     ) {
-        this(index, vectorField, vector, idField, k, targetIndex, redisFilter, distanceMetric, null, null, null);
+        this(index, vectorField, vector, idField, k, targetIndex, redisFilter, distanceMetric, null, null, null, null, null, null, true);
     }
 
     public RedisKnnQueryBuilder(
@@ -216,7 +284,23 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
         DistanceMetric distanceMetric,
         @Nullable Supplier<RedisKnnService> serviceSupplier
     ) {
-        this(index, vectorField, vector, idField, k, targetIndex, redisFilter, distanceMetric, null, serviceSupplier, null);
+        this(
+            index,
+            vectorField,
+            vector,
+            idField,
+            k,
+            targetIndex,
+            redisFilter,
+            distanceMetric,
+            null,
+            null,
+            null,
+            null,
+            serviceSupplier,
+            null,
+            true
+        );
     }
 
     public RedisKnnQueryBuilder(
@@ -231,7 +315,57 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
         @Nullable Boolean fallbackOnError,
         @Nullable Supplier<RedisKnnService> serviceSupplier
     ) {
-        this(index, vectorField, vector, idField, k, targetIndex, redisFilter, distanceMetric, fallbackOnError, serviceSupplier, null);
+        this(
+            index,
+            vectorField,
+            vector,
+            idField,
+            k,
+            targetIndex,
+            redisFilter,
+            distanceMetric,
+            fallbackOnError,
+            null,
+            null,
+            null,
+            serviceSupplier,
+            null,
+            true
+        );
+    }
+
+    public RedisKnnQueryBuilder(
+        String index,
+        String vectorField,
+        float[] vector,
+        String idField,
+        int k,
+        @Nullable String targetIndex,
+        String redisFilter,
+        DistanceMetric distanceMetric,
+        @Nullable Boolean fallbackOnError,
+        @Nullable String keyIdPrefix,
+        @Nullable Integer efRuntime,
+        @Nullable RedisHybridPolicy hybridPolicy,
+        @Nullable Supplier<RedisKnnService> serviceSupplier
+    ) {
+        this(
+            index,
+            vectorField,
+            vector,
+            idField,
+            k,
+            targetIndex,
+            redisFilter,
+            distanceMetric,
+            fallbackOnError,
+            keyIdPrefix,
+            efRuntime,
+            hybridPolicy,
+            serviceSupplier,
+            null,
+            true
+        );
     }
 
     private RedisKnnQueryBuilder(
@@ -244,8 +378,12 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
         String redisFilter,
         DistanceMetric distanceMetric,
         @Nullable Boolean fallbackOnError,
+        @Nullable String keyIdPrefix,
+        @Nullable Integer efRuntime,
+        @Nullable RedisHybridPolicy hybridPolicy,
         @Nullable Supplier<RedisKnnService> serviceSupplier,
-        @Nullable SetOnce<RewrittenResult> rewrittenHolder
+        @Nullable SetOnce<RewrittenResult> rewrittenHolder,
+        boolean cloneVector
     ) {
         validateIdentifier("index", index);
         validateIdentifier("vector_field", vectorField);
@@ -263,10 +401,19 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
         }
         validateRedisFilter(redisFilter);
         Objects.requireNonNull(distanceMetric, "[" + NAME + "] distance_metric must not be null");
+        String normalizedKeyIdPrefix = (keyIdPrefix != null && keyIdPrefix.isBlank()) ? null : keyIdPrefix;
+        if (normalizedKeyIdPrefix != null) {
+            validateOptionalBoundedString("key_id_prefix", normalizedKeyIdPrefix);
+        }
+        if (efRuntime != null && (efRuntime < MIN_EF_RUNTIME || efRuntime > MAX_EF_RUNTIME)) {
+            throw new IllegalArgumentException(
+                "[" + NAME + "] parameter [ef_runtime] must be between [" + MIN_EF_RUNTIME + "] and [" + MAX_EF_RUNTIME + "], got [" + efRuntime + "]"
+            );
+        }
 
         this.index = index;
         this.vectorField = vectorField;
-        this.vector = vector.clone();
+        this.vector = cloneVector ? vector.clone() : vector;
         this.idField = idField;
         this.k = k;
         String normalizedTarget = (targetIndex != null && targetIndex.isBlank()) ? null : targetIndex;
@@ -277,6 +424,9 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
         this.redisFilter = redisFilter;
         this.distanceMetric = distanceMetric;
         this.fallbackOnError = fallbackOnError;
+        this.keyIdPrefix = normalizedKeyIdPrefix;
+        this.efRuntime = efRuntime;
+        this.hybridPolicy = hybridPolicy;
         this.serviceSupplier = serviceSupplier;
         this.rewrittenHolder = rewrittenHolder;
     }
@@ -309,6 +459,10 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
         this.redisFilter = in.readString();
         this.distanceMetric = DistanceMetric.readFrom(in);
         this.fallbackOnError = in.readOptionalBoolean();
+        String rawKeyIdPrefix = in.readOptionalString();
+        this.keyIdPrefix = (rawKeyIdPrefix != null && rawKeyIdPrefix.isBlank()) ? null : rawKeyIdPrefix;
+        this.efRuntime = in.readOptionalVInt();
+        this.hybridPolicy = in.readOptionalWriteable(RedisHybridPolicy::readFrom);
         this.serviceSupplier = serviceSupplier;
         this.rewrittenHolder = null;
         validateAfterRead();
@@ -329,6 +483,12 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
         }
         if (targetIndex != null) {
             validateOptionalBoundedString("target_index", targetIndex);
+        }
+        if (keyIdPrefix != null) {
+            validateOptionalBoundedString("key_id_prefix", keyIdPrefix);
+        }
+        if (efRuntime != null && (efRuntime < MIN_EF_RUNTIME || efRuntime > MAX_EF_RUNTIME)) {
+            throw new IllegalArgumentException("[" + NAME + "] deserialized invalid ef_runtime [" + efRuntime + "]");
         }
         validateRedisFilter(redisFilter);
     }
@@ -520,6 +680,9 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
         out.writeString(redisFilter);
         distanceMetric.writeTo(out);
         out.writeOptionalBoolean(fallbackOnError);
+        out.writeOptionalString(keyIdPrefix);
+        out.writeOptionalVInt(efRuntime);
+        out.writeOptionalWriteable(hybridPolicy);
     }
 
     public String index() {
@@ -560,6 +723,21 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
         return fallbackOnError;
     }
 
+    @Nullable
+    public String keyIdPrefix() {
+        return keyIdPrefix;
+    }
+
+    @Nullable
+    public Integer efRuntime() {
+        return efRuntime;
+    }
+
+    @Nullable
+    public RedisHybridPolicy hybridPolicy() {
+        return hybridPolicy;
+    }
+
     @Override
     protected void doXContent(XContentBuilder builder, Params params) throws IOException {
         builder.startObject(NAME);
@@ -575,6 +753,15 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
         builder.field(DISTANCE_METRIC_FIELD.getPreferredName(), distanceMetric.getValue());
         if (fallbackOnError != null) {
             builder.field(FALLBACK_ON_ERROR_FIELD.getPreferredName(), fallbackOnError);
+        }
+        if (keyIdPrefix != null) {
+            builder.field(KEY_ID_PREFIX_FIELD.getPreferredName(), keyIdPrefix);
+        }
+        if (efRuntime != null) {
+            builder.field(EF_RUNTIME_FIELD.getPreferredName(), efRuntime);
+        }
+        if (hybridPolicy != null) {
+            builder.field(HYBRID_POLICY_FIELD.getPreferredName(), hybridPolicy.getValue());
         }
         boostAndQueryNameToXContent(builder);
         builder.endObject();
@@ -595,6 +782,9 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
         String redisFilter = DEFAULT_REDIS_FILTER;
         DistanceMetric distanceMetric = DEFAULT_DISTANCE_METRIC;
         Boolean fallbackOnError = null;
+        String keyIdPrefix = null;
+        Integer efRuntime = null;
+        RedisHybridPolicy hybridPolicy = null;
         float boost = DEFAULT_BOOST;
         String queryName = null;
 
@@ -605,7 +795,8 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
                 currentFieldName = parser.currentName();
             } else if (token == XContentParser.Token.START_ARRAY) {
                 if (VECTOR_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
-                    List<Float> values = new ArrayList<>();
+                    float[] buf = new float[384];
+                    int len = 0;
                     while ((token = parser.nextToken()) != null && token != XContentParser.Token.END_ARRAY) {
                         if (token != XContentParser.Token.VALUE_NUMBER) {
                             throw new ParsingException(
@@ -613,18 +804,18 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
                                 "[" + NAME + "] [vector] elements must be numbers, got [" + token + "]"
                             );
                         }
-                        if (values.size() >= MAX_VECTOR_DIMS) {
+                        if (len >= MAX_VECTOR_DIMS) {
                             throw new ParsingException(
                                 parser.getTokenLocation(),
                                 "[" + NAME + "] [vector] length exceeds maximum [" + MAX_VECTOR_DIMS + "]"
                             );
                         }
-                        values.add(parser.floatValue());
+                        if (len == buf.length) {
+                            buf = Arrays.copyOf(buf, Math.min(MAX_VECTOR_DIMS, buf.length * 2));
+                        }
+                        buf[len++] = parser.floatValue();
                     }
-                    vector = new float[values.size()];
-                    for (int i = 0; i < values.size(); i++) {
-                        vector[i] = values.get(i);
-                    }
+                    vector = (len == buf.length) ? buf : Arrays.copyOf(buf, len);
                 } else {
                     throw new ParsingException(
                         parser.getTokenLocation(),
@@ -636,6 +827,12 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
                     targetIndex = null;
                 } else if (FALLBACK_ON_ERROR_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
                     fallbackOnError = null;
+                } else if (KEY_ID_PREFIX_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
+                    keyIdPrefix = null;
+                } else if (EF_RUNTIME_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
+                    efRuntime = null;
+                } else if (HYBRID_POLICY_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
+                    hybridPolicy = null;
                 } else if (NAME_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
                     queryName = null;
                 } else {
@@ -668,6 +865,13 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
                         );
                     }
                     fallbackOnError = parser.booleanValue();
+                } else if (KEY_ID_PREFIX_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
+                    keyIdPrefix = requireStringToken(parser, token, currentFieldName);
+                } else if (EF_RUNTIME_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
+                    requireNumberToken(parser, token, currentFieldName);
+                    efRuntime = parser.intValue();
+                } else if (HYBRID_POLICY_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
+                    hybridPolicy = RedisHybridPolicy.fromString(requireStringToken(parser, token, currentFieldName));
                 } else if (BOOST_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
                     requireNumberToken(parser, token, currentFieldName);
                     boost = parser.floatValue();
@@ -716,7 +920,12 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
             redisFilter,
             distanceMetric,
             fallbackOnError,
-            serviceSupplier
+            keyIdPrefix,
+            efRuntime,
+            hybridPolicy,
+            serviceSupplier,
+            null,
+            false
         ).boost(boost).queryName(queryName);
     }
 
@@ -753,7 +962,7 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
 
         // Pass 1: deduplicate identical clauses within the same QueryRewriteContext and cap total
         // distinct Redis KNN clauses per request before registering the async Redis KNN query.
-        RequestRewriteState rewriteState = REQUEST_REWRITE_STATES.computeIfAbsent(context, k -> new RequestRewriteState());
+        RequestRewriteState rewriteState = getOrCreateRewriteState(context);
         DedupLookup lookup = rewriteState.getOrCreate(new QueryDedupKey(this));
         final SetOnce<RewrittenResult> holder = lookup.holder();
         if (lookup.isNew()) {
@@ -775,6 +984,9 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
                         targetIndex,
                         redisFilter,
                         distanceMetric,
+                        keyIdPrefix,
+                        efRuntime,
+                        hybridPolicy,
                         new ActionListener<>() {
                             @Override
                             public void onResponse(RedisKnnService.PartitionResult result) {
@@ -826,8 +1038,12 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
             redisFilter,
             distanceMetric,
             fallbackOnError,
+            keyIdPrefix,
+            efRuntime,
+            hybridPolicy,
             serviceSupplier,
-            holder
+            holder,
+            false
         ).boost(boost).queryName(queryName);
     }
 
@@ -927,12 +1143,27 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
             && Objects.equals(targetIndex, other.targetIndex)
             && Objects.equals(redisFilter, other.redisFilter)
             && distanceMetric == other.distanceMetric
-            && Objects.equals(fallbackOnError, other.fallbackOnError);
+            && Objects.equals(fallbackOnError, other.fallbackOnError)
+            && Objects.equals(keyIdPrefix, other.keyIdPrefix)
+            && Objects.equals(efRuntime, other.efRuntime)
+            && hybridPolicy == other.hybridPolicy;
     }
 
     @Override
     protected int doHashCode() {
-        int h = Objects.hash(index, vectorField, idField, k, targetIndex, redisFilter, distanceMetric, fallbackOnError);
+        int h = Objects.hash(
+            index,
+            vectorField,
+            idField,
+            k,
+            targetIndex,
+            redisFilter,
+            distanceMetric,
+            fallbackOnError,
+            keyIdPrefix,
+            efRuntime,
+            hybridPolicy
+        );
         h = 31 * h + Arrays.hashCode(vector);
         return h;
     }

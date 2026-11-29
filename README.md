@@ -155,29 +155,25 @@ All topology settings can be placed in `config/elasticsearch.yml` or updated dyn
 
 > **Note:** `redis_knn.cluster.enabled` and `redis_knn.sentinel.enabled` are mutually exclusive.
 
-### 1. Open-Source Redis Cluster (Recommended for Sharded Vector Search)
+### 1. Sharded Standalone Redis Nodes (Recommended for Redis 8+)
 
-Discovers all cluster masters and replicas via `CLUSTER SLOTS` and automatically sends `READONLY` once per replica connection. Set `redis_knn.cluster.search_mode` according to your Redis version:
-
-- **`coordinator`** *(recommended for Redis 8+ Cluster / Redis Enterprise)*: Redis 8+ already executes `FT.SEARCH` cluster-wide internally. The plugin sends **one** `FT.SEARCH` per query, round-robined across healthy cluster nodes (honoring `read_from`), with automatic failover to another node on transient transport/topology errors—eliminating $N^2$ query amplification.
-- **`scatter`** *(default, for legacy RediSearch 2.x clusters)*: Scatters `FT.SEARCH` to every discovered shard in parallel and merges the global top-`k` inside the plugin.
+`redis_knn` always coordinates parallel scatter-gather and global top-`k` merging itself via `HitGatherer` over striped non-blocking NIO channels. For Redis 8+, run independent standalone Redis shards (`cluster-enabled no`) and configure `redis_knn.nodes` with `redis_knn.cluster.enabled: false` to avoid RediSearch's internal cluster coordinator hop and CPU overhead:
 
 ```yaml
 # config/elasticsearch.yml
-redis_knn.cluster.enabled: true
-redis_knn.cluster.search_mode: coordinator         # coordinator (Redis 8+) | scatter (RediSearch 2.x, default)
+redis_knn.cluster.enabled: false
 redis_knn.nodes:
   - "10.0.1.11:6379"
   - "10.0.1.12:6379"
   - "10.0.1.13:6379"
-redis_knn.cluster.read_from: replica_preferred   # master | replica_preferred | any | replica_only
 redis_knn.cluster.allow_partial_results: true
-redis_knn.cluster.topology_refresh_interval: 30s
 redis_knn.timeout: 50ms
 redis_knn.fallback_on_error: true
-redis_knn.channels_per_node: 2
-redis_knn.max_in_flight_per_channel: 128
+redis_knn.channels_per_node: 4
+redis_knn.max_in_flight_per_channel: 256
 ```
+
+For legacy RediSearch 2.x clusters without built-in cluster coordination, set `redis_knn.cluster.enabled: true` to discover shards via `CLUSTER SLOTS` (with `redis_knn.cluster.read_from` and automatic `READONLY` on replicas) while `redis_knn` still performs parallel scatter-gather across every shard.
 
 ### 2. Redis Sentinel
 
@@ -275,8 +271,7 @@ PUT /_cluster/settings
 | `redis_knn.max_connections` | Integer | `16` | Static | Upper bound (`1`–`1024`) on worker pool sizing and channels per node. |
 | `redis_knn.channels_per_node` | Integer | `2` | Static | Number of striped persistent multiplexed TCP channels per Redis endpoint (`1`–`32`). |
 | `redis_knn.max_in_flight_per_channel` | Integer | `128` | Static | Maximum pipelined in-flight commands per channel before backpressure (`1`–`4096`). |
-| `redis_knn.cluster.enabled` | Boolean | `false` | Dynamic | Enable open-source Redis Cluster discovery (`CLUSTER SLOTS`). |
-| `redis_knn.cluster.search_mode` | Enum | `scatter` | Dynamic | Multi-node search execution strategy (Cluster and static multi-node): `coordinator` (single round-robin `FT.SEARCH` with automatic failover for Redis 8+ Cluster / Redis Enterprise) or `scatter` (client-side parallel scatter-gather across every shard for legacy RediSearch 2.x or independent shards). |
+| `redis_knn.cluster.enabled` | Boolean | `false` | Dynamic | Enable Redis Cluster shard discovery via `CLUSTER SLOTS` (for legacy RediSearch 2.x clusters; `redis_knn` always coordinates scatter-gather). |
 | `redis_knn.cluster.read_from` | Enum | `master` | Dynamic | Per-shard node selection: `master`, `replica_preferred`, `any`, or `replica_only`. |
 | `redis_knn.cluster.allow_partial_results` | Boolean | `true` | Dynamic | When `true`, return gathered hits from responsive shards if a subset of shards fail (attaching `Warning` + `X-Redis-Knn-Degraded` HTTP headers). |
 | `redis_knn.cluster.topology_refresh_interval` | TimeValue | `30s` | Dynamic | Cache TTL (`100ms`–`24h`) for discovered Redis Cluster or Sentinel topology. |
@@ -428,8 +423,11 @@ POST /catalog/_search
 | `index` | String | Yes | — | RediSearch index name passed to `FT.SEARCH`. |
 | `vector_field` | String | Yes | — | Vector field name in the RediSearch schema. |
 | `vector` | `float[]` | Yes | — | Query embedding (non-empty array of up to `4096` finite floats, encoded as little-endian IEEE-754 `FLOAT32`). |
-| `id_field` | String | Yes | — | Elasticsearch `long` field holding the non-negative document ID (`ext_id >= 0`), also returned from Redis. |
+| `id_field` | String | Yes | — | Elasticsearch `long` field holding the non-negative document ID (`ext_id >= 0`), also returned from Redis unless `key_id_prefix` is set. |
+| `key_id_prefix` | String | No | *(none)* | Optional Redis key prefix (e.g., `"doc:"`). When set, sends `RETURN 1 __vec_dist` instead of `RETURN 2 <id_field> __vec_dist` and parses `ext_id` directly from the Redis key suffix, avoiding per-hit Redis hash lookups under the main-thread GIL. |
 | `k` | Integer | No | `1000` | Top-`k` neighbors to retrieve (`1 <= k <= 10000`). |
+| `ef_runtime` | Integer | No | *(index default)* | Optional per-query RediSearch `EF_RUNTIME` HNSW search width (`1 <= ef_runtime <= 100000`), matching Elasticsearch's per-query `num_candidates`. |
+| `hybrid_policy` | String | No | *(Redis default)* | Optional RediSearch filtered-KNN execution strategy (`batches` or `adhoc_bf`) emitted as `HYBRID_POLICY <policy>` inside the KNN clause. |
 | `target_index` | String | No | *(none)* | Concrete standard ES index or single-target alias for Murmur3 shard partitioning. Requires documents to be indexed with `_id == Long.toString(ext_id)` and default routing (no custom `?routing=`). Automatically falls back to unpartitioned global broadcast if omitted, multi-index, data stream, non-`standard` index mode (`logsdb`/`time_series`/`lookup`), `join` mapping, or custom routing is configured. |
 | `redis_filter` | String | No | `"*"` | Coarse RediSearch pre-filter inserted into `(<redis_filter>)=>[KNN ...]`. |
 | `distance_metric` | String | No | `"cosine"` | Distance-to-score conversion mode (`cosine`, `l2` / `l2_norm` / `euclidean`, `ip` / `max_inner_product`, `dot_product`). |

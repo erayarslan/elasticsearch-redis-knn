@@ -12,8 +12,7 @@ x-es-common: &es-common
     xpack.ml.enabled: "false"
     cluster.routing.allocation.disk.threshold_enabled: "false"
     ES_JAVA_OPTS: "-Xms${ES_HEAP_SIZE:-2g} -Xmx${ES_HEAP_SIZE:-2g}"
-    redis_knn.cluster.enabled: "true"
-    redis_knn.cluster.search_mode: "${REDIS_CLUSTER_SEARCH_MODE:-coordinator}"
+    redis_knn.cluster.enabled: "false"
     redis_knn.nodes: "redis-1:6379,redis-2:6379,redis-3:6379"
     redis_knn.channels_per_node: "${REDIS_CHANNELS_PER_NODE:-4}"
     redis_knn.max_in_flight_per_channel: "256"
@@ -42,7 +41,7 @@ x-redis-common: &redis-common
     - bench-net
 
 services:
-  # --- 3-Master Open-Source Redis Cluster (HNSW) ---
+  # --- 3 Independent Standalone Redis Shards (HNSW, coordinated directly by redis_knn) ---
   redis-1:
     <<: *redis-common
     ports:
@@ -55,16 +54,6 @@ services:
       - ""
       - --appendonly
       - "no"
-      - --cluster-enabled
-      - "yes"
-      - --cluster-config-file
-      - /tmp/nodes.conf
-      - --cluster-node-timeout
-      - "5000"
-      - --cluster-preferred-endpoint-type
-      - hostname
-      - --cluster-announce-hostname
-      - redis-1
       - --io-threads
       - "${CPUS_PER_NODE:-2}"
       - --search-workers
@@ -86,16 +75,6 @@ services:
       - ""
       - --appendonly
       - "no"
-      - --cluster-enabled
-      - "yes"
-      - --cluster-config-file
-      - /tmp/nodes.conf
-      - --cluster-node-timeout
-      - "5000"
-      - --cluster-preferred-endpoint-type
-      - hostname
-      - --cluster-announce-hostname
-      - redis-2
       - --io-threads
       - "${CPUS_PER_NODE:-2}"
       - --search-workers
@@ -117,16 +96,6 @@ services:
       - ""
       - --appendonly
       - "no"
-      - --cluster-enabled
-      - "yes"
-      - --cluster-config-file
-      - /tmp/nodes.conf
-      - --cluster-node-timeout
-      - "5000"
-      - --cluster-preferred-endpoint-type
-      - hostname
-      - --cluster-announce-hostname
-      - redis-3
       - --io-threads
       - "${CPUS_PER_NODE:-2}"
       - --search-workers
@@ -135,44 +104,6 @@ services:
       - "${REDIS_MAXMEMORY:-1700m}"
       - --maxmemory-policy
       - noeviction
-
-  redis-cluster-init:
-    image: ${REDIS_IMAGE:-redis:8.4.0}
-    depends_on:
-      redis-1:
-        condition: service_healthy
-      redis-2:
-        condition: service_healthy
-      redis-3:
-        condition: service_healthy
-    networks:
-      - bench-net
-    restart: "no"
-    entrypoint:
-      - sh
-      - -ec
-      - |
-        if redis-cli -h redis-1 -p 6379 CLUSTER INFO | grep -q 'cluster_state:ok'; then
-          echo "Redis 3-master cluster already initialized."
-        else
-          echo "Initializing 3-master Redis Cluster (redis-1, redis-2, redis-3)..."
-          redis-cli --cluster create redis-1:6379 redis-2:6379 redis-3:6379 --cluster-replicas 0 --cluster-yes
-        fi
-        for i in 1 2 3; do
-          ready=0
-          for _ in $$(seq 1 30); do
-            if redis-cli -h redis-$$i -p 6379 CLUSTER INFO | grep -q 'cluster_state:ok'; then
-              ready=1
-              break
-            fi
-            sleep 0.5
-          done
-          if [ "$$ready" -ne 1 ]; then
-            echo "ERROR: redis-$$i did not reach cluster_state:ok" >&2
-            exit 1
-          fi
-        done
-        echo "Redis 3-master cluster is healthy."
 
   # --- 3-Node Elasticsearch 9.2.1 Cluster (3 Shards, redis-knn Pre-Installed) ---
   # Only es-node-1 declares build: so the custom ES+plugin image is built once and shared.
@@ -190,8 +121,12 @@ services:
       <<: *es-env
       node.name: es-node-1
     depends_on:
-      redis-cluster-init:
-        condition: service_completed_successfully
+      redis-1:
+        condition: service_healthy
+      redis-2:
+        condition: service_healthy
+      redis-3:
+        condition: service_healthy
 
   es-node-2:
     <<: *es-common
@@ -202,8 +137,12 @@ services:
       <<: *es-env
       node.name: es-node-2
     depends_on:
-      redis-cluster-init:
-        condition: service_completed_successfully
+      redis-1:
+        condition: service_healthy
+      redis-2:
+        condition: service_healthy
+      redis-3:
+        condition: service_healthy
 
   es-node-3:
     <<: *es-common
@@ -214,8 +153,12 @@ services:
       <<: *es-env
       node.name: es-node-3
     depends_on:
-      redis-cluster-init:
-        condition: service_completed_successfully
+      redis-1:
+        condition: service_healthy
+      redis-2:
+        condition: service_healthy
+      redis-3:
+        condition: service_healthy
 
 networks:
   bench-net:

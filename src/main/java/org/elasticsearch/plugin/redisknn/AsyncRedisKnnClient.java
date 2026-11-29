@@ -75,7 +75,6 @@ public class AsyncRedisKnnClient implements Closeable {
 
     private static final long MIN_ATTEMPT_TIMEOUT_NANOS = TimeUnit.MILLISECONDS.toNanos(10);
     private static final long MIN_TOPOLOGY_REFRESH_COOLDOWN_NANOS = TimeUnit.MILLISECONDS.toNanos(500);
-    private static final int MAX_COORDINATOR_FAILOVER_ATTEMPTS = 3;
 
     enum TopologyMode {
         STATIC,
@@ -95,7 +94,6 @@ public class AsyncRedisKnnClient implements Closeable {
     private final AtomicLong topologyGeneration = new AtomicLong(0L);
     private final AtomicLong lastRefreshRequestNanos = new AtomicLong(0L);
     private final AtomicInteger roundRobinCounter = new AtomicInteger(0);
-    private final AtomicInteger coordinatorRoundRobinCounter = new AtomicInteger(0);
     private final AtomicInteger seedRotationCounter = new AtomicInteger(0);
     private final AtomicInteger sentinelRotationCounter = new AtomicInteger(0);
 
@@ -113,12 +111,12 @@ public class AsyncRedisKnnClient implements Closeable {
     private volatile int singlePort;
     private volatile List<String> configuredNodeSpecs;
     private volatile List<RedisEndpoint> seedEndpoints;
+    private volatile List<PoolKey> staticTargets;
     private volatile long timeoutNanos;
     private volatile TopologyMode topologyMode;
     private volatile long topologyRefreshIntervalNanos;
     private volatile boolean allowPartialResults;
     private volatile RedisReadFrom readFrom;
-    private volatile RedisClusterSearchMode clusterSearchMode;
 
     private volatile String sentinelMaster;
     private volatile List<String> sentinelMasters;
@@ -348,8 +346,9 @@ public class AsyncRedisKnnClient implements Closeable {
     }
 
     /**
-     * Full constructor supporting Redis Cluster, Redis Sentinel, static multi-node, and single-node
-     * deployments defaulting {@code clusterSearchMode} to {@link RedisClusterSearchMode#SCATTER}.
+     * Full constructor supporting static multi-node shards, Redis Cluster, Redis Sentinel, and
+     * single-node deployments with explicit {@link ThreadContext}, multiplexing stripe, and
+     * backpressure configuration.
      */
     public AsyncRedisKnnClient(
         Executor executor,
@@ -367,61 +366,6 @@ public class AsyncRedisKnnClient implements Closeable {
         TimeValue topologyRefreshInterval,
         boolean allowPartialResults,
         RedisReadFrom readFrom,
-        boolean sentinelEnabled,
-        @Nullable String sentinelMaster,
-        List<String> sentinelMasters,
-        List<String> sentinelNodeSpecs,
-        @Nullable SecureString sentinelUsername,
-        @Nullable SecureString sentinelPassword
-    ) {
-        this(
-            executor,
-            threadContext,
-            host,
-            port,
-            nodeSpecs,
-            username,
-            password,
-            timeout,
-            maxConnectionsPerNode,
-            channelsPerNode,
-            maxInFlightPerChannel,
-            clusterEnabled,
-            topologyRefreshInterval,
-            allowPartialResults,
-            readFrom,
-            RedisClusterSearchMode.SCATTER,
-            sentinelEnabled,
-            sentinelMaster,
-            sentinelMasters,
-            sentinelNodeSpecs,
-            sentinelUsername,
-            sentinelPassword
-        );
-    }
-
-    /**
-     * Full constructor supporting Redis Cluster, Redis Sentinel, static multi-node, and single-node
-     * deployments with explicit {@link ThreadContext}, multiplexing stripe, backpressure, and
-     * {@link RedisClusterSearchMode} configuration.
-     */
-    public AsyncRedisKnnClient(
-        Executor executor,
-        @Nullable ThreadContext threadContext,
-        String host,
-        int port,
-        List<String> nodeSpecs,
-        @Nullable SecureString username,
-        @Nullable SecureString password,
-        TimeValue timeout,
-        int maxConnectionsPerNode,
-        int channelsPerNode,
-        int maxInFlightPerChannel,
-        boolean clusterEnabled,
-        TimeValue topologyRefreshInterval,
-        boolean allowPartialResults,
-        RedisReadFrom readFrom,
-        RedisClusterSearchMode clusterSearchMode,
         boolean sentinelEnabled,
         @Nullable String sentinelMaster,
         List<String> sentinelMasters,
@@ -449,6 +393,7 @@ public class AsyncRedisKnnClient implements Closeable {
         this.singlePort = port;
         this.configuredNodeSpecs = nodeSpecs == null ? List.of() : List.copyOf(nodeSpecs);
         this.seedEndpoints = RedisKnnSettings.resolveConfiguredEndpoints(this.configuredNodeSpecs, this.singleHost, this.singlePort);
+        this.staticTargets = buildStaticTargets(this.seedEndpoints);
         this.timeoutNanos = Math.max(1L, Objects.requireNonNull(timeout, "timeout must not be null").nanos());
         this.topologyRefreshIntervalNanos = Math.max(
             1L,
@@ -456,7 +401,6 @@ public class AsyncRedisKnnClient implements Closeable {
         );
         this.allowPartialResults = allowPartialResults;
         this.readFrom = Objects.requireNonNull(readFrom, "readFrom must not be null");
-        this.clusterSearchMode = Objects.requireNonNull(clusterSearchMode, "clusterSearchMode must not be null");
 
         this.sentinelMaster = sentinelMaster == null ? "" : sentinelMaster;
         this.sentinelMasters = sentinelMasters == null ? List.of() : List.copyOf(sentinelMasters);
@@ -761,12 +705,10 @@ public class AsyncRedisKnnClient implements Closeable {
         }
     }
 
-    public void updateClusterSearchMode(RedisClusterSearchMode newSearchMode) {
-        this.clusterSearchMode = Objects.requireNonNull(newSearchMode, "clusterSearchMode must not be null");
-    }
-
     private boolean refreshSeedEndpointsLocked() {
-        this.seedEndpoints = RedisKnnSettings.resolveConfiguredEndpoints(this.configuredNodeSpecs, this.singleHost, this.singlePort);
+        List<RedisEndpoint> resolved = RedisKnnSettings.resolveConfiguredEndpoints(this.configuredNodeSpecs, this.singleHost, this.singlePort);
+        this.seedEndpoints = resolved;
+        this.staticTargets = buildStaticTargets(resolved);
         this.sentinelEndpoints = RedisKnnSettings.resolveSentinelEndpoints(
             this.sentinelNodeSpecs,
             this.configuredNodeSpecs,
@@ -775,6 +717,14 @@ public class AsyncRedisKnnClient implements Closeable {
         );
         invalidateTopologyLocked();
         return this.topologyMode == TopologyMode.STATIC;
+    }
+
+    private static List<PoolKey> buildStaticTargets(List<RedisEndpoint> endpoints) {
+        List<PoolKey> targets = new ArrayList<>(endpoints.size());
+        for (RedisEndpoint ep : endpoints) {
+            targets.add(new PoolKey(ep, ConnectionRole.DATA_MASTER));
+        }
+        return List.copyOf(targets);
     }
 
     void invalidateTopology() {
@@ -818,10 +768,6 @@ public class AsyncRedisKnnClient implements Closeable {
         return readFrom;
     }
 
-    public RedisClusterSearchMode clusterSearchMode() {
-        return clusterSearchMode;
-    }
-
     /**
      * Executes an asynchronous, auto-pipelined RediSearch KNN {@code FT.SEARCH} across the
      * configured Redis endpoint or discovered Redis Cluster / Sentinel shards, gathering
@@ -837,53 +783,132 @@ public class AsyncRedisKnnClient implements Closeable {
         DistanceMetric metric,
         ActionListener<RedisHitList> listener
     ) {
+        searchKnn(index, vectorField, vector, idField, k, redisFilter, metric, null, null, null, listener);
+    }
+
+    /**
+     * Executes an asynchronous, auto-pipelined RediSearch KNN {@code FT.SEARCH} with optional
+     * {@code keyIdPrefix} ({@code RETURN 1 __vec_dist}), per-query {@code efRuntime}, and
+     * {@code hybridPolicy}.
+     */
+    public void searchKnn(
+        String index,
+        String vectorField,
+        float[] vector,
+        String idField,
+        int k,
+        String redisFilter,
+        DistanceMetric metric,
+        @Nullable String keyIdPrefix,
+        @Nullable Integer efRuntime,
+        @Nullable RedisHybridPolicy hybridPolicy,
+        ActionListener<RedisHitList> listener
+    ) {
+        searchKnnInternal(index, vectorField, vector, idField, k, redisFilter, metric, keyIdPrefix, efRuntime, hybridPolicy, true, listener);
+    }
+
+    /**
+     * Package-private fast path for {@link RedisKnnService}: skips redundant single-shard
+     * deduplication/sorting when hits are immediately fed into {@link ShardPartitioner#partition},
+     * which sorts and deduplicates every slice (retaining max score per {@code ext_id}).
+     */
+    void searchKnnForPartitioning(
+        String index,
+        String vectorField,
+        float[] vector,
+        String idField,
+        int k,
+        String redisFilter,
+        DistanceMetric metric,
+        @Nullable String keyIdPrefix,
+        @Nullable Integer efRuntime,
+        @Nullable RedisHybridPolicy hybridPolicy,
+        ActionListener<RedisHitList> listener
+    ) {
+        searchKnnInternal(
+            index,
+            vectorField,
+            vector,
+            idField,
+            k,
+            redisFilter,
+            metric,
+            keyIdPrefix,
+            efRuntime,
+            hybridPolicy,
+            false,
+            listener
+        );
+    }
+
+    private void searchKnnInternal(
+        String index,
+        String vectorField,
+        float[] vector,
+        String idField,
+        int k,
+        String redisFilter,
+        DistanceMetric metric,
+        @Nullable String keyIdPrefix,
+        @Nullable Integer efRuntime,
+        @Nullable RedisHybridPolicy hybridPolicy,
+        boolean deduplicateSingleReply,
+        ActionListener<RedisHitList> listener
+    ) {
         if (closed.get()) {
             listener.onFailure(new ClientClosedException("Redis KNN client is closed"));
             return;
         }
-        final ByteBuffer commandBuffer = Resp2Codec.encodeFtSearchCommand(index, vectorField, vector, idField, k, redisFilter);
+        final ByteBuffer commandBuffer = Resp2Codec.encodeFtSearchCommand(
+            index,
+            vectorField,
+            vector,
+            idField,
+            k,
+            redisFilter,
+            keyIdPrefix,
+            efRuntime,
+            hybridPolicy
+        );
+        final Resp2Codec.FtSearchDecodeSpec decodeSpec = Resp2Codec.FtSearchDecodeSpec.of(idField, keyIdPrefix, metric, k);
         final long deadlineNanos = System.nanoTime() + timeoutNanos;
         final TopologyMode mode = this.topologyMode;
-        final RedisClusterSearchMode searchMode = this.clusterSearchMode;
 
         if (mode == TopologyMode.STATIC) {
-            List<RedisEndpoint> staticNodes = this.seedEndpoints;
-            List<PoolKey> targets = new ArrayList<>(staticNodes.size());
-            for (RedisEndpoint ep : staticNodes) {
-                targets.add(new PoolKey(ep, ConnectionRole.DATA_MASTER));
-            }
-            if (searchMode == RedisClusterSearchMode.COORDINATOR && targets.size() > 1) {
-                searchViaCoordinator(
-                    new CoordinatorSelection(targets, targets.size(), null),
-                    mode,
-                    commandBuffer,
-                    idField,
-                    k,
-                    metric,
-                    deadlineNanos,
-                    listener
-                );
-            } else {
-                scatterAndGather(new TargetSelection(targets, 0, null), mode, commandBuffer, idField, k, metric, deadlineNanos, listener);
-            }
+            scatterAndGather(
+                new TargetSelection(this.staticTargets, 0, null),
+                mode,
+                commandBuffer,
+                decodeSpec,
+                keyIdPrefix,
+                k,
+                deduplicateSingleReply,
+                deadlineNanos,
+                listener
+            );
             return;
         }
 
         resolveShardsAsync(mode, deadlineNanos, false, listener.delegateFailure((l, snapshot) -> {
             ConnectionRole replicaRole = mode == TopologyMode.CLUSTER ? ConnectionRole.DATA_REPLICA : ConnectionRole.SENTINEL_REPLICA;
-            if (mode == TopologyMode.CLUSTER && searchMode == RedisClusterSearchMode.COORDINATOR) {
-                CoordinatorSelection coordSelection = selectCoordinatorTargets(snapshot.shards(), this.readFrom, replicaRole);
-                searchViaCoordinator(coordSelection, mode, commandBuffer, idField, k, metric, deadlineNanos, l);
-            } else {
-                TargetSelection selection = selectShardTargets(
-                    snapshot.shards(),
-                    this.readFrom,
-                    replicaRole,
-                    snapshot.failedDiscoveryCount(),
-                    snapshot.discoveryError()
-                );
-                scatterAndGather(selection, mode, commandBuffer, idField, k, metric, deadlineNanos, l);
-            }
+            TargetSelection selection = selectShardTargets(
+                snapshot.shards(),
+                this.readFrom,
+                replicaRole,
+                snapshot.failedDiscoveryCount(),
+                snapshot.discoveryError()
+            );
+            scatterAndGather(
+                selection,
+                mode,
+                commandBuffer,
+                decodeSpec,
+                keyIdPrefix,
+                k,
+                deduplicateSingleReply,
+                deadlineNanos,
+                l
+            );
         }));
     }
 
@@ -1434,138 +1459,14 @@ public class AsyncRedisKnnClient implements Closeable {
         return nowNanos + Math.min(remainingNanos, budgeted);
     }
 
-    /**
-     * Budgets per-attempt deadlines for coordinator failover so a blackholed/hung coordinator
-     * node times out with enough remaining budget to fail over to a healthy cluster node.
-     */
-    private static long computeCoordinatorAttemptDeadline(long nowNanos, long overallDeadlineNanos, int remainingAttempts) {
-        long remainingNanos = overallDeadlineNanos - nowNanos;
-        if (remainingAttempts <= 1 || remainingNanos < 2L * MIN_ATTEMPT_TIMEOUT_NANOS) {
-            return overallDeadlineNanos;
-        }
-        // Allocate 60% of remaining budget to the current attempt (leaving >= 40% and >= MIN_ATTEMPT_TIMEOUT_NANOS for failover).
-        long budgeted = (remainingNanos * 3L) / 5L;
-        long maxAllowed = remainingNanos - MIN_ATTEMPT_TIMEOUT_NANOS;
-        long attemptBudget = Math.max(MIN_ATTEMPT_TIMEOUT_NANOS, Math.min(budgeted, maxAllowed));
-        return nowNanos + attemptBudget;
-    }
-
-    /**
-     * Executes a single cluster-wide {@code FT.SEARCH} via one round-robin selected coordinator
-     * node (for Redis 8+ Search Cluster / Redis Enterprise), avoiding {@code N^2} query
-     * amplification while failing over to another cluster node on transient transport,
-     * backpressure, timeout, or topology errors when request budget remains.
-     */
-    private void searchViaCoordinator(
-        CoordinatorSelection selection,
-        TopologyMode mode,
-        ByteBuffer commandBuffer,
-        String idField,
-        int k,
-        DistanceMetric metric,
-        long deadlineNanos,
-        ActionListener<RedisHitList> listener
-    ) {
-        List<PoolKey> targets = selection.targets();
-        if (targets.isEmpty()) {
-            if (mode != TopologyMode.STATIC) {
-                requestTopologyRefreshWithCooldown();
-            }
-            Exception err = selection.missingReplicaError() != null
-                ? selection.missingReplicaError()
-                : new IOException("No Redis target endpoints available");
-            listener.onFailure(err);
-            return;
-        }
-        int primaryCount = Math.min(selection.primaryPoolSize(), targets.size());
-        int startIdx = Math.floorMod(coordinatorRoundRobinCounter.getAndIncrement(), primaryCount);
-        int maxAttempts = Math.min(targets.size(), MAX_COORDINATOR_FAILOVER_ATTEMPTS);
-        tryCoordinatorTarget(targets, startIdx, 0, maxAttempts, mode, commandBuffer, idField, k, metric, deadlineNanos, listener);
-    }
-
-    private void tryCoordinatorTarget(
-        List<PoolKey> targets,
-        int startIdx,
-        int attempt,
-        int maxAttempts,
-        TopologyMode mode,
-        ByteBuffer commandBuffer,
-        String idField,
-        int k,
-        DistanceMetric metric,
-        long deadlineNanos,
-        ActionListener<RedisHitList> listener
-    ) {
-        if (closed.get()) {
-            listener.onFailure(new ClientClosedException("Redis KNN client is closed"));
-            return;
-        }
-        long now = System.nanoTime();
-        int remainingAttempts = maxAttempts - attempt;
-        long attemptDeadlineNanos = computeCoordinatorAttemptDeadline(now, deadlineNanos, remainingAttempts);
-        PoolKey target = targets.get((startIdx + attempt) % targets.size());
-        eventLoop.send(target, commandBuffer.duplicate(), attemptDeadlineNanos, new ActionListener<>() {
-            @Override
-            public void onResponse(Object reply) {
-                final RedisHitList gathered;
-                try {
-                    RedisHitList parsed = Resp2Codec.parseFtSearchResponse(reply, idField, metric, k);
-                    gathered = HitGatherer.gatherTopK(List.of(parsed), k);
-                } catch (Exception e) {
-                    handleFailure(e);
-                    return;
-                }
-                // Complete listener OUTSIDE try/catch so downstream exceptions never trigger double completion.
-                listener.onResponse(gathered);
-            }
-
-            @Override
-            public void onFailure(Exception e) {
-                handleFailure(e);
-            }
-
-            private void handleFailure(Exception e) {
-                if (isTopologyTriggeringError(e) && mode != TopologyMode.STATIC) {
-                    requestTopologyRefreshWithCooldown();
-                }
-                if (isCoordinatorFailoverError(e)
-                    && closed.get() == false
-                    && (attempt + 1) < maxAttempts
-                    && (deadlineNanos - System.nanoTime()) >= MIN_ATTEMPT_TIMEOUT_NANOS) {
-                    logger.debug(
-                        "Redis coordinator [{}] failed ({}); failing over to next coordinator ({}/{})",
-                        target.endpoint(),
-                        e.getMessage(),
-                        attempt + 2,
-                        maxAttempts
-                    );
-                    tryCoordinatorTarget(
-                        targets,
-                        startIdx,
-                        attempt + 1,
-                        maxAttempts,
-                        mode,
-                        commandBuffer,
-                        idField,
-                        k,
-                        metric,
-                        deadlineNanos,
-                        listener
-                    );
-                    return;
-                }
-                listener.onFailure(e);
-            }
-        });
-    }
-
     private void scatterAndGather(
         TargetSelection selection,
         TopologyMode mode,
         ByteBuffer commandBuffer,
-        String idField,
+        Resp2Codec.FtSearchDecodeSpec decodeSpec,
+        @Nullable String keyIdPrefix,
         int k,
-        DistanceMetric metric,
+        boolean deduplicateSingleReply,
         long deadlineNanos,
         ActionListener<RedisHitList> listener
     ) {
@@ -1591,11 +1492,13 @@ public class AsyncRedisKnnClient implements Closeable {
         for (int i = 0; i < numTargets; i++) {
             final int idx = i;
             PoolKey target = targets.get(i);
-            eventLoop.send(target, commandBuffer.duplicate(), deadlineNanos, new ActionListener<>() {
+            eventLoop.sendFtSearch(target, commandBuffer.duplicate(), decodeSpec, deadlineNanos, new ActionListener<>() {
                 @Override
                 public void onResponse(Object reply) {
                     try {
-                        shardHits[idx] = Resp2Codec.parseFtSearchResponse(reply, idField, metric, k);
+                        shardHits[idx] = reply instanceof RedisHitList hitList
+                            ? hitList
+                            : Resp2Codec.parseFtSearchResponse(reply, decodeSpec.idField(), keyIdPrefix, decodeSpec.metric(), k);
                     } catch (Exception e) {
                         failures.incrementAndGet();
                         firstError.compareAndSet(null, e);
@@ -1629,6 +1532,7 @@ public class AsyncRedisKnnClient implements Closeable {
                         sawTopologyTriggerError.get(),
                         mode,
                         k,
+                        deduplicateSingleReply,
                         listener
                     );
                 }
@@ -1644,6 +1548,7 @@ public class AsyncRedisKnnClient implements Closeable {
         boolean sawTopologyTriggerError,
         TopologyMode mode,
         int k,
+        boolean deduplicateSingleReply,
         ActionListener<RedisHitList> listener
     ) {
         RedisHitList gathered = null;
@@ -1686,7 +1591,11 @@ public class AsyncRedisKnnClient implements Closeable {
             }
 
             if (terminalError == null) {
-                gathered = HitGatherer.gatherTopK(successfulHits, k).withPartialFailureMessage(partialFailureMessage);
+                if (deduplicateSingleReply == false && successfulHits.size() == 1 && successfulHits.get(0).size() <= k) {
+                    gathered = successfulHits.get(0).withPartialFailureMessage(partialFailureMessage);
+                } else {
+                    gathered = HitGatherer.gatherTopK(successfulHits, k).withPartialFailureMessage(partialFailureMessage);
+                }
             }
         } catch (Exception e) {
             terminalError = e;
@@ -1710,13 +1619,6 @@ public class AsyncRedisKnnClient implements Closeable {
                 }
             }
         }
-    }
-
-    static boolean isCoordinatorFailoverError(@Nullable Exception e) {
-        if (e == null || e instanceof ClientClosedException) {
-            return false;
-        }
-        return e instanceof PipelineSaturatedException || isTopologyTriggeringError(e);
     }
 
     static boolean isTopologyTriggeringError(@Nullable Exception e) {
@@ -1746,51 +1648,6 @@ public class AsyncRedisKnnClient implements Closeable {
                 || upper.startsWith("MASTERDOWN");
         }
         return e instanceof IOException;
-    }
-
-    /**
-     * Builds a flat, deduplicated coordinator target list honoring {@link RedisReadFrom},
-     * avoiding lockstep modulo aliasing with per-shard scatter selection and exposing all
-     * eligible cluster nodes (including multi-replica shards) for failover.
-     */
-    private CoordinatorSelection selectCoordinatorTargets(List<ClusterShard> shards, RedisReadFrom policy, ConnectionRole replicaRole) {
-        LinkedHashSet<PoolKey> masters = new LinkedHashSet<>(shards.size());
-        LinkedHashSet<PoolKey> replicas = new LinkedHashSet<>();
-        for (ClusterShard shard : shards) {
-            masters.add(new PoolKey(shard.master(), ConnectionRole.DATA_MASTER));
-            for (RedisEndpoint replica : shard.replicas()) {
-                replicas.add(new PoolKey(replica, replicaRole));
-            }
-        }
-        return switch (policy) {
-            case MASTER -> new CoordinatorSelection(List.copyOf(masters), masters.size(), null);
-            case REPLICA_ONLY -> {
-                if (replicas.isEmpty()) {
-                    yield new CoordinatorSelection(
-                        List.of(),
-                        0,
-                        new IOException("No replica available in Redis Cluster with read_from=replica_only")
-                    );
-                }
-                yield new CoordinatorSelection(List.copyOf(replicas), replicas.size(), null);
-            }
-            case REPLICA_PREFERRED -> {
-                if (replicas.isEmpty()) {
-                    yield new CoordinatorSelection(List.copyOf(masters), masters.size(), null);
-                }
-                List<PoolKey> combined = new ArrayList<>(replicas.size() + masters.size());
-                combined.addAll(replicas);
-                combined.addAll(masters);
-                // Normal round-robin rotates across replicas; failover naturally spills over into masters.
-                yield new CoordinatorSelection(List.copyOf(combined), replicas.size(), null);
-            }
-            case ANY -> {
-                List<PoolKey> combined = new ArrayList<>(masters.size() + replicas.size());
-                combined.addAll(masters);
-                combined.addAll(replicas);
-                yield new CoordinatorSelection(List.copyOf(combined), combined.size(), null);
-            }
-        };
     }
 
     private TargetSelection selectShardTargets(
@@ -1942,8 +1799,6 @@ public class AsyncRedisKnnClient implements Closeable {
     ) {}
 
     private record TargetSelection(List<PoolKey> targets, int preExistingFailureCount, @Nullable Exception missingReplicaError) {}
-
-    private record CoordinatorSelection(List<PoolKey> targets, int primaryPoolSize, @Nullable Exception missingReplicaError) {}
 
     private record DiscoveryResult(
         List<ClusterShard> shards,

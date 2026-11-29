@@ -136,10 +136,12 @@ public final class RedisKnnSettings {
     );
 
     /**
-     * When {@code true}, discovers all shards (masters + replicas) of an open-source Redis Cluster
-     * via {@code CLUSTER SLOTS} and executes {@code FT.SEARCH} using {@link #CLUSTER_SEARCH_MODE}
-     * ({@code coordinator} single round-robin query for Redis 8+ Cluster, or {@code scatter} parallel
-     * scatter-gather across all shards for legacy RediSearch 2.x).
+     * When {@code true}, discovers all shards (masters + replicas) of a Redis Cluster
+     * via {@code CLUSTER SLOTS} and coordinates parallel {@code FT.SEARCH} scatter-gather
+     * across every shard inside {@code redis_knn} (with global top-k merge in {@link HitGatherer}).
+     * For Redis 8+ deployments where RediSearch enforces built-in cluster coordination under
+     * {@code cluster-enabled yes}, prefer independent standalone Redis shards configured via
+     * {@link #REDIS_NODES} with {@code redis_knn.cluster.enabled: false}.
      */
     public static final Setting<Boolean> CLUSTER_ENABLED = Setting.boolSetting(
         "redis_knn.cluster.enabled",
@@ -181,20 +183,6 @@ public final class RedisKnnSettings {
         "redis_knn.cluster.read_from",
         RedisReadFrom.MASTER.getValue(),
         RedisReadFrom::fromString,
-        Property.NodeScope,
-        Property.Dynamic
-    );
-
-    /**
-     * Cluster query execution strategy: {@code scatter} (default, client-side parallel scatter-gather
-     * across every shard for legacy RediSearch 2.x or independent shards) or {@code coordinator}
-     * (single round-robin {@code FT.SEARCH} per query for Redis 8+ Cluster / Redis Enterprise with
-     * built-in cluster-wide search coordination, eliminating {@code N^2} amplification).
-     */
-    public static final Setting<RedisClusterSearchMode> CLUSTER_SEARCH_MODE = new Setting<>(
-        "redis_knn.cluster.search_mode",
-        RedisClusterSearchMode.SCATTER.getValue(),
-        RedisClusterSearchMode::fromString,
         Property.NodeScope,
         Property.Dynamic
     );
@@ -297,7 +285,6 @@ public final class RedisKnnSettings {
             CLUSTER_TOPOLOGY_REFRESH_INTERVAL,
             CLUSTER_ALLOW_PARTIAL_RESULTS,
             CLUSTER_READ_FROM,
-            CLUSTER_SEARCH_MODE,
             SENTINEL_ENABLED,
             SENTINEL_MASTER,
             SENTINEL_MASTERS,

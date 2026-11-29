@@ -31,7 +31,6 @@ export ES_MEM_LIMIT="${ES_MEM_LIMIT:-4g}"
 export REDIS_MEM_LIMIT="${REDIS_MEM_LIMIT:-2g}"
 export REDIS_MAXMEMORY="${REDIS_MAXMEMORY:-1700m}"
 export REDIS_CHANNELS_PER_NODE="${REDIS_CHANNELS_PER_NODE:-4}"
-export REDIS_CLUSTER_SEARCH_MODE="${REDIS_CLUSTER_SEARCH_MODE:-coordinator}"
 export ES1_PORT="${ES1_PORT:-19201}"
 export ES2_PORT="${ES2_PORT:-19202}"
 export ES3_PORT="${ES3_PORT:-19203}"
@@ -172,7 +171,7 @@ elif [[ "${HOST_CPUS}" -lt 2 ]]; then
 fi
 DRIVER_CPUSET="${DRIVER_CPUSET:-$(allocate_cpuset "${DRIVER_CPU_START}" "${DRIVER_CPU_COUNT}" "${HOST_CPUS}")}"
 
-CPU_PIN_INFO="es=[${ES1_CPUSET}|${ES2_CPUSET}|${ES3_CPUSET}] redis=[${REDIS1_CPUSET}|${REDIS2_CPUSET}|${REDIS3_CPUSET}] driver=[${DRIVER_CPUSET}] (${CPUS_PER_NODE} CPU/node, mode=${REDIS_CLUSTER_SEARCH_MODE})"
+CPU_PIN_INFO="es=[${ES1_CPUSET}|${ES2_CPUSET}|${ES3_CPUSET}] redis=[${REDIS1_CPUSET}|${REDIS2_CPUSET}|${REDIS3_CPUSET}] driver=[${DRIVER_CPUSET}] (${CPUS_PER_NODE} CPU/node, scatter-gather)"
 
 # Auto-detect JDK 21+ by inspecting actual java -version output if JAVA_HOME is unset.
 detect_java_major() {

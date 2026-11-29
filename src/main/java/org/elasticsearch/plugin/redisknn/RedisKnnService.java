@@ -89,7 +89,6 @@ public class RedisKnnService extends AbstractLifecycleComponent {
                 RedisKnnSettings.CLUSTER_TOPOLOGY_REFRESH_INTERVAL.get(settings),
                 RedisKnnSettings.CLUSTER_ALLOW_PARTIAL_RESULTS.get(settings),
                 RedisKnnSettings.CLUSTER_READ_FROM.get(settings),
-                RedisKnnSettings.CLUSTER_SEARCH_MODE.get(settings),
                 RedisKnnSettings.SENTINEL_ENABLED.get(settings),
                 RedisKnnSettings.SENTINEL_MASTER.get(settings),
                 RedisKnnSettings.SENTINEL_MASTERS.get(settings),
@@ -113,12 +112,11 @@ public class RedisKnnService extends AbstractLifecycleComponent {
         );
         clusterSettings.addSettingsUpdateConsumer(RedisKnnSettings.CLUSTER_ALLOW_PARTIAL_RESULTS, client::updateAllowPartialResults);
         clusterSettings.addSettingsUpdateConsumer(RedisKnnSettings.CLUSTER_READ_FROM, client::updateReadFrom);
-        clusterSettings.addSettingsUpdateConsumer(RedisKnnSettings.CLUSTER_SEARCH_MODE, client::updateClusterSearchMode);
         clusterSettings.addSettingsUpdateConsumer(RedisKnnSettings.SENTINEL_MASTER, client::updateSentinelMaster);
         clusterSettings.addSettingsUpdateConsumer(RedisKnnSettings.SENTINEL_MASTERS, client::updateSentinelMasters);
         clusterSettings.addSettingsUpdateConsumer(RedisKnnSettings.SENTINEL_NODES, client::updateSentinelNodes);
         // Register topology mode activation LAST so a single PUT /_cluster/settings enabling Cluster or
-        // Sentinel alongside its nodes/master/search_mode applies the configuration before switching modes.
+        // Sentinel alongside its nodes/master applies the configuration before switching modes.
         clusterSettings.addSettingsUpdateConsumer(
             RedisKnnSettings.CLUSTER_ENABLED,
             RedisKnnSettings.SENTINEL_ENABLED,
@@ -238,22 +236,55 @@ public class RedisKnnService extends AbstractLifecycleComponent {
         DistanceMetric metric,
         ActionListener<PartitionResult> listener
     ) {
+        searchAndPartitionWithDiagnostics(index, vectorField, vector, idField, k, targetIndex, redisFilter, metric, null, null, null, listener);
+    }
+
+    /**
+     * Variant of {@link #searchAndPartitionWithDiagnostics} supporting optional {@code keyIdPrefix}
+     * ({@code RETURN 1 __vec_dist}), per-query {@code efRuntime}, and {@code hybridPolicy}.
+     */
+    public void searchAndPartitionWithDiagnostics(
+        String index,
+        String vectorField,
+        float[] vector,
+        String idField,
+        int k,
+        @Nullable String targetIndex,
+        String redisFilter,
+        DistanceMetric metric,
+        @Nullable String keyIdPrefix,
+        @Nullable Integer efRuntime,
+        @Nullable RedisHybridPolicy hybridPolicy,
+        ActionListener<PartitionResult> listener
+    ) {
         if (stopped.get()) {
             listener.onFailure(new RedisEventLoop.ClientClosedException("RedisKnnService is stopped"));
             return;
         }
-        client.searchKnn(index, vectorField, vector, idField, k, redisFilter, metric, listener.delegateFailure((l, hits) -> {
-            String partialMsg = hits != null ? hits.partialFailureMessage() : null;
-            PartitionResult result;
-            if (hits == null || hits.isEmpty()) {
-                result = new PartitionResult(RedisScoreQueryBuilder.empty(idField), partialMsg);
-            } else {
-                ClusterState state = clusterStateSupplier.get();
-                ShardPartitioner.PartitionedHits partitioned = ShardPartitioner.partition(hits, state, targetIndex);
-                result = new PartitionResult(RedisScoreQueryBuilder.fromPartitionedHits(idField, partitioned), partialMsg);
-            }
-            l.onResponse(result);
-        }));
+        client.searchKnnForPartitioning(
+            index,
+            vectorField,
+            vector,
+            idField,
+            k,
+            redisFilter,
+            metric,
+            keyIdPrefix,
+            efRuntime,
+            hybridPolicy,
+            listener.delegateFailure((l, hits) -> {
+                String partialMsg = hits != null ? hits.partialFailureMessage() : null;
+                PartitionResult result;
+                if (hits == null || hits.isEmpty()) {
+                    result = new PartitionResult(RedisScoreQueryBuilder.empty(idField), partialMsg);
+                } else {
+                    ClusterState state = clusterStateSupplier.get();
+                    ShardPartitioner.PartitionedHits partitioned = ShardPartitioner.partition(hits, state, targetIndex);
+                    result = new PartitionResult(RedisScoreQueryBuilder.fromPartitionedHits(idField, partitioned), partialMsg);
+                }
+                l.onResponse(result);
+            })
+        );
     }
 
     /**

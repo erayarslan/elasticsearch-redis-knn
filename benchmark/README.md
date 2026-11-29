@@ -9,8 +9,8 @@ This directory contains a self-contained, CPU-pinned Docker Compose benchmark co
 2. **3-Node Elasticsearch 9.2.1 + `redis_knn` Plugin + 3-Master Redis Cluster HNSW (`redis_knn`):**
    - Same 3 CPU-pinned Elasticsearch 9.2.1 containers with `redis-knn-9.2.1.zip` installed via `bin/elasticsearch-plugin install`
    - `bench_redis_knn` index with **3 primary shards** (`total_shards_per_node = 1`, **no `dense_vector`**, only `ext_id: long` + lexical/filter fields)
-   - Paired with a **3-master open-source Redis 8.4.0 Cluster** (`redis-1`, `redis-2`, `redis-3`), each pinned to its own disjoint `cpuset`, running RediSearch HNSW (`TYPE FLOAT32`, `DISTANCE_METRIC COSINE`)
-   - Queried through `redis_knn` → `CLUSTER SLOTS` auto-discovery → `redis_knn.cluster.search_mode: coordinator` (single round-robin `FT.SEARCH` across all 3 Redis 8.4.0 masters, avoiding $N^2$ amplification) → Murmur3 ES shard partitioning → `RedisSliceQuery` (Lucene BKD `PointValues.intersect`)
+   - Paired with **3 independent standalone Redis 8.4.0 shards** (`redis-1`, `redis-2`, `redis-3`, `cluster-enabled no`), each pinned to its own disjoint `cpuset`, running RediSearch HNSW (`TYPE FLOAT32`, `DISTANCE_METRIC COSINE`)
+   - Queried through `redis_knn` → parallel async NIO scatter-gather directly to all 3 Redis shards (`redis_knn.cluster.enabled: false`, zero Redis coordinator hop) → global top-`k` merge in `HitGatherer` → Murmur3 ES shard partitioning → `RedisSliceQuery` (Lucene BKD `PointValues.intersect`)
 
 ---
 
@@ -25,7 +25,8 @@ Every HNSW algorithm parameter, dataset, sharding layout, and per-node resource 
 | **Vector Precision** | Unquantized `FLOAT32` (`element_type: float`, `index_options.type: hnsw` — disables ES's default quantization) | Unquantized `FLOAT32` (`TYPE FLOAT32`) |
 | **Distance Metric** | `cosine` | `COSINE` (converted to exact ES score) |
 | **HNSW Construction** | `m = 16`, `ef_construction = 200` | `M 16`, `EF_CONSTRUCTION 200` |
-| **HNSW Search Width** | `num_candidates = ef_search` (default `100`) | `EF_RUNTIME = ef_search` (default `100`) |
+| **HNSW Search Width** | Per-query `num_candidates = ef_search` (default `100`, `max(ef_search, k)` for High-K / Hybrid) | Matching per-query `ef_runtime` (`EF_RUNTIME`) + `hybrid_policy: batches` for 10% filtered KNN (filtered HNSW vs. filtered HNSW) |
+| **Candidate ID Lookup** | Internal Lucene docIDs (no `_source` fetch for non-top-10 candidates) | `key_id_prefix: "doc:"` (`RETURN 1 __vec_dist`, parsing `ext_id` directly from Redis keys without per-candidate hash `HGET`s) |
 | **Segment / Graph Count** | `forcemerge?max_num_segments=1` (1 clean HNSW graph per shard) | 1 in-memory HNSW graph per Redis master |
 | **Response Payload** | `"_source": ["ext_id", "title", "category", "price"]` (excludes raw vector array from JSON responses) | Exact same `"_source"` projection |
 | **Request Cache** | `index.requests.cache.enable: false` | `index.requests.cache.enable: false` |

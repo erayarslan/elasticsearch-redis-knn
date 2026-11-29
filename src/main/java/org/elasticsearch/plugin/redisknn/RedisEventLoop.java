@@ -184,6 +184,7 @@ final class RedisEventLoop implements Closeable {
     private volatile LifecycleState lifecycle = LifecycleState.NEW;
     private volatile Selector selector;
     private volatile Thread loopThread;
+    private final AtomicBoolean selectorBlocked = new AtomicBoolean(false);
     private final CountDownLatch stoppedLatch = new CountDownLatch(1);
 
     RedisEventLoop(
@@ -213,6 +214,29 @@ final class RedisEventLoop implements Closeable {
      * Submits a RESP2 command for asynchronous multiplexed execution against {@code target}.
      */
     void send(PoolKey target, ByteBuffer commandBytes, long deadlineNanos, ActionListener<Object> listener) {
+        sendInternal(target, commandBytes, null, deadlineNanos, listener);
+    }
+
+    /**
+     * Submits an {@code FT.SEARCH} command with zero-copy streaming RESP2 decoding directly into {@link RedisHitList}.
+     */
+    void sendFtSearch(
+        PoolKey target,
+        ByteBuffer commandBytes,
+        Resp2Codec.FtSearchDecodeSpec decodeSpec,
+        long deadlineNanos,
+        ActionListener<Object> listener
+    ) {
+        sendInternal(target, commandBytes, decodeSpec, deadlineNanos, listener);
+    }
+
+    private void sendInternal(
+        PoolKey target,
+        ByteBuffer commandBytes,
+        @Nullable Resp2Codec.FtSearchDecodeSpec decodeSpec,
+        long deadlineNanos,
+        ActionListener<Object> listener
+    ) {
         if (lifecycle == LifecycleState.CLOSED) {
             listener.onFailure(new ClientClosedException("Redis KNN client is closed"));
             return;
@@ -221,7 +245,7 @@ final class RedisEventLoop implements Closeable {
             return;
         }
         Supplier<ThreadContext.StoredContext> restorableContext = threadContext != null ? threadContext.newRestorableContext(true) : null;
-        PendingCommand cmd = new PendingCommand(commandBytes, deadlineNanos, listener, executor, restorableContext);
+        PendingCommand cmd = new PendingCommand(commandBytes, decodeSpec, deadlineNanos, listener, executor, restorableContext);
         controlTasks.add(() -> enqueueCommandOnLoop(target, cmd));
         if (lifecycle == LifecycleState.CLOSED) {
             // Never drain shared controlTasks off-loop while runLoop() may still be cleaning up;
@@ -399,6 +423,16 @@ final class RedisEventLoop implements Closeable {
     }
 
     private void wakeup() {
+        if (selectorBlocked.compareAndSet(true, false)) {
+            Selector s = this.selector;
+            if (s != null) {
+                s.wakeup();
+            }
+        }
+    }
+
+    private void wakeupUnconditionally() {
+        selectorBlocked.set(false);
         Selector s = this.selector;
         if (s != null) {
             s.wakeup();
@@ -443,14 +477,19 @@ final class RedisEventLoop implements Closeable {
                         break;
                     }
 
-                    if (controlTasks.isEmpty()) {
-                        if (minDelayNanos == Long.MAX_VALUE) {
-                            sel.select(250L);
-                        } else if (minDelayNanos > 0L) {
-                            long waitMillis = Math.max(1L, TimeUnit.NANOSECONDS.toMillis(minDelayNanos));
-                            sel.select(Math.min(waitMillis, 250L));
-                        } else {
-                            sel.selectNow();
+                    if (controlTasks.isEmpty() && minDelayNanos > 0L) {
+                        selectorBlocked.set(true);
+                        try {
+                            if (controlTasks.isEmpty() == false || lifecycle != LifecycleState.RUNNING) {
+                                sel.selectNow();
+                            } else if (minDelayNanos == Long.MAX_VALUE) {
+                                sel.select(250L);
+                            } else {
+                                long waitMillis = Math.max(1L, TimeUnit.NANOSECONDS.toMillis(minDelayNanos));
+                                sel.select(Math.min(waitMillis, 250L));
+                            }
+                        } finally {
+                            selectorBlocked.set(false);
                         }
                     } else {
                         sel.selectNow();
@@ -570,7 +609,7 @@ final class RedisEventLoop implements Closeable {
         }
         boolean loopStopped = true;
         if (wasRunning) {
-            wakeup();
+            wakeupUnconditionally();
             if (Thread.currentThread() != this.loopThread) {
                 try {
                     loopStopped = stoppedLatch.await(2, TimeUnit.SECONDS);
@@ -1211,8 +1250,21 @@ final class RedisEventLoop implements Closeable {
                 readBuffer.flip();
                 decoder.append(readBuffer);
 
-                Object decoded;
-                while ((decoded = decoder.tryDecode()) != Resp2Codec.INCOMPLETE) {
+                while (true) {
+                    final Object decoded;
+                    if (state == ConnState.READY) {
+                        PendingCommand head = inFlight.peekFirst();
+                        if (head != null && head.ftSearchSpec != null) {
+                            decoded = decoder.tryDecodeFtSearch(head.ftSearchSpec);
+                        } else {
+                            decoded = decoder.tryDecode();
+                        }
+                    } else {
+                        decoded = decoder.tryDecode();
+                    }
+                    if (decoded == Resp2Codec.INCOMPLETE) {
+                        break;
+                    }
                     if (handleDecodedFrame(decoded) == false) {
                         return;
                     }
@@ -1262,6 +1314,10 @@ final class RedisEventLoop implements Closeable {
                     resetConnection(protocolEx, false);
                     return false;
                 }
+                return true;
+            }
+            if (decoded instanceof Resp2Codec.FtSearchProtocolFailure failure) {
+                cmd.fail(new Resp2Codec.RedisProtocolException(failure.message()));
                 return true;
             }
             cmd.complete(decoded);
@@ -1429,6 +1485,8 @@ final class RedisEventLoop implements Closeable {
 
     private static final class PendingCommand {
         private final ByteBuffer originalBuffer;
+        @Nullable
+        final Resp2Codec.FtSearchDecodeSpec ftSearchSpec;
         private final long deadlineNanos;
         private final ActionListener<Object> listener;
         private final Executor callbackExecutor;
@@ -1441,12 +1499,14 @@ final class RedisEventLoop implements Closeable {
 
         PendingCommand(
             ByteBuffer commandBytes,
+            @Nullable Resp2Codec.FtSearchDecodeSpec ftSearchSpec,
             long deadlineNanos,
             ActionListener<Object> listener,
             Executor callbackExecutor,
             @Nullable Supplier<ThreadContext.StoredContext> restorableContext
         ) {
             this.originalBuffer = commandBytes;
+            this.ftSearchSpec = ftSearchSpec;
             this.writeBuffer = commandBytes.duplicate();
             this.deadlineNanos = deadlineNanos;
             this.listener = listener;

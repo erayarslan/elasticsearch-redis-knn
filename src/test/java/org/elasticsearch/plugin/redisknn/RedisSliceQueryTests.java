@@ -546,6 +546,67 @@ public class RedisSliceQueryTests extends ESTestCase {
         }
     }
 
+    public void testLeafNarrowedLookupAcrossSingleSmallAndDenseLeafTargets() throws Exception {
+        try (Directory dir = new ByteBuffersDirectory()) {
+            try (IndexWriter writer = new IndexWriter(dir, new IndexWriterConfig())) {
+                for (long extId = 0; extId < 3000; extId++) {
+                    Document doc = new Document();
+                    doc.add(new LongPoint("ext_id", extId));
+                    doc.add(new StoredField("ext_id_stored", extId));
+                    writer.addDocument(doc);
+                }
+                writer.forceMerge(1);
+                writer.commit();
+            }
+
+            try (DirectoryReader reader = DirectoryReader.open(dir)) {
+                IndexSearcher searcher = new IndexSearcher(reader);
+                // Leaf 0 (~0..511): 1 target (single-target fast path)
+                // Leaf 2 (~1024..1535): 4 targets (<= 8 linear-scan fast path)
+                // Leaf 4 (~2048..2559): 12 targets (> 8 leaf-narrowed binary-search path)
+                long[] ids = new long[] {
+                    42L,
+                    1050L,
+                    1100L,
+                    1200L,
+                    1400L,
+                    2050L,
+                    2060L,
+                    2070L,
+                    2080L,
+                    2090L,
+                    2100L,
+                    2110L,
+                    2120L,
+                    2130L,
+                    2140L,
+                    2150L,
+                    2160L };
+                float[] scores = new float[ids.length];
+                for (int i = 0; i < ids.length; i++) {
+                    scores[i] = 0.1f + (i + 1) * 0.05f;
+                }
+                RedisSliceQuery query = new RedisSliceQuery("ext_id", ids, scores, 0, ids.length, 1.0f);
+                TopDocs topDocs = searcher.search(query, ids.length + 5);
+                assertThat(topDocs.totalHits.value(), equalTo((long) ids.length));
+
+                Set<Long> matchedIds = new HashSet<>();
+                for (int i = 0; i < topDocs.scoreDocs.length; i++) {
+                    long foundId = reader.storedFields()
+                        .document(topDocs.scoreDocs[i].doc)
+                        .getField("ext_id_stored")
+                        .numericValue()
+                        .longValue();
+                    matchedIds.add(foundId);
+                }
+                for (long expected : ids) {
+                    assertTrue("Missing expected ext_id=" + expected, matchedIds.contains(expected));
+                }
+                assertThat((double) topDocs.scoreDocs[0].score, closeTo(scores[scores.length - 1], 1e-6));
+            }
+        }
+    }
+
     private static int findDocByExtId(DirectoryReader reader, long targetExtId) throws IOException {
         Map<Long, Integer> map = new HashMap<>();
         for (int docId = 0; docId < reader.maxDoc(); docId++) {

@@ -439,6 +439,121 @@ public class Resp2CodecTests extends ESTestCase {
         assertThat(trickledResults, equalTo(List.of("PONG_TRICKLED_LINE", 42L)));
     }
 
+    public void testEncodeFtSearchWithKeyIdPrefixEfRuntimeAndHybridPolicy() throws Exception {
+        float[] vec = new float[] { 0.25f, -0.5f, 0.75f };
+        ByteBuffer encoded = Resp2Codec.encodeFtSearchCommand(
+            "vec_idx",
+            "embedding",
+            vec,
+            "ext_id",
+            100,
+            "@category:{cat_0}",
+            "doc:",
+            250,
+            RedisHybridPolicy.BATCHES
+        );
+
+        Resp2Codec.IncrementalDecoder decoder = new Resp2Codec.IncrementalDecoder();
+        decoder.append(encoded);
+        @SuppressWarnings("unchecked")
+        List<byte[]> args = (List<byte[]>) decoder.tryDecode();
+        assertThat(args.size(), equalTo(18));
+        assertThat(str(args.get(0)), equalTo("FT.SEARCH"));
+        assertThat(str(args.get(1)), equalTo("vec_idx"));
+        assertThat(
+            str(args.get(2)),
+            equalTo("(@category:{cat_0})=>[KNN 100 @embedding $vec HYBRID_POLICY BATCHES EF_RUNTIME 250 AS __vec_dist]")
+        );
+        assertThat(str(args.get(7)), equalTo("RETURN"));
+        assertThat(str(args.get(8)), equalTo("1"));
+        assertThat(str(args.get(9)), equalTo("__vec_dist"));
+        assertThat(str(args.get(10)), equalTo("SORTBY"));
+        assertThat(str(args.get(11)), equalTo("__vec_dist"));
+        assertThat(str(args.get(12)), equalTo("ASC"));
+        assertThat(str(args.get(13)), equalTo("LIMIT"));
+        assertThat(str(args.get(14)), equalTo("0"));
+        assertThat(str(args.get(15)), equalTo("100"));
+        assertThat(str(args.get(16)), equalTo("DIALECT"));
+        assertThat(str(args.get(17)), equalTo("2"));
+    }
+
+    public void testStreamingFtSearchDecoderKeyPrefixAndFieldModesAcrossOneByteChunks() throws Exception {
+        // 1. key_id_prefix mode (RETURN 1 __vec_dist) across 1-byte chunks with malformed entries skipped
+        String keyPrefixResp = "*9\r\n"
+            + ":4\r\n"
+            + "$7\r\ndoc:101\r\n*2\r\n$10\r\n__vec_dist\r\n$19\r\n0.14328914880752563\r\n"
+            + "$7\r\nbad:202\r\n*2\r\n$10\r\n__vec_dist\r\n$3\r\n0.1\r\n"
+            + "$7\r\ndoc:abc\r\n*2\r\n$10\r\n__vec_dist\r\n$3\r\n0.1\r\n"
+            + "$7\r\ndoc:303\r\n*2\r\n$10\r\n__vec_dist\r\n$3\r\n0.5\r\n";
+        Resp2Codec.FtSearchDecodeSpec keySpec = Resp2Codec.FtSearchDecodeSpec.of("ext_id", "doc:", DistanceMetric.COSINE, 10);
+        Object decoded = trickleDecodeFtSearch(keyPrefixResp, keySpec);
+        assertThat(decoded, instanceOf(RedisHitList.class));
+        RedisHitList keyHits = (RedisHitList) decoded;
+        assertThat(keyHits.size(), equalTo(2));
+        assertThat(keyHits.ids()[0], equalTo(101L));
+        assertThat((double) keyHits.scores()[0], closeTo(1.0 - 0.14328914880752563 / 2.0, 1e-6));
+        assertThat(keyHits.ids()[1], equalTo(303L));
+        assertThat((double) keyHits.scores()[1], closeTo(0.75, 1e-6));
+
+        // 2. Classic id_field mode (RETURN 2 ext_id __vec_dist) across 1-byte chunks
+        String fieldResp = "*7\r\n"
+            + ":3\r\n"
+            + "$5\r\ndoc:1\r\n*4\r\n$6\r\next_id\r\n$3\r\n500\r\n$10\r\n__vec_dist\r\n$3\r\n0.2\r\n"
+            + "$5\r\ndoc:2\r\n*4\r\n$6\r\next_id\r\n$2\r\n-1\r\n$10\r\n__vec_dist\r\n$3\r\n0.1\r\n"
+            + "$5\r\ndoc:3\r\n*4\r\n$10\r\n__vec_dist\r\n$5\r\n1e-05\r\n$6\r\next_id\r\n$3\r\n600\r\n";
+        Resp2Codec.FtSearchDecodeSpec fieldSpec = Resp2Codec.FtSearchDecodeSpec.of("ext_id", null, DistanceMetric.COSINE, 10);
+        RedisHitList fieldHits = (RedisHitList) trickleDecodeFtSearch(fieldResp, fieldSpec);
+        assertThat(fieldHits.size(), equalTo(2));
+        assertThat(fieldHits.ids()[0], equalTo(500L));
+        assertThat((double) fieldHits.scores()[0], closeTo(0.9, 1e-6));
+        assertThat(fieldHits.ids()[1], equalTo(600L));
+        assertThat((double) fieldHits.scores()[1], closeTo(1.0 - 1e-5 / 2.0, 1e-6));
+
+        // 3. Pipelined error + empty + valid reply stay strictly aligned
+        Resp2Codec.IncrementalDecoder dec = new Resp2Codec.IncrementalDecoder(16);
+        String pipelined = "-ERR transient\r\n*1\r\n:0\r\n*3\r\n:1\r\n$6\r\ndoc:42\r\n*2\r\n$10\r\n__vec_dist\r\n$3\r\n0.4\r\n";
+        byte[] bytes = pipelined.getBytes(StandardCharsets.UTF_8);
+        List<Object> frames = new ArrayList<>();
+        for (byte b : bytes) {
+            dec.append(new byte[] { b }, 0, 1);
+            Object frame;
+            while ((frame = dec.tryDecodeFtSearch(keySpec)) != Resp2Codec.INCOMPLETE) {
+                frames.add(frame);
+            }
+        }
+        assertThat(frames.size(), equalTo(3));
+        assertThat(frames.get(0), equalTo(new Resp2Codec.RespError("ERR transient")));
+        assertThat(((RedisHitList) frames.get(1)).isEmpty(), equalTo(true));
+        RedisHitList third = (RedisHitList) frames.get(2);
+        assertThat(third.size(), equalTo(1));
+        assertThat(third.ids()[0], equalTo(42L));
+        assertThat((double) third.scores()[0], closeTo(0.8, 1e-6));
+
+        // 4. Randomized parseAsciiFloat parity against Float.parseFloat
+        for (int i = 0; i < 2000; i++) {
+            double v = (randomDouble() - 0.1) * 2.5;
+            String s = Double.toString(v);
+            byte[] ascii = s.getBytes(StandardCharsets.US_ASCII);
+            float actual = Resp2Codec.parseAsciiFloat(ascii, 0, ascii.length);
+            float expected = Float.parseFloat(s);
+            assertThat("mismatch for [" + s + "]", (double) actual, closeTo(expected, 1e-6));
+        }
+    }
+
+    private static Object trickleDecodeFtSearch(String resp, Resp2Codec.FtSearchDecodeSpec spec) throws Exception {
+        Resp2Codec.IncrementalDecoder dec = new Resp2Codec.IncrementalDecoder(16);
+        byte[] bytes = resp.getBytes(StandardCharsets.UTF_8);
+        Object decoded = Resp2Codec.INCOMPLETE;
+        for (int i = 0; i < bytes.length; i++) {
+            dec.append(bytes, i, 1);
+            decoded = dec.tryDecodeFtSearch(spec);
+            if (i < bytes.length - 1) {
+                assertSame(Resp2Codec.INCOMPLETE, decoded);
+            }
+        }
+        return decoded;
+    }
+
     private static String str(byte[] b) {
         return new String(b, StandardCharsets.UTF_8);
     }

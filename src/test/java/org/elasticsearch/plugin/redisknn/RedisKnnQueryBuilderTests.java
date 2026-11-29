@@ -683,4 +683,135 @@ public class RedisKnnQueryBuilderTests extends ESTestCase {
         }
         return result.get();
     }
+
+    public void testKeyIdPrefixEfRuntimeAndHybridPolicyRoundTripValidationAndRewrite() throws Exception {
+        String json = """
+            {
+              "index": "redis_vec_idx",
+              "vector_field": "emb",
+              "vector": [0.1, 0.2, 0.3],
+              "id_field": "ext_id",
+              "k": 50,
+              "key_id_prefix": "doc:",
+              "ef_runtime": 200,
+              "hybrid_policy": "batches",
+              "redis_filter": "@category:{cat_0}"
+            }
+            """;
+        RedisKnnQueryBuilder parsed;
+        try (XContentParser parser = createParser(XContentType.JSON.xContent(), json)) {
+            assertThat(parser.nextToken(), equalTo(XContentParser.Token.START_OBJECT));
+            parsed = RedisKnnQueryBuilder.fromXContent(parser);
+        }
+        assertThat(parsed.keyIdPrefix(), equalTo("doc:"));
+        assertThat(parsed.efRuntime(), equalTo(200));
+        assertThat(parsed.hybridPolicy(), equalTo(RedisHybridPolicy.BATCHES));
+
+        // Stream round-trip
+        BytesStreamOutput out = new BytesStreamOutput();
+        parsed.writeTo(out);
+        RedisKnnQueryBuilder fromStream = new RedisKnnQueryBuilder(out.bytes().streamInput());
+        assertThat(fromStream, equalTo(parsed));
+        assertThat(fromStream.hashCode(), equalTo(parsed.hashCode()));
+
+        // XContent round-trip
+        XContentBuilder builder = XContentFactory.jsonBuilder();
+        parsed.toXContent(builder, ToXContent.EMPTY_PARAMS);
+        try (XContentParser parser = createParser(XContentType.JSON.xContent(), BytesReference.bytes(builder))) {
+            parser.nextToken();
+            parser.nextToken();
+            parser.nextToken();
+            RedisKnnQueryBuilder fromJson = RedisKnnQueryBuilder.fromXContent(parser);
+            assertThat(fromJson, equalTo(parsed));
+        }
+
+        // Validation guards
+        expectThrows(
+            IllegalArgumentException.class,
+            () -> new RedisKnnQueryBuilder(
+                "idx",
+                "v",
+                new float[] { 1.0f },
+                "ext_id",
+                10,
+                null,
+                "*",
+                DistanceMetric.COSINE,
+                null,
+                "doc: bad",
+                null,
+                null,
+                null
+            )
+        );
+        expectThrows(
+            IllegalArgumentException.class,
+            () -> new RedisKnnQueryBuilder(
+                "idx",
+                "v",
+                new float[] { 1.0f },
+                "ext_id",
+                10,
+                null,
+                "*",
+                DistanceMetric.COSINE,
+                null,
+                null,
+                0,
+                null,
+                null
+            )
+        );
+        expectThrows(IllegalArgumentException.class, () -> RedisHybridPolicy.fromString("invalid_policy"));
+
+        // End-to-end two-pass rewrite using key_id_prefix -> sends RETURN 1 __vec_dist and parses doc:<id>
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        AtomicReference<List<String>> capturedCmd = new AtomicReference<>();
+        try (
+            MockRedisServer server = new MockRedisServer(args -> {
+                capturedCmd.set(args.stream().map(b -> new String(b, java.nio.charset.StandardCharsets.UTF_8)).toList());
+                String reply = "*5\r\n:2\r\n"
+                    + "$6\r\ndoc:77\r\n*2\r\n$10\r\n__vec_dist\r\n$3\r\n0.2\r\n"
+                    + "$6\r\ndoc:88\r\n*2\r\n$10\r\n__vec_dist\r\n$3\r\n0.4\r\n";
+                return reply.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            });
+            AsyncRedisKnnClient client = new AsyncRedisKnnClient(
+                executor,
+                "127.0.0.1",
+                server.port(),
+                null,
+                null,
+                TimeValue.timeValueSeconds(2),
+                2
+            );
+            RedisKnnService service = new RedisKnnService(client, () -> null)
+        ) {
+            RedisKnnQueryBuilder qb = new RedisKnnQueryBuilder(
+                "redis_idx",
+                "emb",
+                new float[] { 0.5f, 0.5f },
+                "ext_id",
+                10,
+                null,
+                "@category:{cat_0}",
+                DistanceMetric.COSINE,
+                false,
+                "doc:",
+                120,
+                RedisHybridPolicy.BATCHES,
+                () -> service
+            );
+            QueryBuilder rewritten = rewriteAndFetchSync(qb);
+            assertThat(rewritten, instanceOf(RedisScoreQueryBuilder.class));
+            RedisScoreQueryBuilder scoreQb = (RedisScoreQueryBuilder) rewritten;
+            assertArrayEquals(new long[] { 77L, 88L }, scoreQb.ids());
+            List<String> cmd = capturedCmd.get();
+            assertThat(cmd.get(2), equalTo("(@category:{cat_0})=>[KNN 10 @emb $vec HYBRID_POLICY BATCHES EF_RUNTIME 120 AS __vec_dist]"));
+            assertThat(cmd.get(7), equalTo("RETURN"));
+            assertThat(cmd.get(8), equalTo("1"));
+            assertThat(cmd.get(9), equalTo("__vec_dist"));
+        } finally {
+            terminate(executor);
+        }
+    }
 }

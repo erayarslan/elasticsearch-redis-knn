@@ -424,8 +424,19 @@ public final class RedisSliceQuery extends Query {
         private final float[] targetScores;
         private final int start;
         private final int end;
+        private final long sliceMinTarget;
+        private final long sliceMaxTarget;
         private final float effectiveBoost;
         private final boolean needsScores;
+
+        // Narrowed target bounds cached from the most recent CELL_CROSSES_QUERY compare() call.
+        // Always guarded by [leafMin, leafMax] in visit() so out-of-order or direct visit() calls
+        // transparently fall back to searching [start, end).
+        private long leafMin = Long.MAX_VALUE;
+        private long leafMax = Long.MIN_VALUE;
+        private int leafLo;
+        private int leafHi;
+        private long leafSingleTarget = -1L;
 
         int[] matchDocs;
         float[] matchScores;
@@ -436,6 +447,8 @@ public final class RedisSliceQuery extends Query {
             this.targetScores = targetScores;
             this.start = start;
             this.end = end;
+            this.sliceMinTarget = targetIds[start];
+            this.sliceMaxTarget = targetIds[end - 1];
             this.effectiveBoost = effectiveBoost;
             this.needsScores = needsScores;
             int initialCapacity = Math.min(Math.max(8, end - start), 256);
@@ -451,29 +464,103 @@ public final class RedisSliceQuery extends Query {
         @Override
         public void visit(int docID, byte[] packedValue) {
             long val = LongPoint.decodeDimension(packedValue, 0);
-            int idx = Arrays.binarySearch(targetIds, start, end, val);
+            int idx = findTargetIndex(val);
             if (idx >= 0) {
-                if (matchCount == matchDocs.length) {
-                    matchDocs = ArrayUtil.grow(matchDocs);
-                    if (needsScores) {
-                        matchScores = ArrayUtil.grow(matchScores);
-                    }
-                }
-                matchDocs[matchCount] = docID;
-                if (needsScores) {
-                    matchScores[matchCount] = sanitizeMultipliedScore(targetScores[idx], effectiveBoost);
-                }
-                matchCount++;
+                recordMatch(docID, idx);
             }
+        }
+
+        @Override
+        public void visit(DocIdSetIterator iterator, byte[] packedValue) throws IOException {
+            long val = LongPoint.decodeDimension(packedValue, 0);
+            int idx = findTargetIndex(val);
+            if (idx >= 0) {
+                float score = needsScores ? sanitizeMultipliedScore(targetScores[idx], effectiveBoost) : 0.0f;
+                int docID;
+                while ((docID = iterator.nextDoc()) != DocIdSetIterator.NO_MORE_DOCS) {
+                    recordMatchWithScore(docID, score);
+                }
+            }
+        }
+
+        private int findTargetIndex(long val) {
+            if (val < sliceMinTarget || val > sliceMaxTarget) {
+                return -1;
+            }
+            if (val >= leafMin && val <= leafMax) {
+                if (leafSingleTarget >= 0L) {
+                    return val == leafSingleTarget ? leafLo : -1;
+                }
+                int lo = leafLo;
+                int hi = leafHi;
+                if (hi - lo <= 8) {
+                    for (int i = lo; i < hi; i++) {
+                        long tid = targetIds[i];
+                        if (val <= tid) {
+                            return val == tid ? i : -1;
+                        }
+                    }
+                    return -1;
+                }
+                return Arrays.binarySearch(targetIds, lo, hi, val);
+            }
+            return Arrays.binarySearch(targetIds, start, end, val);
+        }
+
+        private void recordMatch(int docID, int targetIdx) {
+            float score = needsScores ? sanitizeMultipliedScore(targetScores[targetIdx], effectiveBoost) : 0.0f;
+            recordMatchWithScore(docID, score);
+        }
+
+        private void recordMatchWithScore(int docID, float score) {
+            if (matchCount == matchDocs.length) {
+                matchDocs = ArrayUtil.grow(matchDocs);
+                if (needsScores) {
+                    matchScores = ArrayUtil.grow(matchScores);
+                }
+            }
+            matchDocs[matchCount] = docID;
+            if (needsScores) {
+                matchScores[matchCount] = score;
+            }
+            matchCount++;
         }
 
         @Override
         public PointValues.Relation compare(byte[] minPackedValue, byte[] maxPackedValue) {
             long min = LongPoint.decodeDimension(minPackedValue, 0);
             long max = LongPoint.decodeDimension(maxPackedValue, 0);
-            return hasTargetInRange(targetIds, start, end, min, max)
-                ? PointValues.Relation.CELL_CROSSES_QUERY
-                : PointValues.Relation.CELL_OUTSIDE_QUERY;
+            if (min > max || sliceMaxTarget < min || sliceMinTarget > max) {
+                return PointValues.Relation.CELL_OUTSIDE_QUERY;
+            }
+            int lo;
+            if (sliceMinTarget >= min) {
+                lo = start;
+            } else {
+                int pos = Arrays.binarySearch(targetIds, start, end, min);
+                lo = pos >= 0 ? pos : -(pos + 1);
+                if (lo >= end || targetIds[lo] > max) {
+                    return PointValues.Relation.CELL_OUTSIDE_QUERY;
+                }
+            }
+            int hi;
+            if (sliceMaxTarget <= max) {
+                hi = end;
+            } else if (end - lo <= 8) {
+                hi = lo + 1;
+                while (hi < end && targetIds[hi] <= max) {
+                    hi++;
+                }
+            } else {
+                int pos = Arrays.binarySearch(targetIds, lo + 1, end, max);
+                hi = pos >= 0 ? pos + 1 : -(pos + 1);
+            }
+            leafMin = min;
+            leafMax = max;
+            leafLo = lo;
+            leafHi = hi;
+            leafSingleTarget = (hi - lo == 1) ? targetIds[lo] : -1L;
+            return PointValues.Relation.CELL_CROSSES_QUERY;
         }
     }
 

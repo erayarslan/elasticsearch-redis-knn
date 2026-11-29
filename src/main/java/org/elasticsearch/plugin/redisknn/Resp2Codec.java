@@ -16,6 +16,7 @@
 
 package org.elasticsearch.plugin.redisknn;
 
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 
@@ -43,7 +44,38 @@ public final class Resp2Codec {
     private static final Logger logger = LogManager.getLogger(Resp2Codec.class);
 
     public static final String VECTOR_DISTANCE_FIELD = "__vec_dist";
+    private static final byte[] VECTOR_DISTANCE_BYTES = VECTOR_DISTANCE_FIELD.getBytes(StandardCharsets.US_ASCII);
     private static final byte[] CRLF = new byte[] { '\r', '\n' };
+    private static final byte[] RESP_HEADER_19_FT_SEARCH = "*19\r\n$9\r\nFT.SEARCH\r\n".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] RESP_HEADER_18_FT_SEARCH = "*18\r\n$9\r\nFT.SEARCH\r\n".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] RESP_PARAMS_2_VEC = "$6\r\nPARAMS\r\n$1\r\n2\r\n$3\r\nvec\r\n".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] RESP_RETURN_1_DIST_SORTBY_LIMIT_0 =
+        "$6\r\nRETURN\r\n$1\r\n1\r\n$10\r\n__vec_dist\r\n$6\r\nSORTBY\r\n$10\r\n__vec_dist\r\n$3\r\nASC\r\n$5\r\nLIMIT\r\n$1\r\n0\r\n"
+            .getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] RESP_RETURN_2_PREFIX = "$6\r\nRETURN\r\n$1\r\n2\r\n".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] RESP_DIST_SORTBY_LIMIT_0 =
+        "$10\r\n__vec_dist\r\n$6\r\nSORTBY\r\n$10\r\n__vec_dist\r\n$3\r\nASC\r\n$5\r\nLIMIT\r\n$1\r\n0\r\n".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] RESP_DIALECT_2 = "$7\r\nDIALECT\r\n$1\r\n2\r\n".getBytes(StandardCharsets.US_ASCII);
+    private static final double[] POW10 = new double[] {
+        1e0,
+        1e1,
+        1e2,
+        1e3,
+        1e4,
+        1e5,
+        1e6,
+        1e7,
+        1e8,
+        1e9,
+        1e10,
+        1e11,
+        1e12,
+        1e13,
+        1e14,
+        1e15,
+        1e16,
+        1e17,
+        1e18 };
     private static final int MAX_NESTING_DEPTH = 16;
     private static final int MAX_LINE_BYTES = 64 * 1024;
     private static final int MAX_BULK_STRING_BYTES = 16 * 1024 * 1024;
@@ -59,6 +91,36 @@ public final class Resp2Codec {
      * Represents a RESP2 {@code -ERR ...} error reply.
      */
     public record RespError(String message) {}
+
+    /**
+     * Specification for zero-copy streaming {@code FT.SEARCH} RESP2 decoding directly into {@link RedisHitList}.
+     */
+    public record FtSearchDecodeSpec(
+        String idField,
+        byte[] idFieldBytes,
+        @Nullable byte[] keyIdPrefixBytes,
+        DistanceMetric metric,
+        int maxHits
+    ) {
+        public static FtSearchDecodeSpec of(
+            String idField,
+            @Nullable String keyIdPrefix,
+            DistanceMetric metric,
+            int maxHits
+        ) {
+            byte[] idBytes = idField.getBytes(StandardCharsets.UTF_8);
+            byte[] prefixBytes = (keyIdPrefix != null && keyIdPrefix.isEmpty() == false)
+                ? keyIdPrefix.getBytes(StandardCharsets.UTF_8)
+                : null;
+            return new FtSearchDecodeSpec(idField, idBytes, prefixBytes, metric, maxHits);
+        }
+    }
+
+    /**
+     * Internal sentinel representing a semantically malformed (but validly framed) {@code FT.SEARCH}
+     * reply so the connection stays aligned while the individual command fails with {@link RedisProtocolException}.
+     */
+    record FtSearchProtocolFailure(String message) {}
 
     /**
      * Exception thrown when Redis returns a RESP2 error or malformed wire framing.
@@ -361,30 +423,141 @@ public final class Resp2Codec {
         int k,
         String redisFilter
     ) {
+        return encodeFtSearchCommand(index, vectorField, vector, idField, k, redisFilter, null, null, null);
+    }
+
+    /**
+     * Encodes a RediSearch KNN {@code FT.SEARCH} command directly into a single pre-sized RESP2
+     * {@link ByteBuffer}, optionally extracting document IDs from Redis key prefixes
+     * ({@code RETURN 1 __vec_dist}, avoiding per-hit hash lookups) and setting per-query
+     * {@code EF_RUNTIME} and/or {@code HYBRID_POLICY}.
+     */
+    public static ByteBuffer encodeFtSearchCommand(
+        String index,
+        String vectorField,
+        float[] vector,
+        String idField,
+        int k,
+        String redisFilter,
+        @Nullable String keyIdPrefix,
+        @Nullable Integer efRuntime,
+        @Nullable RedisHybridPolicy hybridPolicy
+    ) {
         String effectiveFilter = (redisFilter == null || redisFilter.isBlank()) ? "*" : redisFilter;
-        String queryExpr = "(" + effectiveFilter + ")=>[KNN " + k + " @" + vectorField + " $vec AS " + VECTOR_DISTANCE_FIELD + "]";
-        byte[] vectorBytes = encodeFloatVectorLittleEndian(vector);
-        return encodeCommand(
-            ascii("FT.SEARCH"),
-            utf8(index),
-            utf8(queryExpr),
-            ascii("PARAMS"),
-            ascii("2"),
-            ascii("vec"),
-            vectorBytes,
-            ascii("RETURN"),
-            ascii("2"),
-            utf8(idField),
-            ascii(VECTOR_DISTANCE_FIELD),
-            ascii("SORTBY"),
-            ascii(VECTOR_DISTANCE_FIELD),
-            ascii("ASC"),
-            ascii("LIMIT"),
-            ascii("0"),
-            ascii(Integer.toString(k)),
-            ascii("DIALECT"),
-            ascii("2")
-        );
+        StringBuilder qsb = new StringBuilder(effectiveFilter.length() + vectorField.length() + 64);
+        qsb.append('(')
+            .append(effectiveFilter)
+            .append(")=>[KNN ")
+            .append(k)
+            .append(" @")
+            .append(vectorField)
+            .append(" $vec");
+        if (hybridPolicy != null) {
+            qsb.append(" HYBRID_POLICY ").append(hybridPolicy.redisKeyword());
+        }
+        if (efRuntime != null) {
+            qsb.append(" EF_RUNTIME ").append(efRuntime.intValue());
+        }
+        qsb.append(" AS ").append(VECTOR_DISTANCE_FIELD).append(']');
+
+        byte[] indexBytes = utf8(index);
+        byte[] queryBytes = utf8(qsb.toString());
+        int vecByteLen = vector.length * Float.BYTES;
+        boolean useKeyPrefix = keyIdPrefix != null && keyIdPrefix.isEmpty() == false;
+        byte[] idFieldBytes = useKeyPrefix ? null : utf8(idField);
+        int kDigits = asciiPositiveIntLength(k);
+
+        int totalLen = (useKeyPrefix ? RESP_HEADER_18_FT_SEARCH.length : RESP_HEADER_19_FT_SEARCH.length)
+            + bulkFrameLength(indexBytes.length)
+            + bulkFrameLength(queryBytes.length)
+            + RESP_PARAMS_2_VEC.length
+            + bulkFrameLength(vecByteLen)
+            + (useKeyPrefix
+                ? RESP_RETURN_1_DIST_SORTBY_LIMIT_0.length
+                : RESP_RETURN_2_PREFIX.length + bulkFrameLength(idFieldBytes.length) + RESP_DIST_SORTBY_LIMIT_0.length)
+            + bulkFrameLength(kDigits)
+            + RESP_DIALECT_2.length;
+
+        byte[] out = new byte[totalLen];
+        int pos = 0;
+        pos = copyBytes(out, pos, useKeyPrefix ? RESP_HEADER_18_FT_SEARCH : RESP_HEADER_19_FT_SEARCH);
+        pos = writeBulkBytes(out, pos, indexBytes);
+        pos = writeBulkBytes(out, pos, queryBytes);
+        pos = copyBytes(out, pos, RESP_PARAMS_2_VEC);
+        pos = writeBulkHeader(out, pos, vecByteLen);
+        for (int i = 0; i < vector.length; i++) {
+            int bits = Float.floatToRawIntBits(vector[i]);
+            out[pos++] = (byte) bits;
+            out[pos++] = (byte) (bits >>> 8);
+            out[pos++] = (byte) (bits >>> 16);
+            out[pos++] = (byte) (bits >>> 24);
+        }
+        out[pos++] = '\r';
+        out[pos++] = '\n';
+        if (useKeyPrefix) {
+            pos = copyBytes(out, pos, RESP_RETURN_1_DIST_SORTBY_LIMIT_0);
+        } else {
+            pos = copyBytes(out, pos, RESP_RETURN_2_PREFIX);
+            pos = writeBulkBytes(out, pos, idFieldBytes);
+            pos = copyBytes(out, pos, RESP_DIST_SORTBY_LIMIT_0);
+        }
+        pos = writeBulkHeader(out, pos, kDigits);
+        pos = writePositiveIntAscii(out, pos, k, kDigits);
+        out[pos++] = '\r';
+        out[pos++] = '\n';
+        pos = copyBytes(out, pos, RESP_DIALECT_2);
+        assert pos == totalLen : "RESP2 encoded length mismatch: " + pos + " != " + totalLen;
+        return ByteBuffer.wrap(out);
+    }
+
+    private static int asciiPositiveIntLength(int v) {
+        if (v < 10) return 1;
+        if (v < 100) return 2;
+        if (v < 1000) return 3;
+        if (v < 10000) return 4;
+        if (v < 100000) return 5;
+        if (v < 1000000) return 6;
+        if (v < 10000000) return 7;
+        if (v < 100000000) return 8;
+        if (v < 1000000000) return 9;
+        return 10;
+    }
+
+    private static int bulkFrameLength(int payloadLen) {
+        return 1 + asciiPositiveIntLength(payloadLen) + 2 + payloadLen + 2;
+    }
+
+    private static int copyBytes(byte[] dst, int pos, byte[] src) {
+        System.arraycopy(src, 0, dst, pos, src.length);
+        return pos + src.length;
+    }
+
+    private static int writeBulkHeader(byte[] dst, int pos, int len) {
+        dst[pos++] = '$';
+        int digits = asciiPositiveIntLength(len);
+        pos = writePositiveIntAscii(dst, pos, len, digits);
+        dst[pos++] = '\r';
+        dst[pos++] = '\n';
+        return pos;
+    }
+
+    private static int writeBulkBytes(byte[] dst, int pos, byte[] payload) {
+        pos = writeBulkHeader(dst, pos, payload.length);
+        System.arraycopy(payload, 0, dst, pos, payload.length);
+        pos += payload.length;
+        dst[pos++] = '\r';
+        dst[pos++] = '\n';
+        return pos;
+    }
+
+    private static int writePositiveIntAscii(byte[] dst, int pos, int value, int digits) {
+        int end = pos + digits;
+        int cur = value;
+        for (int i = end - 1; i >= pos; i--) {
+            dst[i] = (byte) ('0' + (cur % 10));
+            cur /= 10;
+        }
+        return end;
     }
 
     /**
@@ -393,7 +566,7 @@ public final class Resp2Codec {
      * are skipped and logged.
      */
     public static RedisHitList parseFtSearchResponse(Object resp, String idField, DistanceMetric metric) throws RedisProtocolException {
-        return parseFtSearchResponse(resp, idField, metric, Integer.MAX_VALUE);
+        return parseFtSearchResponse(resp, idField, null, metric, Integer.MAX_VALUE);
     }
 
     /**
@@ -402,6 +575,26 @@ public final class Resp2Codec {
      */
     public static RedisHitList parseFtSearchResponse(Object resp, String idField, DistanceMetric metric, int maxHits)
         throws RedisProtocolException {
+        return parseFtSearchResponse(resp, idField, null, metric, maxHits);
+    }
+
+    /**
+     * Parses a decoded RESP2 reply from {@code FT.SEARCH} into a {@link RedisHitList}, optionally
+     * extracting {@code ext_id} from the Redis key after {@code keyIdPrefix} instead of the hash field.
+     */
+    public static RedisHitList parseFtSearchResponse(
+        Object resp,
+        String idField,
+        @Nullable String keyIdPrefix,
+        DistanceMetric metric,
+        int maxHits
+    ) throws RedisProtocolException {
+        if (resp instanceof RedisHitList alreadyParsed) {
+            return alreadyParsed;
+        }
+        if (resp instanceof FtSearchProtocolFailure failure) {
+            throw new RedisProtocolException(failure.message());
+        }
         if (resp instanceof RespError error) {
             throw new RedisProtocolException("Redis returned error: " + error.message());
         }
@@ -422,6 +615,7 @@ public final class Resp2Codec {
                 "Truncated FT.SEARCH reply: expected odd array length [total, key1, fields1, ...], got [" + array.size() + "]"
             );
         }
+        boolean useKeyPrefix = keyIdPrefix != null && keyIdPrefix.isEmpty() == false;
         int expectedHits = Math.min((array.size() - 1) / 2, maxHits);
         long[] ids = new long[expectedHits];
         float[] scores = new float[expectedHits];
@@ -439,13 +633,19 @@ public final class Resp2Codec {
                 continue;
             }
             String idStr = null;
+            if (useKeyPrefix) {
+                String docKey = asUtf8String(array.get(i));
+                if (docKey != null && docKey.startsWith(keyIdPrefix) && docKey.length() > keyIdPrefix.length()) {
+                    idStr = docKey.substring(keyIdPrefix.length());
+                }
+            }
             String distStr = null;
             for (int j = 0; j + 1 < fields.size(); j += 2) {
                 String fieldName = asUtf8String(fields.get(j));
                 if (fieldName == null) {
                     continue;
                 }
-                if (idField.equals(fieldName)) {
+                if (useKeyPrefix == false && idField.equals(fieldName)) {
                     idStr = asUtf8String(fields.get(j + 1));
                 } else if (VECTOR_DISTANCE_FIELD.equals(fieldName)) {
                     distStr = asUtf8String(fields.get(j + 1));
@@ -454,7 +654,9 @@ public final class Resp2Codec {
             if (idStr == null || distStr == null) {
                 skippedCount++;
                 if (firstSkipReason == null) {
-                    firstSkipReason = "missing [" + idField + "] or [" + VECTOR_DISTANCE_FIELD + "]";
+                    firstSkipReason = useKeyPrefix
+                        ? "missing key prefix [" + keyIdPrefix + "] or [" + VECTOR_DISTANCE_FIELD + "]"
+                        : "missing [" + idField + "] or [" + VECTOR_DISTANCE_FIELD + "]";
                 }
                 continue;
             }
@@ -464,14 +666,14 @@ public final class Resp2Codec {
             } catch (NumberFormatException e) {
                 skippedCount++;
                 if (firstSkipReason == null) {
-                    firstSkipReason = "non-numeric [" + idField + "] value";
+                    firstSkipReason = "non-numeric [" + (useKeyPrefix ? "key_id_prefix" : idField) + "] value";
                 }
                 continue;
             }
             if (extId < 0L) {
                 skippedCount++;
                 if (firstSkipReason == null) {
-                    firstSkipReason = "negative [" + idField + "] value [" + extId + "]";
+                    firstSkipReason = "negative [" + (useKeyPrefix ? "key_id_prefix" : idField) + "] value [" + extId + "]";
                 }
                 continue;
             }
@@ -506,6 +708,102 @@ public final class Resp2Codec {
             logger.warn("Skipped [{}] malformed FT.SEARCH hit(s) on field [{}] (first reason: {})", skippedCount, idField, firstSkipReason);
         }
         return count == 0 ? RedisHitList.EMPTY : new RedisHitList(ids, scores, count);
+    }
+
+    /**
+     * Parses a non-negative base-10 ASCII {@code long} directly from {@code buf[start..end)} with
+     * zero allocations, returning {@code -1L} on empty, negative, non-digit, or overflow inputs.
+     */
+    static long parseNonNegativeAsciiLong(byte[] buf, int start, int end) {
+        if (start >= end) {
+            return -1L;
+        }
+        long val = 0L;
+        for (int i = start; i < end; i++) {
+            int d = buf[i] - '0';
+            if (d < 0 || d > 9) {
+                return -1L;
+            }
+            if (val > (Long.MAX_VALUE - d) / 10L) {
+                return -1L;
+            }
+            val = val * 10L + d;
+        }
+        return val;
+    }
+
+    /**
+     * Zero-allocation fast-path ASCII {@code float} parser for decimal distances returned by RediSearch,
+     * falling back to {@link Float#parseFloat(String)} for scientific notation, large integers, or special values.
+     */
+    static float parseAsciiFloat(byte[] buf, int start, int end) {
+        int len = end - start;
+        if (len <= 0) {
+            return Float.NaN;
+        }
+        int pos = start;
+        boolean negative = false;
+        byte first = buf[pos];
+        if (first == '-') {
+            negative = true;
+            pos++;
+        } else if (first == '+') {
+            pos++;
+        }
+        if (pos >= end) {
+            return Float.NaN;
+        }
+        long mantissa = 0L;
+        int sigDigits = 0;
+        int fracDigits = 0;
+        boolean seenDot = false;
+        boolean seenDigit = false;
+        boolean roundedExtra = false;
+        boolean fastOk = true;
+        for (; pos < end; pos++) {
+            byte b = buf[pos];
+            if (b >= '0' && b <= '9') {
+                seenDigit = true;
+                int d = b - '0';
+                if (sigDigits < 15) {
+                    if (mantissa != 0L || d != 0) {
+                        sigDigits++;
+                        mantissa = mantissa * 10L + d;
+                    }
+                    if (seenDot) {
+                        fracDigits++;
+                        if (fracDigits > 18) {
+                            fastOk = false;
+                            break;
+                        }
+                    }
+                } else if (seenDot) {
+                    if (roundedExtra == false) {
+                        roundedExtra = true;
+                        if (d >= 5) {
+                            mantissa++;
+                        }
+                    }
+                } else {
+                    fastOk = false;
+                    break;
+                }
+            } else if (b == '.' && seenDot == false) {
+                seenDot = true;
+            } else {
+                fastOk = false;
+                break;
+            }
+        }
+        if (fastOk && seenDigit) {
+            double val = fracDigits == 0 ? (double) mantissa : ((double) mantissa) / POW10[fracDigits];
+            return negative ? (float) -val : (float) val;
+        }
+        try {
+            return Float.parseFloat(new String(buf, start, len, StandardCharsets.US_ASCII));
+        } catch (NumberFormatException e) {
+            return Float.NaN;
+        }
     }
 
     private static String asUtf8String(Object value) {
@@ -553,6 +851,12 @@ public final class Resp2Codec {
             }
         }
 
+        private static final long[] EMPTY_LONGS = new long[0];
+        private static final float[] EMPTY_FLOATS = new float[0];
+        private static final int FT_FIELD_NONE = 0;
+        private static final int FT_FIELD_ID = 1;
+        private static final int FT_FIELD_DIST = 2;
+
         private final int initialCapacity;
         private byte[] buf;
         private int readPos;
@@ -563,6 +867,29 @@ public final class Resp2Codec {
         private int pendingBulkLen = -1;
         private long currentFrameBytes;
         private int currentFrameElements;
+
+        // Streaming FT.SEARCH fast-path state (avoids intermediate List/byte[]/String allocations)
+        private boolean ftActive;
+        private FtSearchDecodeSpec ftSpec;
+        private int ftRootExpected;
+        private int ftRootSeen;
+        private boolean ftInFieldsArray;
+        private int ftFieldsExpected;
+        private int ftFieldsSeen;
+        private final int[] ftSkipRemaining = new int[MAX_NESTING_DEPTH];
+        private int ftNestedSkipDepth;
+        private long[] ftIds;
+        private float[] ftScores;
+        private int ftCount;
+        private int ftSkipped;
+        private String ftFirstSkipReason;
+        private String ftProtocolError;
+        private long ftCurrentExtId;
+        private boolean ftHasExtId;
+        private float ftCurrentDist;
+        private boolean ftHasDist;
+        private int ftCurrentFieldRole;
+        private boolean ftCurrentHitBad;
 
         public IncrementalDecoder() {
             this(8192);
@@ -609,9 +936,522 @@ public final class Resp2Codec {
             pendingBulkLen = -1;
             currentFrameBytes = 0L;
             currentFrameElements = 0;
+            clearFtState();
             if (buf.length > initialCapacity * 4) {
                 buf = new byte[initialCapacity];
             }
+        }
+
+        private void clearFtState() {
+            ftActive = false;
+            ftSpec = null;
+            ftRootExpected = 0;
+            ftRootSeen = 0;
+            ftInFieldsArray = false;
+            ftFieldsExpected = 0;
+            ftFieldsSeen = 0;
+            ftNestedSkipDepth = 0;
+            ftIds = null;
+            ftScores = null;
+            ftCount = 0;
+            ftSkipped = 0;
+            ftFirstSkipReason = null;
+            ftProtocolError = null;
+            ftCurrentExtId = -1L;
+            ftHasExtId = false;
+            ftCurrentDist = Float.NaN;
+            ftHasDist = false;
+            ftCurrentFieldRole = FT_FIELD_NONE;
+            ftCurrentHitBad = false;
+        }
+
+        /**
+         * Attempts to decode one complete {@code FT.SEARCH} RESP2 reply directly into a {@link RedisHitList}
+         * without materializing intermediate {@link List}, {@code byte[]}, or {@link String} trees.
+         * <p>
+         * Returns {@link #INCOMPLETE} when more bytes are required, {@link RedisHitList} for valid
+         * {@code FT.SEARCH} replies, {@link RespError} for Redis {@code -ERR} replies,
+         * {@link FtSearchProtocolFailure} for semantically invalid (but cleanly framed) arrays, or a
+         * generic decoded RESP2 object if the root reply is not an odd-length RESP2 array.
+         */
+        public Object tryDecodeFtSearch(FtSearchDecodeSpec spec) throws RedisProtocolException {
+            if (ftActive == false) {
+                if (stack.isEmpty() == false || pendingBulkLen >= 0) {
+                    return tryDecode();
+                }
+                if (readPos >= writePos) {
+                    compactIfEmpty();
+                    return INCOMPLETE;
+                }
+                if (buf[readPos] != '*') {
+                    return tryDecode();
+                }
+                int lineStart = readPos + 1;
+                int searchFrom = Math.max(lineStart, lineScanPos);
+                int crlfIdx = findCrlf(searchFrom);
+                if (crlfIdx < 0) {
+                    if (writePos - readPos > MAX_LINE_BYTES) {
+                        throw new RedisProtocolException("RESP2 line exceeded maximum length [" + MAX_LINE_BYTES + "]");
+                    }
+                    lineScanPos = Math.max(lineStart, writePos - 1);
+                    compactIfHalfConsumed();
+                    return INCOMPLETE;
+                }
+                lineScanPos = 0;
+                int headerBytes = (crlfIdx + 2) - readPos;
+                if (headerBytes > MAX_LINE_BYTES) {
+                    throw new RedisProtocolException("RESP2 line exceeded maximum length [" + MAX_LINE_BYTES + "]");
+                }
+                accountFrameBytes(headerBytes);
+                long countLong = parseLong(lineStart, crlfIdx);
+                readPos = crlfIdx + 2;
+                if (countLong == -1L) {
+                    accountElement();
+                    finishTopLevelFrame();
+                    return null;
+                }
+                if (countLong < 0L || countLong > MAX_ARRAY_ELEMENTS) {
+                    throw new RedisProtocolException("Invalid RESP2 array length [" + countLong + "]");
+                }
+                int count = (int) countLong;
+                if (count == 0) {
+                    accountElement();
+                    finishTopLevelFrame();
+                    return RedisHitList.EMPTY;
+                }
+                accountElement();
+                if (((count - 1) & 1) != 0) {
+                    // Validly framed even-length array: finish decoding via generic path so framing stays aligned.
+                    stack.push(new ArrayFrame(count));
+                    return tryDecode();
+                }
+                ftActive = true;
+                ftSpec = spec;
+                ftRootExpected = count;
+                ftRootSeen = 0;
+                ftInFieldsArray = false;
+                ftFieldsExpected = 0;
+                ftFieldsSeen = 0;
+                ftNestedSkipDepth = 0;
+                int expectedHits = Math.min((count - 1) / 2, Math.max(0, spec.maxHits()));
+                ftIds = expectedHits > 0 ? new long[expectedHits] : EMPTY_LONGS;
+                ftScores = expectedHits > 0 ? new float[expectedHits] : EMPTY_FLOATS;
+                ftCount = 0;
+                ftSkipped = 0;
+                ftFirstSkipReason = null;
+                ftProtocolError = null;
+                resetFtCurrentHit();
+            }
+
+            while (true) {
+                if (pendingBulkLen >= 0) {
+                    if (writePos - readPos < pendingBulkLen + 2) {
+                        compactIfHalfConsumed();
+                        return INCOMPLETE;
+                    }
+                    if (buf[readPos + pendingBulkLen] != '\r' || buf[readPos + pendingBulkLen + 1] != '\n') {
+                        throw new RedisProtocolException("Missing CRLF terminator after RESP2 bulk string");
+                    }
+                    int bulkStart = readPos;
+                    int bulkEnd = readPos + pendingBulkLen;
+                    readPos += pendingBulkLen + 2;
+                    pendingBulkLen = -1;
+                    accountElement();
+                    handleFtBytesValue(bulkStart, bulkEnd);
+                    Object done = advanceFtState();
+                    if (done != INCOMPLETE) {
+                        return done;
+                    }
+                    continue;
+                }
+
+                if (readPos >= writePos) {
+                    compactIfEmpty();
+                    return INCOMPLETE;
+                }
+                byte prefix = buf[readPos];
+                int lineStart = readPos + 1;
+                int searchFrom = Math.max(lineStart, lineScanPos);
+                int crlfIdx = findCrlf(searchFrom);
+                if (crlfIdx < 0) {
+                    if (writePos - readPos > MAX_LINE_BYTES) {
+                        throw new RedisProtocolException("RESP2 line exceeded maximum length [" + MAX_LINE_BYTES + "]");
+                    }
+                    lineScanPos = Math.max(lineStart, writePos - 1);
+                    compactIfHalfConsumed();
+                    return INCOMPLETE;
+                }
+                lineScanPos = 0;
+                int headerBytes = (crlfIdx + 2) - readPos;
+                if (headerBytes > MAX_LINE_BYTES) {
+                    throw new RedisProtocolException("RESP2 line exceeded maximum length [" + MAX_LINE_BYTES + "]");
+                }
+                accountFrameBytes(headerBytes);
+                switch (prefix) {
+                    case '+' -> {
+                        readPos = crlfIdx + 2;
+                        accountElement();
+                        handleFtBytesValue(lineStart, crlfIdx);
+                    }
+                    case '-' -> {
+                        readPos = crlfIdx + 2;
+                        accountElement();
+                        handleFtUnexpectedScalar("RespError");
+                    }
+                    case ':' -> {
+                        long intVal = parseLong(lineStart, crlfIdx);
+                        readPos = crlfIdx + 2;
+                        accountElement();
+                        handleFtIntegerValue(intVal);
+                    }
+                    case '$' -> {
+                        long lenLong = parseLong(lineStart, crlfIdx);
+                        readPos = crlfIdx + 2;
+                        if (lenLong == -1L) {
+                            accountElement();
+                            handleFtNullValue();
+                        } else {
+                            if (lenLong < 0L || lenLong > MAX_BULK_STRING_BYTES) {
+                                throw new RedisProtocolException("Invalid RESP2 bulk string length [" + lenLong + "]");
+                            }
+                            int len = (int) lenLong;
+                            accountFrameBytes((long) len + 2L);
+                            if (writePos - readPos < len + 2) {
+                                pendingBulkLen = len;
+                                compactIfHalfConsumed();
+                                return INCOMPLETE;
+                            }
+                            if (buf[readPos + len] != '\r' || buf[readPos + len + 1] != '\n') {
+                                throw new RedisProtocolException("Missing CRLF terminator after RESP2 bulk string");
+                            }
+                            int bulkStart = readPos;
+                            int bulkEnd = readPos + len;
+                            readPos += len + 2;
+                            accountElement();
+                            handleFtBytesValue(bulkStart, bulkEnd);
+                        }
+                    }
+                    case '*' -> {
+                        long arrLong = parseLong(lineStart, crlfIdx);
+                        readPos = crlfIdx + 2;
+                        if (arrLong == -1L) {
+                            accountElement();
+                            handleFtNullValue();
+                        } else {
+                            if (arrLong < 0L || arrLong > MAX_ARRAY_ELEMENTS) {
+                                throw new RedisProtocolException("Invalid RESP2 array length [" + arrLong + "]");
+                            }
+                            int arrLen = (int) arrLong;
+                            accountElement();
+                            int currentDepth = 1 + (ftInFieldsArray ? 1 : 0) + ftNestedSkipDepth;
+                            if (arrLen > 0 && currentDepth + 1 > MAX_NESTING_DEPTH) {
+                                throw new RedisProtocolException("RESP2 nesting depth exceeded limit [" + MAX_NESTING_DEPTH + "]");
+                            }
+                            if (ftNestedSkipDepth == 0 && ftInFieldsArray == false && ftRootSeen > 0 && ((ftRootSeen & 1) == 0)) {
+                                if (arrLen == 0) {
+                                    finalizeFtHit();
+                                } else {
+                                    ftInFieldsArray = true;
+                                    ftFieldsExpected = arrLen;
+                                    ftFieldsSeen = 0;
+                                    continue;
+                                }
+                            } else {
+                                handleFtUnexpectedArray();
+                                if (arrLen > 0) {
+                                    ftSkipRemaining[ftNestedSkipDepth++] = arrLen;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    default -> throw new RedisProtocolException("Unexpected RESP2 type prefix byte [" + (char) prefix + "]");
+                }
+
+                Object done = advanceFtState();
+                if (done != INCOMPLETE) {
+                    return done;
+                }
+            }
+        }
+
+        private void resetFtCurrentHit() {
+            ftCurrentExtId = -1L;
+            ftHasExtId = false;
+            ftCurrentDist = Float.NaN;
+            ftHasDist = false;
+            ftCurrentFieldRole = FT_FIELD_NONE;
+            ftCurrentHitBad = false;
+        }
+
+        private void handleFtIntegerValue(long val) {
+            if (ftNestedSkipDepth > 0 || ftProtocolError != null) {
+                return;
+            }
+            if (ftRootSeen == 0) {
+                // Valid integer total hit count
+                return;
+            }
+            if (ftInFieldsArray == false) {
+                if ((ftRootSeen & 1) != 0) {
+                    resetFtCurrentHit();
+                    if (ftSpec.keyIdPrefixBytes() != null) {
+                        ftCurrentHitBad = true;
+                        recordFtSkipReason("non-string Redis key for key_id_prefix");
+                    }
+                } else {
+                    recordFtExpectedFieldArray("Long");
+                }
+                return;
+            }
+            if (ftCount >= ftSpec.maxHits()) {
+                return;
+            }
+            if ((ftFieldsSeen & 1) == 0) {
+                ftCurrentFieldRole = FT_FIELD_NONE;
+            } else {
+                if (ftCurrentFieldRole == FT_FIELD_ID) {
+                    if (val >= 0L) {
+                        ftCurrentExtId = val;
+                        ftHasExtId = true;
+                    } else {
+                        ftCurrentHitBad = true;
+                        recordFtSkipReason("negative [" + ftSpec.idField() + "] value [" + val + "]");
+                    }
+                } else if (ftCurrentFieldRole == FT_FIELD_DIST) {
+                    ftCurrentDist = (float) val;
+                    ftHasDist = true;
+                }
+                ftCurrentFieldRole = FT_FIELD_NONE;
+            }
+        }
+
+        private void handleFtBytesValue(int start, int end) {
+            if (ftNestedSkipDepth > 0 || ftProtocolError != null) {
+                return;
+            }
+            if (ftRootSeen == 0) {
+                ftProtocolError = "Expected integer total hit count as first element of FT.SEARCH reply";
+                return;
+            }
+            if (ftInFieldsArray == false) {
+                if ((ftRootSeen & 1) != 0) {
+                    resetFtCurrentHit();
+                    byte[] prefix = ftSpec.keyIdPrefixBytes();
+                    if (prefix != null && ftCount < ftSpec.maxHits()) {
+                        int pLen = prefix.length;
+                        if (end - start > pLen && Arrays.equals(buf, start, start + pLen, prefix, 0, pLen)) {
+                            long parsedId = parseNonNegativeAsciiLong(buf, start + pLen, end);
+                            if (parsedId >= 0L) {
+                                ftCurrentExtId = parsedId;
+                                ftHasExtId = true;
+                            } else {
+                                ftCurrentHitBad = true;
+                                recordFtSkipReason("non-numeric or negative key suffix");
+                            }
+                        } else {
+                            ftCurrentHitBad = true;
+                            recordFtSkipReason("key did not match required key_id_prefix");
+                        }
+                    }
+                } else {
+                    recordFtExpectedFieldArray("byte[]");
+                }
+                return;
+            }
+            if (ftCount >= ftSpec.maxHits()) {
+                return;
+            }
+            if ((ftFieldsSeen & 1) == 0) {
+                int len = end - start;
+                if (len == VECTOR_DISTANCE_BYTES.length
+                    && Arrays.equals(buf, start, end, VECTOR_DISTANCE_BYTES, 0, VECTOR_DISTANCE_BYTES.length)) {
+                    ftCurrentFieldRole = FT_FIELD_DIST;
+                } else if (ftSpec.keyIdPrefixBytes() == null
+                    && len == ftSpec.idFieldBytes().length
+                    && Arrays.equals(buf, start, end, ftSpec.idFieldBytes(), 0, ftSpec.idFieldBytes().length)) {
+                    ftCurrentFieldRole = FT_FIELD_ID;
+                } else {
+                    ftCurrentFieldRole = FT_FIELD_NONE;
+                }
+            } else {
+                if (ftCurrentFieldRole == FT_FIELD_ID) {
+                    long parsedId = parseNonNegativeAsciiLong(buf, start, end);
+                    if (parsedId >= 0L) {
+                        ftCurrentExtId = parsedId;
+                        ftHasExtId = true;
+                    } else {
+                        ftCurrentHitBad = true;
+                        recordFtSkipReason("invalid or negative [" + ftSpec.idField() + "] value");
+                    }
+                } else if (ftCurrentFieldRole == FT_FIELD_DIST) {
+                    float d = parseAsciiFloat(buf, start, end);
+                    if (Float.isFinite(d)) {
+                        ftCurrentDist = d;
+                        ftHasDist = true;
+                    } else {
+                        ftCurrentHitBad = true;
+                        recordFtSkipReason("invalid or non-finite [" + VECTOR_DISTANCE_FIELD + "] value");
+                    }
+                }
+                ftCurrentFieldRole = FT_FIELD_NONE;
+            }
+        }
+
+        private void handleFtNullValue() {
+            if (ftNestedSkipDepth > 0 || ftProtocolError != null) {
+                return;
+            }
+            if (ftRootSeen == 0) {
+                ftProtocolError = "Expected integer total hit count as first element of FT.SEARCH reply";
+            } else if (ftInFieldsArray == false) {
+                if ((ftRootSeen & 1) != 0) {
+                    resetFtCurrentHit();
+                    if (ftSpec.keyIdPrefixBytes() != null) {
+                        ftCurrentHitBad = true;
+                        recordFtSkipReason("null Redis key for key_id_prefix");
+                    }
+                } else {
+                    recordFtExpectedFieldArray("null");
+                }
+            } else {
+                if ((ftFieldsSeen & 1) == 0) {
+                    ftCurrentFieldRole = FT_FIELD_NONE;
+                } else {
+                    if (ftCurrentFieldRole == FT_FIELD_ID || ftCurrentFieldRole == FT_FIELD_DIST) {
+                        ftCurrentHitBad = true;
+                        recordFtSkipReason("null field value in FT.SEARCH reply");
+                    }
+                    ftCurrentFieldRole = FT_FIELD_NONE;
+                }
+            }
+        }
+
+        private void handleFtUnexpectedScalar(String typeName) {
+            if (ftNestedSkipDepth > 0 || ftProtocolError != null) {
+                return;
+            }
+            if (ftRootSeen == 0) {
+                ftProtocolError = "Expected integer total hit count as first element of FT.SEARCH reply";
+            } else if (ftInFieldsArray == false) {
+                if ((ftRootSeen & 1) != 0) {
+                    resetFtCurrentHit();
+                    if (ftSpec.keyIdPrefixBytes() != null) {
+                        ftCurrentHitBad = true;
+                        recordFtSkipReason("unexpected [" + typeName + "] key");
+                    }
+                } else {
+                    recordFtExpectedFieldArray(typeName);
+                }
+            } else if ((ftFieldsSeen & 1) == 0) {
+                ftCurrentFieldRole = FT_FIELD_NONE;
+            } else {
+                if (ftCurrentFieldRole == FT_FIELD_ID || ftCurrentFieldRole == FT_FIELD_DIST) {
+                    ftCurrentHitBad = true;
+                    recordFtSkipReason("unexpected [" + typeName + "] field value");
+                }
+                ftCurrentFieldRole = FT_FIELD_NONE;
+            }
+        }
+
+        private void handleFtUnexpectedArray() {
+            if (ftNestedSkipDepth > 0 || ftProtocolError != null) {
+                return;
+            }
+            if (ftRootSeen == 0) {
+                ftProtocolError = "Expected integer total hit count as first element of FT.SEARCH reply";
+            } else if (ftInFieldsArray == false && (ftRootSeen & 1) != 0) {
+                resetFtCurrentHit();
+                if (ftSpec.keyIdPrefixBytes() != null) {
+                    ftCurrentHitBad = true;
+                    recordFtSkipReason("unexpected array key");
+                }
+            } else if (ftInFieldsArray) {
+                if ((ftFieldsSeen & 1) == 0) {
+                    ftCurrentFieldRole = FT_FIELD_NONE;
+                } else {
+                    if (ftCurrentFieldRole == FT_FIELD_ID || ftCurrentFieldRole == FT_FIELD_DIST) {
+                        ftCurrentHitBad = true;
+                        recordFtSkipReason("unexpected array field value");
+                    }
+                    ftCurrentFieldRole = FT_FIELD_NONE;
+                }
+            }
+        }
+
+        private void recordFtExpectedFieldArray(String gotType) {
+            if (ftCount < ftSpec.maxHits()) {
+                ftSkipped++;
+                recordFtSkipReason("expected field array at index [" + (ftRootSeen - 1) + "] but got [" + gotType + "]");
+            }
+        }
+
+        private void recordFtSkipReason(String reason) {
+            if (ftFirstSkipReason == null) {
+                ftFirstSkipReason = reason;
+            }
+        }
+
+        private void finalizeFtHit() {
+            if (ftProtocolError != null || ftCount >= ftSpec.maxHits()) {
+                return;
+            }
+            if (ftCurrentHitBad == false && ftHasExtId && ftHasDist) {
+                if (ftCount == ftIds.length) {
+                    int newCap = Math.max(8, ftIds.length * 2);
+                    ftIds = Arrays.copyOf(ftIds, newCap);
+                    ftScores = Arrays.copyOf(ftScores, newCap);
+                }
+                ftIds[ftCount] = ftCurrentExtId;
+                ftScores[ftCount] = ftSpec.metric().distanceToScore(ftCurrentDist);
+                ftCount++;
+            } else {
+                ftSkipped++;
+                if (ftFirstSkipReason == null) {
+                    ftFirstSkipReason = ftSpec.keyIdPrefixBytes() != null
+                        ? "missing key_id_prefix match or [" + VECTOR_DISTANCE_FIELD + "]"
+                        : "missing [" + ftSpec.idField() + "] or [" + VECTOR_DISTANCE_FIELD + "]";
+                }
+            }
+        }
+
+        private Object advanceFtState() {
+            while (ftNestedSkipDepth > 0) {
+                int rem = --ftSkipRemaining[ftNestedSkipDepth - 1];
+                if (rem > 0) {
+                    return INCOMPLETE;
+                }
+                ftNestedSkipDepth--;
+            }
+            if (ftInFieldsArray) {
+                ftFieldsSeen++;
+                if (ftFieldsSeen < ftFieldsExpected) {
+                    return INCOMPLETE;
+                }
+                ftInFieldsArray = false;
+                finalizeFtHit();
+            }
+            ftRootSeen++;
+            if (ftRootSeen < ftRootExpected) {
+                return INCOMPLETE;
+            }
+            Object result;
+            if (ftProtocolError != null) {
+                result = new FtSearchProtocolFailure(ftProtocolError);
+            } else {
+                if (ftSkipped > 0) {
+                    logger.warn(
+                        "Skipped [{}] malformed FT.SEARCH hit(s) on field [{}] (first reason: {})",
+                        ftSkipped,
+                        ftSpec.idField(),
+                        ftFirstSkipReason
+                    );
+                }
+                result = ftCount == 0 ? RedisHitList.EMPTY : new RedisHitList(ftIds, ftScores, ftCount);
+            }
+            clearFtState();
+            finishTopLevelFrame();
+            return result;
         }
 
         /**
@@ -799,12 +1639,39 @@ public final class Resp2Codec {
             if (start >= end) {
                 throw new RedisProtocolException("Empty integer in RESP2 frame");
             }
-            String s = new String(buf, start, end - start, StandardCharsets.US_ASCII);
-            try {
-                return Long.parseLong(s);
-            } catch (NumberFormatException e) {
-                throw new RedisProtocolException("Invalid integer [" + s + "] in RESP2 frame", e);
+            int pos = start;
+            boolean negative = false;
+            byte first = buf[pos];
+            if (first == '-') {
+                negative = true;
+                pos++;
+            } else if (first == '+') {
+                pos++;
             }
+            if (pos >= end) {
+                throw new RedisProtocolException(
+                    "Invalid integer [" + new String(buf, start, end - start, StandardCharsets.US_ASCII) + "] in RESP2 frame"
+                );
+            }
+            long limit = negative ? Long.MIN_VALUE : -Long.MAX_VALUE;
+            long multMin = limit / 10L;
+            long result = 0L;
+            for (; pos < end; pos++) {
+                int d = buf[pos] - '0';
+                if (d < 0 || d > 9 || result < multMin) {
+                    throw new RedisProtocolException(
+                        "Invalid integer [" + new String(buf, start, end - start, StandardCharsets.US_ASCII) + "] in RESP2 frame"
+                    );
+                }
+                result *= 10L;
+                if (result < limit + d) {
+                    throw new RedisProtocolException(
+                        "Invalid integer [" + new String(buf, start, end - start, StandardCharsets.US_ASCII) + "] in RESP2 frame"
+                    );
+                }
+                result -= d;
+            }
+            return negative ? result : -result;
         }
 
         private void ensureWritable(int needed) throws RedisProtocolException {

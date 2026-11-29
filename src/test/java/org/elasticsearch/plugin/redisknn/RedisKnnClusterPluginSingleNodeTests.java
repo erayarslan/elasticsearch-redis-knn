@@ -243,33 +243,9 @@ public class RedisKnnClusterPluginSingleNodeTests extends ESSingleNodeTestCase {
             assertThat(tiers.getBucketByKey("even").getDocCount(), equalTo(1L)); // 2006
         });
 
-        // Verify all 8 FT.SEARCH calls hit replicas and 0 hit masters in default scatter mode
+        // Verify all 8 FT.SEARCH calls hit replicas and 0 hit masters via redis_knn scatter-gather coordination
         assertThat(masterFtSearchCount.get(), equalTo(0));
         assertThat(replicaFtSearchCount.get(), equalTo(NUM_REDIS_SHARDS));
-
-        // Dynamically switch to redis_knn.cluster.search_mode=coordinator via ClusterSettings and verify
-        // exactly 1 FT.SEARCH is dispatched per query instead of scattering across all 8 replicas.
-        TimeValue settingsTimeout = TimeValue.timeValueSeconds(10);
-        client().admin()
-            .cluster()
-            .prepareUpdateSettings(settingsTimeout, settingsTimeout)
-            .setPersistentSettings(Settings.builder().put("redis_knn.cluster.search_mode", "coordinator").build())
-            .get();
-        try {
-            masterFtSearchCount.set(0);
-            replicaFtSearchCount.set(0);
-            assertResponse(client().prepareSearch("items").setSource(parseSearchSource(top3Json)), resp -> {
-                assertThat(resp.getHits().getTotalHits().value(), equalTo(1L));
-            });
-            assertThat("coordinator mode must dispatch 0 master calls with replica_preferred", masterFtSearchCount.get(), equalTo(0));
-            assertThat("coordinator mode must dispatch exactly 1 FT.SEARCH per query", replicaFtSearchCount.get(), equalTo(1));
-        } finally {
-            client().admin()
-                .cluster()
-                .prepareUpdateSettings(settingsTimeout, settingsTimeout)
-                .setPersistentSettings(Settings.builder().putNull("redis_knn.cluster.search_mode").build())
-                .get();
-        }
 
         // Partial degradation test: fail replica 7 (which held top doc 2007) ->
         // search still succeeds with top 3 from the 7 healthy replicas AND reports sanitized degradation headers!
