@@ -119,6 +119,15 @@ public final class RedisScoreQueryBuilder extends AbstractQueryBuilder<RedisScor
         return new RedisScoreQueryBuilder(idField, hits.indexUuid(), hits.shardOffsets(), hits.ids(), hits.scores(), false);
     }
 
+    /**
+     * Returns a fresh {@link RedisScoreQueryBuilder} with default boost ({@code 1.0f}) and no query name,
+     * sharing the immutable backing arrays so {@link org.elasticsearch.index.query.AbstractQueryBuilder#rewrite}
+     * can safely set independent per-clause boost and {@code _name} across deduplicated clauses.
+     */
+    RedisScoreQueryBuilder shallowCopy() {
+        return new RedisScoreQueryBuilder(idField, indexUuid, shardOffsets, ids, scores, false);
+    }
+
     public RedisScoreQueryBuilder(StreamInput in) throws IOException {
         super(in);
         if (Float.isFinite(this.boost) == false) {

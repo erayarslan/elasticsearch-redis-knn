@@ -195,6 +195,7 @@ services:
 
   es-node-2:
     <<: *es-common
+    pull_policy: never
     ports:
       - "127.0.0.1:${ES2_PORT:-19202}:9200"
     environment:
@@ -206,6 +207,7 @@ services:
 
   es-node-3:
     <<: *es-common
+    pull_policy: never
     ports:
       - "127.0.0.1:${ES3_PORT:-19203}:9200"
     environment:

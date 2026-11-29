@@ -446,8 +446,8 @@ public class RedisKnnQueryBuilderTests extends ESTestCase {
         }) {
             expectThrows(IllegalArgumentException.class, () -> RedisKnnQueryBuilder.validateRedisFilter(badFilter));
         }
-        // Valid filters including ranges and escaped parens inside tags still accepted
-        RedisKnnQueryBuilder.validateRedisFilter("@category:{books\\(1\\)} @price:[10 99.5]");
+        // Valid filters including ranges, exclusive bounds, and escaped parens inside tags still accepted
+        RedisKnnQueryBuilder.validateRedisFilter("@category:{books\\(1\\)} @price:[10 99.5] @score:[(0 (100]");
 
         // 2. Boolean token for numeric field throws ParsingException (HTTP 400), not IllegalStateException (HTTP 500)
         expectThrows(ParsingException.class, () -> {
@@ -523,7 +523,8 @@ public class RedisKnnQueryBuilderTests extends ESTestCase {
             terminate(rawExecutor);
         }
 
-        // 6. Per-request deduplication: two identical redis_knn clauses in one QueryRewriteContext issue ONLY ONE Redis FT.SEARCH!
+        // 6. Per-request deduplication: identical redis_knn clauses share 1 FT.SEARCH while keeping
+        // independent per-clause boost and _name (never mutating a shared RedisScoreQueryBuilder).
         ExecutorService dedupExec = Executors.newFixedThreadPool(2);
         AtomicInteger ftCalls = new AtomicInteger();
         try (
@@ -552,7 +553,7 @@ public class RedisKnnQueryBuilderTests extends ESTestCase {
                 "*",
                 DistanceMetric.COSINE,
                 () -> service
-            ).boost(1.0f);
+            ).boost(1.0f).queryName("first");
             RedisKnnQueryBuilder q2 = new RedisKnnQueryBuilder(
                 "idx",
                 "emb",
@@ -563,11 +564,49 @@ public class RedisKnnQueryBuilderTests extends ESTestCase {
                 "*",
                 DistanceMetric.COSINE,
                 () -> service
-            ).boost(2.0f);
-            BoolQueryBuilder bool = new BoolQueryBuilder().should(q1).should(q2);
+            ).boost(2.5f).queryName("second");
+            RedisKnnQueryBuilder q3 = new RedisKnnQueryBuilder(
+                "idx",
+                "emb",
+                new float[] { 0.5f, 0.5f },
+                "ext_id",
+                10,
+                null,
+                "*",
+                DistanceMetric.COSINE,
+                () -> service
+            ).boost(5.0f).queryName("third");
+            BoolQueryBuilder bool = new BoolQueryBuilder().should(q1).should(q2).should(q3);
             QueryBuilder rewritten = rewriteAndFetchSync(bool, newRewriteContext());
             assertThat(rewritten, instanceOf(BoolQueryBuilder.class));
             assertThat("duplicate clauses in one request must share 1 FT.SEARCH", ftCalls.get(), equalTo(1));
+            BoolQueryBuilder rewrittenBool = (BoolQueryBuilder) rewritten;
+            assertThat(rewrittenBool.should().size(), equalTo(3));
+            assertThat(rewrittenBool.should().get(0).boost(), equalTo(1.0f));
+            assertThat(rewrittenBool.should().get(0).queryName(), equalTo("first"));
+            assertThat(rewrittenBool.should().get(1).boost(), equalTo(2.5f));
+            assertThat(rewrittenBool.should().get(1).queryName(), equalTo("second"));
+            assertThat(rewrittenBool.should().get(2).boost(), equalTo(5.0f));
+            assertThat(rewrittenBool.should().get(2).queryName(), equalTo("third"));
+
+            // 7. Distinct clause fanout cap (> MAX_CLAUSES_PER_REQUEST in one request rejected cleanly)
+            BoolQueryBuilder tooMany = new BoolQueryBuilder();
+            for (int i = 0; i < RedisKnnQueryBuilder.MAX_CLAUSES_PER_REQUEST + 1; i++) {
+                tooMany.should(
+                    new RedisKnnQueryBuilder(
+                        "idx_" + i,
+                        "emb",
+                        new float[] { 0.5f, 0.5f },
+                        "ext_id",
+                        10,
+                        null,
+                        "*",
+                        DistanceMetric.COSINE,
+                        () -> service
+                    )
+                );
+            }
+            expectThrows(IllegalArgumentException.class, () -> rewriteAndFetchSync(tooMany, newRewriteContext()));
         } finally {
             terminate(dedupExec);
         }

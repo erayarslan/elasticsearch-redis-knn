@@ -28,7 +28,8 @@ jobs:
         run: |
           bash -n benchmark/run-benchmark.sh
           docker compose -f benchmark/docker-compose.yml config -q
-          docker compose -f benchmark/docker-compose.yml -f benchmark/docker-compose.cpuset.yml config -q
+          ES1_CPUSET=0 ES2_CPUSET=1 ES3_CPUSET=2 REDIS1_CPUSET=3 REDIS2_CPUSET=4 REDIS3_CPUSET=5 \
+            docker compose -f benchmark/docker-compose.yml -f benchmark/docker-compose.cpuset.yml config -q
 
       - name: Build, test, and verify plugin bundle
         run: ./gradlew clean check bundlePlugin --stacktrace

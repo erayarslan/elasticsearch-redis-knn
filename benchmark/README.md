@@ -85,7 +85,8 @@ You can also manage the Docker Compose stack manually:
 
 ```bash
 ./gradlew bundlePlugin
-docker compose -f benchmark/docker-compose.yml up -d --build --wait
+docker compose -f benchmark/docker-compose.yml build es-node-1
+docker compose -f benchmark/docker-compose.yml up -d --no-build --wait
 ./gradlew runLocalBenchmark -PbenchArgs="--docs=50000 --dims=384 --shards=3 --es-urls=http://127.0.0.1:19201,http://127.0.0.1:19202,http://127.0.0.1:19203 --redis-nodes=127.0.0.1:16371,127.0.0.1:16372,127.0.0.1:16373"
 docker compose -f benchmark/docker-compose.yml down -v
 ```

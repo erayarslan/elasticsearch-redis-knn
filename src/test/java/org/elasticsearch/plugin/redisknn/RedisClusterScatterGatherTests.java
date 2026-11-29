@@ -1373,6 +1373,7 @@ public class RedisClusterScatterGatherTests extends ESTestCase {
         assertNull(RedisEventLoop.parseIpLiteral("10.0.0.999"));
         assertNull(RedisEventLoop.parseIpLiteral("010.0.0.1"));
         assertNull(RedisEventLoop.parseIpLiteral("fe80::1%eth0"));
+        assertNull(RedisEventLoop.parseIpLiteral("::\uFF11"));
         assertNull(RedisEventLoop.parseIpLiteral("redis-1.internal"));
 
         // Prefix-based topology error classification

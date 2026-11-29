@@ -1,5 +1,7 @@
 # Send only the built plugin ZIP into the Docker build context for benchmark/Dockerfile.elasticsearch
 *
 !build/
+build/*
 !build/distributions/
+build/distributions/*
 !build/distributions/redis-knn-*.zip

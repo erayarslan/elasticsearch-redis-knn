@@ -296,11 +296,13 @@ fi
 printf '%s\n' "${BENCH_ARGS[@]}" > "${ARGS_FILE}"
 
 if command -v taskset >/dev/null 2>&1; then
-  taskset -c "${DRIVER_CPUSET}" ./gradlew runLocalBenchmark \
+  # Use --no-daemon so the forked benchmark JVM inherits taskset's DRIVER_CPUSET affinity mask
+  # rather than an unpinned background Gradle daemon's CPU mask.
+  taskset -c "${DRIVER_CPUSET}" ./gradlew --no-daemon runLocalBenchmark \
     -PbenchHeap="${BENCH_HEAP}" \
     -PbenchArgsFile="${ARGS_FILE}"
 else
-  ./gradlew runLocalBenchmark \
+  ./gradlew --no-daemon runLocalBenchmark \
     -PbenchHeap="${BENCH_HEAP}" \
     -PbenchArgsFile="${ARGS_FILE}"
 fi

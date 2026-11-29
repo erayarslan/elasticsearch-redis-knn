@@ -251,6 +251,14 @@ final class RedisEventLoop implements Closeable {
                         entry.getValue().resetAll(cause);
                     }
                 }
+                Iterator<ConnectionStripe> drainIt = drainingStripes.iterator();
+                while (drainIt.hasNext()) {
+                    ConnectionStripe stripe = drainIt.next();
+                    if (stripe.role() != ConnectionRole.SENTINEL) {
+                        stripe.closeAll(cause);
+                        drainIt.remove();
+                    }
+                }
             } finally {
                 if (afterReset != null) {
                     afterReset.run();
@@ -284,6 +292,14 @@ final class RedisEventLoop implements Closeable {
                 for (var entry : stripes.entrySet()) {
                     if (entry.getKey().role() == role) {
                         entry.getValue().resetAll(cause);
+                    }
+                }
+                Iterator<ConnectionStripe> drainIt = drainingStripes.iterator();
+                while (drainIt.hasNext()) {
+                    ConnectionStripe stripe = drainIt.next();
+                    if (stripe.role() == role) {
+                        stripe.closeAll(cause);
+                        drainIt.remove();
                     }
                 }
             } finally {
@@ -706,7 +722,8 @@ final class RedisEventLoop implements Closeable {
                 }
                 int val = 0;
                 for (int j = 0; j < tok.length(); j++) {
-                    int digit = Character.digit(tok.charAt(j), 16);
+                    char ch = tok.charAt(j);
+                    int digit = asciiHexDigit(ch);
                     if (digit < 0) {
                         return null;
                     }
@@ -716,6 +733,19 @@ final class RedisEventLoop implements Closeable {
             }
         }
         return Arrays.copyOf(groups, count);
+    }
+
+    private static int asciiHexDigit(char c) {
+        if (c >= '0' && c <= '9') {
+            return c - '0';
+        }
+        if (c >= 'a' && c <= 'f') {
+            return 10 + (c - 'a');
+        }
+        if (c >= 'A' && c <= 'F') {
+            return 10 + (c - 'A');
+        }
+        return -1;
     }
 
     private static void closeQuietly(@Nullable Closeable c) {
@@ -744,16 +774,22 @@ final class RedisEventLoop implements Closeable {
      * Manages a fixed stripe of {@link MultiplexedConnection}s for one {@link PoolKey}.
      */
     private final class ConnectionStripe {
+        private final PoolKey key;
         private final MultiplexedConnection[] connections;
         private final int maxInFlightPerChannel;
         private int rrCursor;
 
         ConnectionStripe(PoolKey key, int count, int maxInFlightPerChannel) {
+            this.key = key;
             this.connections = new MultiplexedConnection[count];
             this.maxInFlightPerChannel = maxInFlightPerChannel;
             for (int i = 0; i < count; i++) {
                 this.connections[i] = new MultiplexedConnection(key);
             }
+        }
+
+        ConnectionRole role() {
+            return key.role();
         }
 
         int totalLoad() {

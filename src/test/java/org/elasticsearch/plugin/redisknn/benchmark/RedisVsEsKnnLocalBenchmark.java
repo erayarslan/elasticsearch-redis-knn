@@ -9,6 +9,7 @@
 
 package org.elasticsearch.plugin.redisknn.benchmark;
 
+import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.logging.LogConfigurator;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.transport.TransportAddress;
@@ -281,7 +282,7 @@ public final class RedisVsEsKnnLocalBenchmark {
                 throw new IllegalArgumentException("--shards must be >= 1, got [" + shards + "]");
             }
             if (hnswM < 2) {
-                throw new IllegalArgumentException("--hnsw-m must be >= 2, got [" + hnswM + "]");
+                throw new IllegalArgumentException("--m must be >= 2, got [" + hnswM + "]");
             }
             if (efConstruction < 1) {
                 throw new IllegalArgumentException("--ef-construction must be >= 1, got [" + efConstruction + "]");
@@ -451,22 +452,23 @@ public final class RedisVsEsKnnLocalBenchmark {
             enforceCorrectnessGate(cfg, recall);
 
             // 6. Pre-build identical HTTP JSON payloads for all 5 benchmark scenarios
+            int lowK = Math.min(10, cfg.docs());
             int highK = Math.min(100, cfg.docs());
             int highEf = Math.max(cfg.efSearch(), highK);
             Map<String, String[]> esPayloads = new LinkedHashMap<>();
             Map<String, String[]> redisPayloads = new LinkedHashMap<>();
 
-            String s1 = String.format(Locale.ROOT, "1. Pure KNN (k=10, ef=%d)", cfg.efSearch());
-            esPayloads.put(s1, buildEsKnnPayloads(data, 10, cfg.efSearch(), null));
-            redisPayloads.put(s1, buildRedisKnnPayloads(data, 10, null, null));
+            String s1 = String.format(Locale.ROOT, "1. Pure KNN (k=%d, ef=%d)", lowK, cfg.efSearch());
+            esPayloads.put(s1, buildEsKnnPayloads(data, lowK, cfg.efSearch(), null));
+            redisPayloads.put(s1, buildRedisKnnPayloads(data, lowK, null, null));
 
             String s2 = String.format(Locale.ROOT, "2. High-K KNN (k=%d, ef=%d)", highK, highEf);
             esPayloads.put(s2, buildEsKnnPayloads(data, highK, highEf, null));
             redisPayloads.put(s2, buildRedisKnnPayloads(data, highK, null, null));
 
-            String s3 = String.format(Locale.ROOT, "3. Filtered KNN (10%% cat_0, k=10, ef=%d)", cfg.efSearch());
-            esPayloads.put(s3, buildEsKnnPayloads(data, 10, cfg.efSearch(), "cat_0"));
-            redisPayloads.put(s3, buildRedisKnnPayloads(data, 10, "cat_0", "@category:{cat_0}"));
+            String s3 = String.format(Locale.ROOT, "3. Filtered KNN (10%% cat_0, k=%d, ef=%d)", lowK, cfg.efSearch());
+            esPayloads.put(s3, buildEsKnnPayloads(data, lowK, cfg.efSearch(), "cat_0"));
+            redisPayloads.put(s3, buildRedisKnnPayloads(data, lowK, "cat_0", "@category:{cat_0}"));
 
             String s4 = String.format(Locale.ROOT, "4. Hybrid 2-Hop (BM25+KNN, k=%d)", highK);
             esPayloads.put(s4, buildEsHybridPayloads(data, highK, highEf, false));
@@ -1850,8 +1852,12 @@ public final class RedisVsEsKnnLocalBenchmark {
             }
             b.endArray();
             b.endObject();
-            Files.writeString(cfg.outputJson(), b.toString() + "\n", StandardCharsets.UTF_8);
+            Files.writeString(cfg.outputJson(), BytesReference.bytes(b).utf8ToString() + "\n", StandardCharsets.UTF_8);
         }
+    }
+
+    static void writeJsonReportForTest(Config cfg, IndexStats idx, RecallReport recall, List<LatencyStats> results) throws IOException {
+        writeJsonReport(cfg, idx, recall, results);
     }
 
     private static double round(double value, int decimals) {

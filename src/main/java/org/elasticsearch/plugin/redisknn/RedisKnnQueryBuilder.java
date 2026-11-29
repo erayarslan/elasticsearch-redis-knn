@@ -448,7 +448,7 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
                     inBrackets = false;
                 } else if (c == '[') {
                     throw new IllegalArgumentException("[" + NAME + "] parameter [redis_filter] must not contain nested unescaped '['");
-                } else if (c == '"' || c == '{' || c == '}' || c == '(' || c == ')') {
+                } else if (c == '"' || c == '{' || c == '}' || c == ')') {
                     throw new IllegalArgumentException(
                         "[" + NAME + "] parameter [redis_filter] contains disallowed unescaped character inside '[...]'"
                     );
@@ -741,7 +741,7 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
             if (scoreQuery.isEmpty()) {
                 return new MatchNoneQueryBuilder();
             }
-            return scoreQuery;
+            return scoreQuery.shallowCopy();
         }
 
         // Pass 1: deduplicate identical clauses within the same QueryRewriteContext and cap total
