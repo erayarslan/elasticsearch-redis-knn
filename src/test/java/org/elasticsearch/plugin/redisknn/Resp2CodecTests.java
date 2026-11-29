@@ -16,6 +16,7 @@ import org.elasticsearch.test.ESTestCase;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.List;
 
 import static org.hamcrest.Matchers.closeTo;
@@ -400,6 +401,35 @@ public class Resp2CodecTests extends ESTestCase {
         assertThat(DistanceMetric.COSINE.distanceToScore(-0.0001f), equalTo(1.0f));
         assertThat(DistanceMetric.DOT_PRODUCT.distanceToScore(-0.5f), equalTo(1.0f));
         assertThat(DistanceMetric.IP.distanceToScore(-Float.MAX_VALUE), equalTo(Float.MAX_VALUE));
+
+        // 8. Sentinel failover / reconfiguration replica flags excluded (case-insensitive)
+        byte[] failoverReplicasReply = MockRedisServer.encodeSentinelReplicasReply(
+            List.of(
+                new MockRedisServer.SentinelReplicaInfo(new RedisEndpoint("10.0.0.6", 6379), "slave", "ok"),
+                new MockRedisServer.SentinelReplicaInfo(new RedisEndpoint("10.0.0.11", 6379), "slave,FAILOVER_IN_PROGRESS", "ok"),
+                new MockRedisServer.SentinelReplicaInfo(new RedisEndpoint("10.0.0.12", 6379), "slave,promoted", "ok"),
+                new MockRedisServer.SentinelReplicaInfo(new RedisEndpoint("10.0.0.13", 6379), "slave,reconf_inprog", "ok")
+            )
+        );
+        dec.reset();
+        dec.append(failoverReplicasReply, 0, failoverReplicasReply.length);
+        assertThat(
+            Resp2Codec.parseSentinelReplicasResponse(dec.tryDecode(), "127.0.0.1"),
+            equalTo(List.of(new RedisEndpoint("10.0.0.6", 6379)))
+        );
+
+        // 9. Fragmented 1-byte trickled lines decode cleanly in O(N) with incremental scan cursor
+        dec.reset();
+        byte[] fragmented = "+PONG_TRICKLED_LINE\r\n:42\r\n".getBytes(StandardCharsets.UTF_8);
+        List<Object> trickledResults = new ArrayList<>();
+        for (byte b : fragmented) {
+            dec.append(new byte[] { b }, 0, 1);
+            Object r;
+            while ((r = dec.tryDecode()) != Resp2Codec.INCOMPLETE) {
+                trickledResults.add(r);
+            }
+        }
+        assertThat(trickledResults, equalTo(List.of("PONG_TRICKLED_LINE", 42L)));
     }
 
     private static String str(byte[] b) {

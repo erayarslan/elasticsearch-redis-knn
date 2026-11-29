@@ -46,7 +46,9 @@ public class RedisKnnPlugin extends Plugin implements SearchPlugin, ReloadablePl
     @Override
     public List<ExecutorBuilder<?>> getExecutorBuilders(Settings settings) {
         int maxConnections = RedisKnnSettings.REDIS_MAX_CONNECTIONS.get(settings);
-        return List.of(new ScalingExecutorBuilder(EXECUTOR_NAME, 0, Math.max(2, maxConnections), TimeValue.timeValueSeconds(30), false));
+        // Reserve 1 thread for the NIO selector loop plus >= 3 threads for callbacks and bounded DNS resolution.
+        int maxThreads = Math.max(4, Math.min(1025, maxConnections + 1));
+        return List.of(new ScalingExecutorBuilder(EXECUTOR_NAME, 0, maxThreads, TimeValue.timeValueSeconds(30), false));
     }
 
     @Override

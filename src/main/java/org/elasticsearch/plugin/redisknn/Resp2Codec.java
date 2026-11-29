@@ -24,6 +24,7 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 /**
@@ -221,8 +222,15 @@ public final class Resp2Codec {
     private static boolean isUnhealthySentinelReplica(String flags, String masterLinkStatus, String roleReported) {
         if (flags != null) {
             for (String flag : flags.split(",")) {
-                String trimmed = flag.trim();
-                if ("s_down".equals(trimmed) || "o_down".equals(trimmed) || "disconnected".equals(trimmed)) {
+                String trimmed = flag.trim().toLowerCase(Locale.ROOT);
+                if ("s_down".equals(trimmed)
+                    || "o_down".equals(trimmed)
+                    || "disconnected".equals(trimmed)
+                    || "failover_in_progress".equals(trimmed)
+                    || "promoted".equals(trimmed)
+                    || "reconf_sent".equals(trimmed)
+                    || "reconf_inprog".equals(trimmed)
+                    || "master".equals(trimmed)) {
                     return true;
                 }
             }
@@ -378,6 +386,15 @@ public final class Resp2Codec {
      * are skipped and logged.
      */
     public static RedisHitList parseFtSearchResponse(Object resp, String idField, DistanceMetric metric) throws RedisProtocolException {
+        return parseFtSearchResponse(resp, idField, metric, Integer.MAX_VALUE);
+    }
+
+    /**
+     * Parses a decoded RESP2 reply from {@code FT.SEARCH} into a {@link RedisHitList}, capping
+     * retained hits to {@code maxHits} to guard against oversized replies.
+     */
+    public static RedisHitList parseFtSearchResponse(Object resp, String idField, DistanceMetric metric, int maxHits)
+        throws RedisProtocolException {
         if (resp instanceof RespError error) {
             throw new RedisProtocolException("Redis returned error: " + error.message());
         }
@@ -390,7 +407,7 @@ public final class Resp2Codec {
         if (!(array.get(0) instanceof Long)) {
             throw new RedisProtocolException("Expected integer total hit count as first element of FT.SEARCH reply");
         }
-        if (array.size() == 1) {
+        if (array.size() == 1 || maxHits <= 0) {
             return RedisHitList.EMPTY;
         }
         if (((array.size() - 1) & 1) != 0) {
@@ -398,14 +415,14 @@ public final class Resp2Codec {
                 "Truncated FT.SEARCH reply: expected odd array length [total, key1, fields1, ...], got [" + array.size() + "]"
             );
         }
-        int expectedHits = (array.size() - 1) / 2;
+        int expectedHits = Math.min((array.size() - 1) / 2, maxHits);
         long[] ids = new long[expectedHits];
         float[] scores = new float[expectedHits];
         int count = 0;
         int skippedCount = 0;
         String firstSkipReason = null;
 
-        for (int i = 1; i + 1 < array.size(); i += 2) {
+        for (int i = 1; i + 1 < array.size() && count < maxHits; i += 2) {
             Object fieldsObj = array.get(i + 1);
             if (!(fieldsObj instanceof List<?> fields)) {
                 skippedCount++;
@@ -533,6 +550,7 @@ public final class Resp2Codec {
         private byte[] buf;
         private int readPos;
         private int writePos;
+        private int lineScanPos;
 
         private final ArrayDeque<ArrayFrame> stack = new ArrayDeque<>();
         private int pendingBulkLen = -1;
@@ -579,6 +597,7 @@ public final class Resp2Codec {
         public void reset() {
             readPos = 0;
             writePos = 0;
+            lineScanPos = 0;
             stack.clear();
             pendingBulkLen = -1;
             currentFrameBytes = 0L;
@@ -616,14 +635,17 @@ public final class Resp2Codec {
                     }
                     byte prefix = buf[readPos];
                     int lineStart = readPos + 1;
-                    int crlfIdx = findCrlf(lineStart);
+                    int searchFrom = Math.max(lineStart, lineScanPos);
+                    int crlfIdx = findCrlf(searchFrom);
                     if (crlfIdx < 0) {
                         if (writePos - readPos > MAX_LINE_BYTES) {
                             throw new RedisProtocolException("RESP2 line exceeded maximum length [" + MAX_LINE_BYTES + "]");
                         }
+                        lineScanPos = Math.max(lineStart, writePos - 1);
                         compactIfHalfConsumed();
                         return INCOMPLETE;
                     }
+                    lineScanPos = 0;
                     int headerBytes = (crlfIdx + 2) - readPos;
                     if (headerBytes > MAX_LINE_BYTES) {
                         throw new RedisProtocolException("RESP2 line exceeded maximum length [" + MAX_LINE_BYTES + "]");
@@ -681,6 +703,7 @@ public final class Resp2Codec {
                                     if (stack.size() + 1 > MAX_NESTING_DEPTH) {
                                         throw new RedisProtocolException("RESP2 nesting depth exceeded limit [" + MAX_NESTING_DEPTH + "]");
                                     }
+                                    accountElement();
                                     stack.push(new ArrayFrame(count));
                                     continue;
                                 }
@@ -726,6 +749,7 @@ public final class Resp2Codec {
         private void finishTopLevelFrame() {
             currentFrameBytes = 0L;
             currentFrameElements = 0;
+            lineScanPos = 0;
             if (readPos == writePos) {
                 readPos = 0;
                 writePos = 0;
@@ -741,6 +765,7 @@ public final class Resp2Codec {
             if (readPos == writePos) {
                 readPos = 0;
                 writePos = 0;
+                lineScanPos = 0;
             }
         }
 
@@ -748,6 +773,7 @@ public final class Resp2Codec {
             if (readPos == writePos) {
                 readPos = 0;
                 writePos = 0;
+                lineScanPos = 0;
             } else if (readPos > buf.length / 2) {
                 compact();
             }
@@ -799,6 +825,7 @@ public final class Resp2Codec {
             if (remaining > 0) {
                 System.arraycopy(buf, readPos, buf, 0, remaining);
             }
+            lineScanPos = Math.max(0, lineScanPos - readPos);
             readPos = 0;
             writePos = remaining;
         }

@@ -12,10 +12,12 @@ package org.elasticsearch.plugin.redisknn;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.common.settings.SecureString;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.test.ESTestCase;
 
 import java.io.IOException;
+import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
@@ -1003,6 +1005,389 @@ public class RedisClusterScatterGatherTests extends ESTestCase {
             RedisKnnSettings.CLUSTER_SEARCH_MODE.get(Settings.builder().put("redis_knn.cluster.search_mode", "coordinator").build()),
             equalTo(RedisClusterSearchMode.COORDINATOR)
         );
+    }
+
+    public void testSingleflightDiscoveryPreservesPerUserThreadContextIsolation() throws Exception {
+        ExecutorService executor = Executors.newFixedThreadPool(4);
+        ThreadContext threadContext = new ThreadContext(Settings.EMPTY);
+        AtomicReference<RedisEndpoint> masterEp = new AtomicReference<>();
+        CountDownLatch discoveryStarted = new CountDownLatch(1);
+        CountDownLatch releaseDiscovery = new CountDownLatch(1);
+
+        try (MockRedisServer master = new MockRedisServer(args -> {
+            String cmd = new String(args.get(0), StandardCharsets.US_ASCII);
+            if ("CLUSTER".equals(cmd)) {
+                discoveryStarted.countDown();
+                try {
+                    releaseDiscovery.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                return MockRedisServer.encodeClusterSlotsReply(List.of(masterEp.get()), false);
+            }
+            return MockRedisServer.encodeFtSearchReply("ext_id", new long[] { 42L }, new float[] { 0.1f });
+        })) {
+            masterEp.set(new RedisEndpoint("127.0.0.1", master.port()));
+            try (
+                AsyncRedisKnnClient client = new AsyncRedisKnnClient(
+                    executor,
+                    threadContext,
+                    "127.0.0.1",
+                    master.port(),
+                    List.of(),
+                    null,
+                    null,
+                    TimeValue.timeValueSeconds(3),
+                    4,
+                    2,
+                    128,
+                    true,
+                    TimeValue.timeValueSeconds(60),
+                    false,
+                    RedisReadFrom.MASTER,
+                    RedisClusterSearchMode.COORDINATOR,
+                    false,
+                    "",
+                    List.of(),
+                    List.of(),
+                    null,
+                    null
+                )
+            ) {
+                CountDownLatch done = new CountDownLatch(2);
+                AtomicReference<String> aliceObservedUser = new AtomicReference<>();
+                AtomicReference<String> bobObservedUser = new AtomicReference<>();
+                AtomicReference<Throwable> err = new AtomicReference<>();
+
+                // User A triggers cold CLUSTER SLOTS discovery
+                try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
+                    threadContext.putHeader("x-user", "alice");
+                    client.searchKnn("idx", "emb", new float[] { 0.1f }, "ext_id", 5, "*", DistanceMetric.COSINE, new ActionListener<>() {
+                        @Override
+                        public void onResponse(RedisHitList hits) {
+                            aliceObservedUser.set(threadContext.getHeader("x-user"));
+                            threadContext.addResponseHeader("X-Test-Owner", "alice");
+                            done.countDown();
+                        }
+
+                        @Override
+                        public void onFailure(Exception e) {
+                            err.compareAndSet(null, e);
+                            done.countDown();
+                        }
+                    });
+                }
+
+                assertTrue("discovery must start", discoveryStarted.await(5, TimeUnit.SECONDS));
+
+                // User B coalesces onto the in-flight singleflight discoveryWaiters list
+                try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
+                    threadContext.putHeader("x-user", "bob");
+                    client.searchKnn("idx", "emb", new float[] { 0.1f }, "ext_id", 5, "*", DistanceMetric.COSINE, new ActionListener<>() {
+                        @Override
+                        public void onResponse(RedisHitList hits) {
+                            bobObservedUser.set(threadContext.getHeader("x-user"));
+                            if (threadContext.getResponseHeaders().containsKey("X-Test-Owner")) {
+                                err.compareAndSet(null, new AssertionError("Leaked Alice's response header into Bob!"));
+                            }
+                            done.countDown();
+                        }
+
+                        @Override
+                        public void onFailure(Exception e) {
+                            err.compareAndSet(null, e);
+                            done.countDown();
+                        }
+                    });
+                }
+
+                releaseDiscovery.countDown();
+                assertTrue("both concurrent callers must complete", done.await(5, TimeUnit.SECONDS));
+                if (err.get() != null) {
+                    throw new AssertionError("ThreadContext isolation failed", err.get());
+                }
+                assertThat(aliceObservedUser.get(), equalTo("alice"));
+                assertThat(bobObservedUser.get(), equalTo("bob"));
+            }
+        } finally {
+            releaseDiscovery.countDown();
+            terminate(executor);
+        }
+    }
+
+    public void testClusterCoordinatorModeFailsOverOnHungNode() throws Exception {
+        ExecutorService executor = Executors.newFixedThreadPool(4);
+        List<MockRedisServer> masters = new ArrayList<>(2);
+        List<RedisEndpoint> endpoints = new ArrayList<>(2);
+        AtomicInteger hungSearches = new AtomicInteger();
+        AtomicInteger healthySearches = new AtomicInteger();
+
+        try {
+            // Master 0 responds to CLUSTER SLOTS but hangs forever on FT.SEARCH (simulating blackholed/hung coordinator)
+            MockRedisServer hungMaster = new MockRedisServer(args -> {
+                String cmd = new String(args.get(0), StandardCharsets.US_ASCII);
+                if ("CLUSTER".equals(cmd)) {
+                    return MockRedisServer.encodeClusterSlotsReply(endpoints, true);
+                }
+                hungSearches.incrementAndGet();
+                try {
+                    Thread.sleep(5_000L);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                return MockRedisServer.encodeFtSearchReply("ext_id", new long[] { 999L }, new float[] { 0.9f });
+            });
+            MockRedisServer healthyMaster = new MockRedisServer(args -> {
+                String cmd = new String(args.get(0), StandardCharsets.US_ASCII);
+                if ("CLUSTER".equals(cmd)) {
+                    return MockRedisServer.encodeClusterSlotsReply(endpoints, true);
+                }
+                healthySearches.incrementAndGet();
+                return MockRedisServer.encodeFtSearchReply("ext_id", new long[] { 777L }, new float[] { 0.05f });
+            });
+            masters.add(hungMaster);
+            masters.add(healthyMaster);
+            endpoints.add(new RedisEndpoint("127.0.0.1", hungMaster.port()));
+            endpoints.add(new RedisEndpoint("127.0.0.1", healthyMaster.port()));
+
+            try (
+                AsyncRedisKnnClient client = new AsyncRedisKnnClient(
+                    executor,
+                    null,
+                    "127.0.0.1",
+                    endpoints.get(0).port(),
+                    List.of(),
+                    null,
+                    null,
+                    TimeValue.timeValueMillis(250),
+                    4,
+                    2,
+                    128,
+                    true,
+                    TimeValue.timeValueSeconds(60),
+                    false,
+                    RedisReadFrom.MASTER,
+                    RedisClusterSearchMode.COORDINATOR,
+                    false,
+                    "",
+                    List.of(),
+                    List.of(),
+                    null,
+                    null
+                )
+            ) {
+                RedisHitList hits = searchSync(client, 5);
+                assertThat(hits.size(), equalTo(1));
+                assertThat("must fail over from hung master 0 to healthy master 1", hits.ids()[0], equalTo(777L));
+                assertThat(hungSearches.get(), equalTo(1));
+                assertThat(healthySearches.get(), equalTo(1));
+            }
+        } finally {
+            closeAll(masters);
+            terminate(executor);
+        }
+    }
+
+    public void testClusterCoordinatorModeEvenShardsReadFromAnyHitsAllReplicasNoAliasing() throws Exception {
+        final int numShards = 2; // Even shard count previously caused lockstep modulo aliasing with 1 replica/shard
+        List<MockRedisServer> masters = new ArrayList<>(numShards);
+        List<MockRedisServer> replicas = new ArrayList<>(numShards);
+        List<ClusterShard> shards = new ArrayList<>(numShards);
+        AtomicInteger[] masterCalls = new AtomicInteger[] { new AtomicInteger(), new AtomicInteger() };
+        AtomicInteger[] replicaCalls = new AtomicInteger[] { new AtomicInteger(), new AtomicInteger() };
+        ExecutorService executor = Executors.newFixedThreadPool(4);
+
+        try {
+            for (int s = 0; s < numShards; s++) {
+                final int idx = s;
+                MockRedisServer master = new MockRedisServer(args -> {
+                    String cmd = new String(args.get(0), StandardCharsets.US_ASCII);
+                    if ("CLUSTER".equals(cmd)) {
+                        return MockRedisServer.encodeClusterShardsReply(shards);
+                    }
+                    masterCalls[idx].incrementAndGet();
+                    return MockRedisServer.encodeFtSearchReply("ext_id", new long[] { 100L + idx }, new float[] { 0.1f });
+                });
+                MockRedisServer replica = new MockRedisServer((ctx, args) -> {
+                    String cmd = new String(args.get(0), StandardCharsets.US_ASCII);
+                    if ("READONLY".equals(cmd)) {
+                        ctx.readOnly = true;
+                        return MockRedisServer.simpleOk();
+                    }
+                    if (ctx.readOnly == false) {
+                        return MockRedisServer.errorReply("MOVED 0 127.0.0.1:6379");
+                    }
+                    replicaCalls[idx].incrementAndGet();
+                    return MockRedisServer.encodeFtSearchReply("ext_id", new long[] { 200L + idx }, new float[] { 0.1f });
+                });
+                masters.add(master);
+                replicas.add(replica);
+                shards.add(
+                    new ClusterShard(new RedisEndpoint("127.0.0.1", master.port()), List.of(new RedisEndpoint("127.0.0.1", replica.port())))
+                );
+            }
+
+            try (
+                AsyncRedisKnnClient client = new AsyncRedisKnnClient(
+                    executor,
+                    null,
+                    "127.0.0.1",
+                    shards.get(0).master().port(),
+                    List.of(),
+                    null,
+                    null,
+                    TimeValue.timeValueSeconds(3),
+                    4,
+                    2,
+                    128,
+                    true,
+                    TimeValue.timeValueSeconds(60),
+                    false,
+                    RedisReadFrom.ANY,
+                    RedisClusterSearchMode.COORDINATOR,
+                    false,
+                    "",
+                    List.of(),
+                    List.of(),
+                    null,
+                    null
+                )
+            ) {
+                for (int q = 0; q < 8; q++) {
+                    RedisHitList hits = searchSync(client, 5);
+                    assertThat(hits.size(), equalTo(1));
+                }
+                for (int s = 0; s < numShards; s++) {
+                    assertThat("master " + s + " must coordinate 2 of 8 queries", masterCalls[s].get(), equalTo(2));
+                    assertThat("replica " + s + " must coordinate 2 of 8 queries", replicaCalls[s].get(), equalTo(2));
+                }
+            }
+        } finally {
+            closeAll(replicas);
+            closeAll(masters);
+            terminate(executor);
+        }
+    }
+
+    public void testConnectionHandshakeTimeoutNotWedgedUnderContinuousTraffic() throws Exception {
+        ExecutorService executor = Executors.newFixedThreadPool(4);
+        AtomicBoolean stallAuth = new AtomicBoolean(true);
+
+        try (
+            MockRedisServer server = new MockRedisServer((ctx, args) -> {
+                String cmd = new String(args.get(0), StandardCharsets.US_ASCII);
+                if ("AUTH".equals(cmd)) {
+                    if (stallAuth.get()) {
+                        try {
+                            Thread.sleep(5_000L);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                    ctx.authenticated = true;
+                    return MockRedisServer.simpleOk();
+                }
+                return MockRedisServer.encodeFtSearchReply("ext_id", new long[] { 555L }, new float[] { 0.1f });
+            });
+            SecureString pass = new SecureString("secret".toCharArray());
+            AsyncRedisKnnClient client = new AsyncRedisKnnClient(
+                executor,
+                null,
+                "127.0.0.1",
+                server.port(),
+                List.of(),
+                null,
+                pass,
+                TimeValue.timeValueMillis(80),
+                2,
+                1,
+                128,
+                false,
+                TimeValue.timeValueSeconds(30),
+                false,
+                RedisReadFrom.MASTER,
+                RedisClusterSearchMode.SCATTER,
+                false,
+                "",
+                List.of(),
+                List.of(),
+                null,
+                null
+            )
+        ) {
+            // Submit overlapping traffic while AUTH handshake is hung so pendingWrite never becomes empty.
+            CountDownLatch firstDone = new CountDownLatch(1);
+            CountDownLatch secondDone = new CountDownLatch(1);
+            AtomicReference<Exception> firstErr = new AtomicReference<>();
+            client.searchKnn("idx", "emb", new float[] { 0.1f }, "ext_id", 5, "*", DistanceMetric.COSINE, new ActionListener<>() {
+                @Override
+                public void onResponse(RedisHitList hits) {
+                    firstDone.countDown();
+                }
+
+                @Override
+                public void onFailure(Exception e) {
+                    firstErr.set(e);
+                    firstDone.countDown();
+                }
+            });
+            Thread.sleep(25L);
+            client.searchKnn("idx", "emb", new float[] { 0.1f }, "ext_id", 5, "*", DistanceMetric.COSINE, new ActionListener<>() {
+                @Override
+                public void onResponse(RedisHitList hits) {
+                    secondDone.countDown();
+                }
+
+                @Override
+                public void onFailure(Exception e) {
+                    secondDone.countDown();
+                }
+            });
+
+            assertTrue(firstDone.await(2, TimeUnit.SECONDS));
+            assertTrue(secondDone.await(2, TimeUnit.SECONDS));
+            assertNotNull("hung AUTH handshake must fail with timeout", firstErr.get());
+
+            // Now un-stall AUTH and verify the channel reset cleanly and immediately succeeds on a new connection
+            stallAuth.set(false);
+            client.updateTimeout(TimeValue.timeValueSeconds(2));
+            RedisHitList recovered = searchSync(client, 5);
+            assertThat(recovered.size(), equalTo(1));
+            assertThat(recovered.ids()[0], equalTo(555L));
+        } finally {
+            terminate(executor);
+        }
+    }
+
+    public void testParseIpLiteralStrictAndTopologyErrorClassification() {
+        assertNotNull(RedisEventLoop.parseIpLiteral("127.0.0.1"));
+        assertNotNull(RedisEventLoop.parseIpLiteral("::1"));
+        assertNotNull(RedisEventLoop.parseIpLiteral("2001:db8::1"));
+        assertNotNull(RedisEventLoop.parseIpLiteral("::ffff:127.0.0.1"));
+        assertThat(RedisEventLoop.parseIpLiteral("127.0.0.1"), equalTo(InetAddress.getLoopbackAddress()));
+
+        // Malformed IPv6/IPv4 strings and hostnames must return null so selector thread never calls blocking DNS
+        assertNull(RedisEventLoop.parseIpLiteral(":::"));
+        assertNull(RedisEventLoop.parseIpLiteral("dead:beef"));
+        assertNull(RedisEventLoop.parseIpLiteral("1:2:3:4:5:6:7:8:9"));
+        assertNull(RedisEventLoop.parseIpLiteral("10.0.0.999"));
+        assertNull(RedisEventLoop.parseIpLiteral("010.0.0.1"));
+        assertNull(RedisEventLoop.parseIpLiteral("fe80::1%eth0"));
+        assertNull(RedisEventLoop.parseIpLiteral("redis-1.internal"));
+
+        // Prefix-based topology error classification
+        assertTrue(AsyncRedisKnnClient.isTopologyTriggeringError(new Resp2Codec.RedisProtocolException("Redis returned error: MASTERDOWN Link down")));
+        assertTrue(AsyncRedisKnnClient.isTopologyTriggeringError(new Resp2Codec.RedisProtocolException("Redis returned error: MOVED 123 10.0.0.2:6379")));
+        assertFalse(
+            "Substring in index name must not trigger spurious topology refresh",
+            AsyncRedisKnnClient.isTopologyTriggeringError(
+                new Resp2Codec.RedisProtocolException("Redis returned error: ERR Unknown index name my_loading_idx")
+            )
+        );
+        assertFalse(AsyncRedisKnnClient.isTopologyTriggeringError(new RedisEventLoop.ClientClosedException("closed")));
+        assertFalse(AsyncRedisKnnClient.isCoordinatorFailoverError(new RedisEventLoop.ClientClosedException("closed")));
+        assertFalse(AsyncRedisKnnClient.isTopologyTriggeringError(new RedisEventLoop.PipelineSaturatedException("saturated")));
+        assertTrue(AsyncRedisKnnClient.isCoordinatorFailoverError(new RedisEventLoop.PipelineSaturatedException("saturated")));
     }
 
     private static RedisHitList searchSync(AsyncRedisKnnClient client, int k) throws Exception {

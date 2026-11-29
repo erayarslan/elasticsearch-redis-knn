@@ -98,16 +98,6 @@ public class RedisKnnService extends AbstractLifecycleComponent {
         clusterSettings.addSettingsUpdateConsumer(RedisKnnSettings.REDIS_TIMEOUT, client::updateTimeout);
         clusterSettings.addSettingsUpdateConsumer(RedisKnnSettings.FALLBACK_ON_ERROR, fallbackOnError::set);
         clusterSettings.addSettingsUpdateConsumer(
-            RedisKnnSettings.CLUSTER_ENABLED,
-            RedisKnnSettings.SENTINEL_ENABLED,
-            client::updateTopologyMode,
-            (cluster, sentinel) -> {
-                if (cluster && sentinel) {
-                    throw new IllegalArgumentException("redis_knn.cluster.enabled and redis_knn.sentinel.enabled cannot both be true");
-                }
-            }
-        );
-        clusterSettings.addSettingsUpdateConsumer(
             RedisKnnSettings.CLUSTER_TOPOLOGY_REFRESH_INTERVAL,
             client::updateTopologyRefreshInterval
         );
@@ -117,6 +107,18 @@ public class RedisKnnService extends AbstractLifecycleComponent {
         clusterSettings.addSettingsUpdateConsumer(RedisKnnSettings.SENTINEL_MASTER, client::updateSentinelMaster);
         clusterSettings.addSettingsUpdateConsumer(RedisKnnSettings.SENTINEL_MASTERS, client::updateSentinelMasters);
         clusterSettings.addSettingsUpdateConsumer(RedisKnnSettings.SENTINEL_NODES, client::updateSentinelNodes);
+        // Register topology mode activation LAST so a single PUT /_cluster/settings enabling Cluster or
+        // Sentinel alongside its nodes/master/search_mode applies the configuration before switching modes.
+        clusterSettings.addSettingsUpdateConsumer(
+            RedisKnnSettings.CLUSTER_ENABLED,
+            RedisKnnSettings.SENTINEL_ENABLED,
+            client::updateTopologyMode,
+            (cluster, sentinel) -> {
+                if (cluster && sentinel) {
+                    throw new IllegalArgumentException("redis_knn.cluster.enabled and redis_knn.sentinel.enabled cannot both be true");
+                }
+            }
+        );
     }
 
     /**
