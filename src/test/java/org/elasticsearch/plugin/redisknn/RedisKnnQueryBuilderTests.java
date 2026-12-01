@@ -828,4 +828,250 @@ public class RedisKnnQueryBuilderTests extends ESTestCase {
         RedisKnnQueryBuilder.validateRedisFilter("@title:'it\\'s ok'");
         RedisKnnQueryBuilder.validateRedisFilter("@title:$vector_tag");
     }
+
+    public void testExecutionModeAndShardIdTemplateRoundTripValidationAndRewrite() throws Exception {
+        // 1. Enum parsing
+        assertThat(RedisExecutionMode.fromString("coordinator"), equalTo(RedisExecutionMode.COORDINATOR));
+        assertThat(RedisExecutionMode.fromString("SHARD"), equalTo(RedisExecutionMode.SHARD));
+        expectThrows(IllegalArgumentException.class, () -> RedisExecutionMode.fromString(""));
+        expectThrows(IllegalArgumentException.class, () -> RedisExecutionMode.fromString("invalid"));
+
+        // 2. XContent + Stream round-trip with execution_mode=shard and {shard_id} index template
+        String json = """
+            {
+              "index": "redis_vec_shard_{shard_id}",
+              "vector_field": "emb",
+              "vector": [0.1, 0.2, 0.3],
+              "id_field": "ext_id",
+              "k": 25,
+              "execution_mode": "shard",
+              "key_id_prefix": "doc:"
+            }
+            """;
+        RedisKnnQueryBuilder parsed;
+        try (XContentParser parser = createParser(XContentType.JSON.xContent(), json)) {
+            assertThat(parser.nextToken(), equalTo(XContentParser.Token.START_OBJECT));
+            parsed = RedisKnnQueryBuilder.fromXContent(parser);
+        }
+        assertThat(parsed.executionMode(), equalTo(RedisExecutionMode.SHARD));
+        assertThat(parsed.index(), equalTo("redis_vec_shard_{shard_id}"));
+        assertThat(RedisKnnQueryBuilder.resolveIndexForShard(parsed.index(), 2), equalTo("redis_vec_shard_2"));
+
+        BytesStreamOutput out = new BytesStreamOutput();
+        parsed.writeTo(out);
+        RedisKnnQueryBuilder fromStream = new RedisKnnQueryBuilder(out.bytes().streamInput());
+        assertThat(fromStream, equalTo(parsed));
+        assertThat(fromStream.hashCode(), equalTo(parsed.hashCode()));
+        assertThat(fromStream.executionMode(), equalTo(RedisExecutionMode.SHARD));
+
+        XContentBuilder xBuilder = XContentFactory.jsonBuilder();
+        parsed.toXContent(xBuilder, ToXContent.EMPTY_PARAMS);
+        try (XContentParser parser = createParser(XContentType.JSON.xContent(), BytesReference.bytes(xBuilder))) {
+            parser.nextToken();
+            parser.nextToken();
+            parser.nextToken();
+            RedisKnnQueryBuilder fromJson = RedisKnnQueryBuilder.fromXContent(parser);
+            assertThat(fromJson, equalTo(parsed));
+        }
+
+        // 3. Invalid template syntax or {shard_id} combined with explicit execution_mode=coordinator rejected
+        expectThrows(
+            IllegalArgumentException.class,
+            () -> new RedisKnnQueryBuilder("vec_{other}", "emb", new float[] { 1.0f }, "ext_id")
+        );
+        expectThrows(
+            IllegalArgumentException.class,
+            () -> new RedisKnnQueryBuilder("vec_{shard_id", "emb", new float[] { 1.0f }, "ext_id")
+        );
+        expectThrows(
+            IllegalArgumentException.class,
+            () -> new RedisKnnQueryBuilder("vec_}", "emb", new float[] { 1.0f }, "ext_id")
+        );
+        expectThrows(
+            IllegalArgumentException.class,
+            () -> new RedisKnnQueryBuilder(
+                "vec_{shard_id}",
+                "emb",
+                new float[] { 1.0f },
+                "ext_id",
+                10,
+                null,
+                "*",
+                DistanceMetric.COSINE,
+                null,
+                null,
+                null,
+                null,
+                RedisExecutionMode.COORDINATOR,
+                null
+            )
+        );
+
+        // 4. Coordinator doRewrite: stamps explicit SHARD mode when cluster setting is SHARD (no async action!),
+        //    and rejects {shard_id} when cluster setting is COORDINATOR.
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try (
+            AsyncRedisKnnClient client = new AsyncRedisKnnClient(
+                executor,
+                "127.0.0.1",
+                1,
+                null,
+                null,
+                TimeValue.timeValueSeconds(1),
+                2
+            );
+            RedisKnnService service = new RedisKnnService(client, () -> null)
+        ) {
+            RedisKnnQueryBuilder templateInherited = new RedisKnnQueryBuilder(
+                "vec_{shard_id}",
+                "emb",
+                new float[] { 1.0f, 0.0f },
+                "ext_id",
+                10,
+                null,
+                "*",
+                DistanceMetric.COSINE,
+                null,
+                null,
+                null,
+                null,
+                null,
+                () -> service
+            ).boost(1.75f).queryName("q_shard");
+
+            // Under default COORDINATOR mode -> rejected during coordinator rewrite
+            QueryRewriteContext coordCtx = new QueryRewriteContext(null, null, System::currentTimeMillis);
+            expectThrows(IllegalArgumentException.class, () -> templateInherited.doRewrite(coordCtx));
+
+            // Under SHARD mode -> skips async coordinator Redis call and stamps explicit SHARD mode
+            service.setExecutionMode(RedisExecutionMode.SHARD);
+            QueryRewriteContext shardCtx = new QueryRewriteContext(null, null, System::currentTimeMillis);
+            QueryBuilder round1 = templateInherited.doRewrite(shardCtx);
+            assertThat(round1, instanceOf(RedisKnnQueryBuilder.class));
+            RedisKnnQueryBuilder stamped = (RedisKnnQueryBuilder) round1;
+            assertThat(stamped.executionMode(), equalTo(RedisExecutionMode.SHARD));
+            assertThat(stamped.boost(), equalTo(1.75f));
+            assertThat(stamped.queryName(), equalTo("q_shard"));
+            assertFalse("shard mode must not register coordinator async action", shardCtx.hasAsyncActions());
+            // Round 2 terminates immediately (returns same instance) and does not double-count clause limit
+            assertSame(stamped, stamped.doRewrite(shardCtx));
+
+            // Clause cap (MAX_CLAUSES_PER_REQUEST) is still enforced in shard mode
+            QueryRewriteContext capCtx = new QueryRewriteContext(null, null, System::currentTimeMillis);
+            for (int i = 0; i < RedisKnnQueryBuilder.MAX_CLAUSES_PER_REQUEST; i++) {
+                RedisKnnQueryBuilder q = new RedisKnnQueryBuilder(
+                    "vec_" + i,
+                    "emb",
+                    new float[] { 1.0f },
+                    "ext_id",
+                    10,
+                    null,
+                    "*",
+                    DistanceMetric.COSINE,
+                    null,
+                    null,
+                    null,
+                    null,
+                    RedisExecutionMode.SHARD,
+                    () -> service
+                );
+                q.doRewrite(capCtx);
+            }
+            RedisKnnQueryBuilder excess = new RedisKnnQueryBuilder(
+                "vec_excess",
+                "emb",
+                new float[] { 1.0f },
+                "ext_id",
+                10,
+                null,
+                "*",
+                DistanceMetric.COSINE,
+                null,
+                null,
+                null,
+                null,
+                RedisExecutionMode.SHARD,
+                () -> service
+            );
+            expectThrows(IllegalArgumentException.class, () -> excess.doRewrite(capCtx));
+
+            // 5. Dynamic execution_mode flip (COORDINATOR -> SHARD) mid-flight between Pass 1 and Pass 2
+            //    must still complete Pass 2 as RedisScoreQueryBuilder and latch consistent default mode per request.
+            try (
+                MockRedisServer server = new MockRedisServer(
+                    args -> MockRedisServer.encodeFtSearchReply("ext_id", new long[] { 42L }, new float[] { 0.2f })
+                );
+                AsyncRedisKnnClient flipClient = new AsyncRedisKnnClient(
+                    executor,
+                    "127.0.0.1",
+                    server.port(),
+                    null,
+                    null,
+                    TimeValue.timeValueSeconds(2),
+                    2
+                );
+                RedisKnnService flipService = new RedisKnnService(flipClient, () -> null)
+            ) {
+                flipService.setExecutionMode(RedisExecutionMode.COORDINATOR);
+                RedisKnnQueryBuilder inherited1 = new RedisKnnQueryBuilder(
+                    "vec_idx",
+                    "emb",
+                    new float[] { 1.0f, 0.0f },
+                    "ext_id",
+                    10,
+                    null,
+                    "*",
+                    DistanceMetric.COSINE,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    () -> flipService
+                );
+                RedisKnnQueryBuilder inherited2 = new RedisKnnQueryBuilder(
+                    "vec_idx_2",
+                    "emb",
+                    new float[] { 0.0f, 1.0f },
+                    "ext_id",
+                    10,
+                    null,
+                    "*",
+                    DistanceMetric.COSINE,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    () -> flipService
+                );
+                QueryRewriteContext flipCtx = new QueryRewriteContext(null, null, System::currentTimeMillis);
+                QueryBuilder pass1 = inherited1.doRewrite(flipCtx);
+                assertTrue(flipCtx.hasAsyncActions());
+
+                // Flip cluster default to SHARD while Pass 1 async action is still pending!
+                flipService.setExecutionMode(RedisExecutionMode.SHARD);
+
+                // Second inherited clause on the SAME request must latch COORDINATOR (consistent request mode!)
+                QueryBuilder secondClausePass1 = inherited2.doRewrite(flipCtx);
+                assertThat(((RedisKnnQueryBuilder) secondClausePass1).executionMode(), equalTo(RedisExecutionMode.COORDINATOR));
+
+                CountDownLatch asyncDone = new CountDownLatch(1);
+                AtomicReference<Exception> asyncErr = new AtomicReference<>();
+                flipCtx.executeAsyncActions(ActionListener.wrap(v -> asyncDone.countDown(), e -> {
+                    asyncErr.set(e);
+                    asyncDone.countDown();
+                }));
+                assertTrue(asyncDone.await(5, TimeUnit.SECONDS));
+                assertNull(asyncErr.get());
+
+                // Pass 2 must complete into RedisScoreQueryBuilder (never discarded or re-dispatched as SHARD!)
+                QueryBuilder pass2 = pass1.rewrite(flipCtx);
+                assertThat(pass2, instanceOf(RedisScoreQueryBuilder.class));
+                assertArrayEquals(new long[] { 42L }, ((RedisScoreQueryBuilder) pass2).ids());
+            }
+        } finally {
+            terminate(executor);
+        }
+    }
 }

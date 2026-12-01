@@ -27,9 +27,15 @@ import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.threadpool.ThreadPool;
 
+import java.io.InterruptedIOException;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
 /**
@@ -53,6 +59,7 @@ public class RedisKnnService extends AbstractLifecycleComponent {
     @Nullable
     private final ThreadContext threadContext;
     private final AtomicBoolean fallbackOnError;
+    private final AtomicReference<RedisExecutionMode> executionMode;
     private final AtomicBoolean stopped = new AtomicBoolean(false);
 
     /**
@@ -67,6 +74,7 @@ public class RedisKnnService extends AbstractLifecycleComponent {
         Objects.requireNonNull(threadPool, "threadPool must not be null");
 
         this.fallbackOnError = new AtomicBoolean(RedisKnnSettings.FALLBACK_ON_ERROR.get(settings));
+        this.executionMode = new AtomicReference<>(RedisKnnSettings.EXECUTION_MODE.get(settings));
 
         try (
             SecureString username = RedisKnnSettings.REDIS_USERNAME.get(settings);
@@ -104,6 +112,7 @@ public class RedisKnnService extends AbstractLifecycleComponent {
         ClusterSettings clusterSettings = clusterService.getClusterSettings();
         clusterSettings.addSettingsUpdateConsumer(RedisKnnSettings.REDIS_TIMEOUT, client::updateTimeout);
         clusterSettings.addSettingsUpdateConsumer(RedisKnnSettings.FALLBACK_ON_ERROR, fallbackOnError::set);
+        clusterSettings.addSettingsUpdateConsumer(RedisKnnSettings.EXECUTION_MODE, executionMode::set);
         // Apply all endpoint and topology settings atomically in a single callback so multi-setting
         // PUT /_cluster/settings updates never expose torn host:port, mode, or Sentinel master states.
         clusterSettings.addSettingsUpdateConsumer(
@@ -156,6 +165,7 @@ public class RedisKnnService extends AbstractLifecycleComponent {
         this.clusterStateSupplier = Objects.requireNonNull(clusterStateSupplier, "clusterStateSupplier must not be null");
         this.threadContext = threadContext;
         this.fallbackOnError = new AtomicBoolean(true);
+        this.executionMode = new AtomicReference<>(RedisExecutionMode.COORDINATOR);
     }
 
     /**
@@ -201,6 +211,86 @@ public class RedisKnnService extends AbstractLifecycleComponent {
 
     public void setFallbackOnError(boolean fallbackOnError) {
         this.fallbackOnError.set(fallbackOnError);
+    }
+
+    public RedisExecutionMode executionMode() {
+        return executionMode.get();
+    }
+
+    public void setExecutionMode(RedisExecutionMode mode) {
+        this.executionMode.set(Objects.requireNonNull(mode, "executionMode must not be null"));
+    }
+
+    /**
+     * Executes a targeted single-shard Redis KNN search for Elasticsearch shard {@code shardId}
+     * (without cross-shard Redis scatter-gather) and returns sorted, deduplicated hits ready for
+     * {@link RedisSliceQuery}. Used when {@code execution_mode=shard}.
+     */
+    public ShardPartitioner.PartitionedHits searchShardBlocking(
+        int shardId,
+        String index,
+        String vectorField,
+        float[] vector,
+        String idField,
+        int k,
+        String redisFilter,
+        DistanceMetric metric,
+        @Nullable String keyIdPrefix,
+        @Nullable Integer efRuntime,
+        @Nullable RedisHybridPolicy hybridPolicy
+    ) throws Exception {
+        if (stopped.get()) {
+            throw new RedisEventLoop.ClientClosedException("RedisKnnService is stopped");
+        }
+        CompletableFuture<RedisHitList> future = new CompletableFuture<>();
+        client.searchKnnForShardLocal(
+            shardId,
+            index,
+            vectorField,
+            vector,
+            idField,
+            k,
+            redisFilter,
+            metric,
+            keyIdPrefix,
+            efRuntime,
+            hybridPolicy,
+            new ActionListener<>() {
+                @Override
+                public void onResponse(RedisHitList hits) {
+                    future.complete(hits);
+                }
+
+                @Override
+                public void onFailure(Exception e) {
+                    future.completeExceptionally(e);
+                }
+            }
+        );
+        // RedisEventLoop enforces client.timeoutNanos() precisely; the outer wait is a defensive upper bound.
+        long outerWaitNanos = Math.max(TimeUnit.SECONDS.toNanos(1), client.timeoutNanos() + TimeUnit.SECONDS.toNanos(2));
+        final RedisHitList hits;
+        try {
+            hits = future.get(outerWaitNanos, TimeUnit.NANOSECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new InterruptedIOException("Interrupted waiting for Redis KNN shard [" + shardId + "] search");
+        } catch (TimeoutException e) {
+            throw new TimeoutException("Timed out waiting for Redis KNN shard [" + shardId + "] search");
+        } catch (ExecutionException e) {
+            Throwable cause = e.getCause();
+            if (cause instanceof Exception ex) {
+                throw ex;
+            }
+            if (cause instanceof Error err) {
+                throw err;
+            }
+            throw new IllegalStateException("Unexpected Redis KNN shard search failure", cause);
+        }
+        if (hits == null || hits.isEmpty()) {
+            return ShardPartitioner.PartitionedHits.EMPTY;
+        }
+        return ShardPartitioner.sortAndDeduplicate(hits.ids(), hits.scores(), hits.size());
     }
 
     /**

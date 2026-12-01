@@ -438,28 +438,40 @@ public final class RedisScoreQueryBuilder extends AbstractQueryBuilder<RedisScor
         return new RedisScoreQueryBuilder(idField, indexUuid, shardOffsets, ids, scores).boost(boost).queryName(queryName);
     }
 
-    @Override
-    protected Query doToQuery(SearchExecutionContext context) {
-        if (ids.length == 0) {
-            return new MatchNoDocsQuery("empty redis_score query");
-        }
+    /**
+     * Validates that {@code idField} is mapped as an indexed, searchable {@code long} field on
+     * {@code context}, returning the resolved field name or {@code null} when unmapped.
+     */
+    @Nullable
+    static String resolveLongIdField(SearchExecutionContext context, String idField, String queryName) {
         MappedFieldType fieldType = context.getFieldType(idField);
         if (fieldType == null) {
-            return new MatchNoDocsQuery("unmapped id_field [" + idField + "]");
+            return null;
         }
         if (!(fieldType instanceof NumberFieldMapper.NumberFieldType nft)
             || NumberFieldMapper.NumberType.LONG.typeName().equals(nft.typeName()) == false) {
             throw new QueryShardException(
                 context,
-                "[" + NAME + "] field [" + idField + "] must be a mapped indexed [long] field (runtime or non-numeric fields are not supported), got ["
+                "[" + queryName + "] field [" + idField + "] must be a mapped indexed [long] field (runtime or non-numeric fields are not supported), got ["
                     + fieldType.typeName()
                     + "]"
             );
         }
         if (nft.isIndexed() == false || nft.isSearchable() == false) {
-            throw new QueryShardException(context, "[" + NAME + "] field [" + idField + "] must be indexed with points and searchable");
+            throw new QueryShardException(context, "[" + queryName + "] field [" + idField + "] must be indexed with points and searchable");
         }
-        String resolvedField = nft.name();
+        return nft.name();
+    }
+
+    @Override
+    protected Query doToQuery(SearchExecutionContext context) {
+        if (ids.length == 0) {
+            return new MatchNoDocsQuery("empty redis_score query");
+        }
+        String resolvedField = resolveLongIdField(context, idField, NAME);
+        if (resolvedField == null) {
+            return new MatchNoDocsQuery("unmapped id_field [" + idField + "]");
+        }
 
         if (shardOffsets != null) {
             IndexMetadata localMeta = context.getIndexSettings().getIndexMetadata();

@@ -58,6 +58,21 @@ public final class ShardPartitioner {
     private ShardPartitioner() {}
 
     /**
+     * Computes the exact Elasticsearch primary shard ID ({@code 0..numberOfShards-1}) for {@code docId}
+     * using Elasticsearch's Murmur3 {@link IndexRouting} formula. Useful for indexing pipelines aligning
+     * Redis shards/indices 1:1 with Elasticsearch shards for {@code execution_mode=shard}.
+     */
+    public static int computeShardId(IndexMetadata meta, String docId) {
+        if (meta == null) {
+            throw new IllegalArgumentException("IndexMetadata must not be null");
+        }
+        if (docId == null || docId.isEmpty()) {
+            throw new IllegalArgumentException("docId must not be null or empty");
+        }
+        return IndexRouting.fromIndexMetadata(meta).getShard(docId, null);
+    }
+
+    /**
      * Result of partitioning (or globally sorting) a {@link RedisHitList}.
      */
     public record PartitionedHits(@Nullable String indexUuid, @Nullable int[] shardOffsets, long[] ids, float[] scores) {

@@ -211,19 +211,29 @@ public final class Resp2Codec {
     public record SentinelMasterInfo(String name, RedisEndpoint endpoint) {}
 
     /**
+     * A named shard slot discovered via {@code SENTINEL MASTERS}, preserving deterministic slot
+     * indices even when individual shards are unhealthy ({@code endpoint == null}).
+     */
+    public record SentinelMasterSlot(String name, @Nullable RedisEndpoint endpoint) {}
+
+    /**
      * Parsed outcome of {@code SENTINEL MASTERS}, separating healthy shards from unhealthy/down shards
-     * and flagging whether any monitored master currently reports an active failover.
+     * and flagging whether any monitored master currently reports an active failover. Both
+     * {@code healthyMasters} and {@code orderedSlots} are sorted deterministically by natural master
+     * name order (e.g. {@code shard-2} before {@code shard-10}).
      */
     public record SentinelMastersResult(
         List<SentinelMasterInfo> healthyMasters,
         int unhealthyCount,
         @Nullable String firstUnhealthyName,
-        boolean failoverInProgress
+        boolean failoverInProgress,
+        List<SentinelMasterSlot> orderedSlots
     ) {}
 
     /**
      * Parses a RESP2 {@code SENTINEL MASTERS} reply into healthy {@link SentinelMasterInfo} entries,
-     * deduplicated by both master name and {@link RedisEndpoint}.
+     * deduplicated by both master name and {@link RedisEndpoint} and sorted deterministically by
+     * natural master name order.
      * Masters flagged {@code s_down}, {@code o_down}, {@code disconnected}, {@code slave}, or
      * {@code sentinel}, or whose {@code role-reported} is not {@code master}, as well as malformed
      * entries, are counted in {@link SentinelMastersResult#unhealthyCount()} so callers can enforce
@@ -243,6 +253,7 @@ public final class Resp2Codec {
         }
         LinkedHashMap<String, SentinelMasterInfo> healthyByName = new LinkedHashMap<>(masterEntries.size());
         LinkedHashMap<RedisEndpoint, SentinelMasterInfo> healthyByEndpoint = new LinkedHashMap<>(masterEntries.size());
+        LinkedHashMap<String, SentinelMasterSlot> slotsByName = new LinkedHashMap<>(masterEntries.size());
         int unhealthyCount = 0;
         String firstUnhealthyName = null;
         boolean failoverInProgress = false;
@@ -286,6 +297,7 @@ public final class Resp2Codec {
                 if (firstUnhealthyName == null) {
                     firstUnhealthyName = name;
                 }
+                slotsByName.putIfAbsent(name, new SentinelMasterSlot(name, null));
                 continue;
             }
             if (isSentinelMasterFailoverInProgress(flags)) {
@@ -297,6 +309,7 @@ public final class Resp2Codec {
                 if (firstUnhealthyName == null) {
                     firstUnhealthyName = name;
                 }
+                slotsByName.putIfAbsent(name, new SentinelMasterSlot(name, null));
                 continue;
             }
             try {
@@ -306,6 +319,7 @@ public final class Resp2Codec {
                 if (healthyByName.containsKey(name) == false && healthyByEndpoint.containsKey(ep) == false) {
                     healthyByName.put(name, info);
                     healthyByEndpoint.put(ep, info);
+                    slotsByName.put(name, new SentinelMasterSlot(name, ep));
                 }
             } catch (IllegalArgumentException e) {
                 logger.debug("Skipping malformed Sentinel master [{}] [{}:{}]: {}", name, ip, portStr, e.getMessage());
@@ -313,6 +327,7 @@ public final class Resp2Codec {
                 if (firstUnhealthyName == null) {
                     firstUnhealthyName = name;
                 }
+                slotsByName.putIfAbsent(name, new SentinelMasterSlot(name, null));
             }
         }
         if (healthyByEndpoint.isEmpty()) {
@@ -321,7 +336,82 @@ public final class Resp2Codec {
                     + (firstUnhealthyName != null ? " (first unhealthy: " + firstUnhealthyName + ")" : "")
             );
         }
-        return new SentinelMastersResult(List.copyOf(healthyByEndpoint.values()), unhealthyCount, firstUnhealthyName, failoverInProgress);
+        List<SentinelMasterSlot> sortedSlots = new ArrayList<>(slotsByName.values());
+        sortedSlots.sort((a, b) -> compareMasterNamesNatural(a.name(), b.name()));
+        List<SentinelMasterInfo> sortedHealthy = new ArrayList<>(healthyByEndpoint.size());
+        for (SentinelMasterSlot slot : sortedSlots) {
+            if (slot.endpoint() != null) {
+                sortedHealthy.add(new SentinelMasterInfo(slot.name(), slot.endpoint()));
+            }
+        }
+        return new SentinelMastersResult(
+            List.copyOf(sortedHealthy),
+            unhealthyCount,
+            firstUnhealthyName,
+            failoverInProgress,
+            List.copyOf(sortedSlots)
+        );
+    }
+
+    /**
+     * Strict total-order natural string comparator so names like {@code shard-2} sort before
+     * {@code shard-10} consistently across Sentinel instances and restarts.
+     */
+    static int compareMasterNamesNatural(String a, String b) {
+        int ia = 0;
+        int ib = 0;
+        int lenA = a.length();
+        int lenB = b.length();
+        while (ia < lenA && ib < lenB) {
+            char ca = a.charAt(ia);
+            char cb = b.charAt(ib);
+            if (isAsciiDigit(ca) && isAsciiDigit(cb)) {
+                int startA = ia;
+                int startB = ib;
+                while (ia < lenA && isAsciiDigit(a.charAt(ia))) {
+                    ia++;
+                }
+                while (ib < lenB && isAsciiDigit(b.charAt(ib))) {
+                    ib++;
+                }
+                int nzA = startA;
+                while (nzA < ia && a.charAt(nzA) == '0') {
+                    nzA++;
+                }
+                int nzB = startB;
+                while (nzB < ib && b.charAt(nzB) == '0') {
+                    nzB++;
+                }
+                int sigLenA = ia - nzA;
+                int sigLenB = ib - nzB;
+                if (sigLenA != sigLenB) {
+                    return Integer.compare(sigLenA, sigLenB);
+                }
+                for (int k = 0; k < sigLenA; k++) {
+                    char da = a.charAt(nzA + k);
+                    char db = b.charAt(nzB + k);
+                    if (da != db) {
+                        return Character.compare(da, db);
+                    }
+                }
+                int rawLenA = ia - startA;
+                int rawLenB = ib - startB;
+                if (rawLenA != rawLenB) {
+                    return Integer.compare(rawLenA, rawLenB);
+                }
+            } else {
+                if (ca != cb) {
+                    return Character.compare(ca, cb);
+                }
+                ia++;
+                ib++;
+            }
+        }
+        return Integer.compare(lenA - ia, lenB - ib);
+    }
+
+    private static boolean isAsciiDigit(char c) {
+        return c >= '0' && c <= '9';
     }
 
     private static boolean isUnhealthySentinelMaster(@Nullable String flags, @Nullable String roleReported) {
@@ -577,12 +667,15 @@ public final class Resp2Codec {
             throw new RedisProtocolException("Expected RESP2 array for CLUSTER SLOTS reply, got [" + typeOf(resp) + "]");
         }
         LinkedHashMap<RedisEndpoint, LinkedHashSet<RedisEndpoint>> shardMap = new LinkedHashMap<>();
+        LinkedHashMap<RedisEndpoint, Long> minSlotByMaster = new LinkedHashMap<>();
         for (Object entryObj : slotEntries) {
             if (!(entryObj instanceof List<?> entry) || entry.size() < 3) {
                 throw new RedisProtocolException("Malformed CLUSTER SLOTS entry: expected array of length >= 3");
             }
+            long startSlot = entry.get(0) instanceof Long l ? l : Long.MAX_VALUE;
             RedisEndpoint master = parseSlotNodeEndpoint(entry.get(2), seedHost, "master");
             LinkedHashSet<RedisEndpoint> replicas = shardMap.computeIfAbsent(master, k -> new LinkedHashSet<>());
+            minSlotByMaster.merge(master, startSlot, Math::min);
             for (int i = 3; i < entry.size(); i++) {
                 try {
                     RedisEndpoint replica = parseSlotNodeEndpoint(entry.get(i), seedHost, "replica");
@@ -597,8 +690,16 @@ public final class Resp2Codec {
         if (shardMap.isEmpty()) {
             throw new RedisProtocolException("CLUSTER SLOTS returned no master nodes");
         }
-        List<ClusterShard> shards = new ArrayList<>(shardMap.size());
-        for (Map.Entry<RedisEndpoint, LinkedHashSet<RedisEndpoint>> e : shardMap.entrySet()) {
+        List<Map.Entry<RedisEndpoint, LinkedHashSet<RedisEndpoint>>> entries = new ArrayList<>(shardMap.entrySet());
+        entries.sort((a, b) -> {
+            int cmp = Long.compare(
+                minSlotByMaster.getOrDefault(a.getKey(), Long.MAX_VALUE),
+                minSlotByMaster.getOrDefault(b.getKey(), Long.MAX_VALUE)
+            );
+            return cmp != 0 ? cmp : a.getKey().toString().compareTo(b.getKey().toString());
+        });
+        List<ClusterShard> shards = new ArrayList<>(entries.size());
+        for (Map.Entry<RedisEndpoint, LinkedHashSet<RedisEndpoint>> e : entries) {
             shards.add(new ClusterShard(e.getKey(), new ArrayList<>(e.getValue())));
         }
         return List.copyOf(shards);

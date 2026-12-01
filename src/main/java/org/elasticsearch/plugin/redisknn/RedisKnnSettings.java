@@ -102,6 +102,21 @@ public final class RedisKnnSettings {
         Property.Dynamic
     );
 
+    /**
+     * Default execution placement mode for {@code redis_knn} queries: {@code coordinator} (default,
+     * async coordinator rewrite with global scatter-gather and Murmur3 shard partitioning) or
+     * {@code shard} (1-hop shard-local execution sending a single targeted {@code FT.SEARCH} per
+     * Elasticsearch shard without cross-shard Redis scatter-gather when vectors are aligned with ES
+     * shards). Can be overridden per query via {@code execution_mode}.
+     */
+    public static final Setting<RedisExecutionMode> EXECUTION_MODE = new Setting<>(
+        "redis_knn.execution_mode",
+        RedisExecutionMode.COORDINATOR.getValue(),
+        RedisExecutionMode::fromString,
+        Property.NodeScope,
+        Property.Dynamic
+    );
+
     public static final Setting<Integer> REDIS_MAX_CONNECTIONS = Setting.intSetting(
         "redis_knn.max_connections",
         16,
@@ -282,6 +297,7 @@ public final class RedisKnnSettings {
             REDIS_PASSWORD,
             REDIS_TIMEOUT,
             FALLBACK_ON_ERROR,
+            EXECUTION_MODE,
             REDIS_MAX_CONNECTIONS,
             CHANNELS_PER_NODE,
             MAX_IN_FLIGHT_PER_CHANNEL,

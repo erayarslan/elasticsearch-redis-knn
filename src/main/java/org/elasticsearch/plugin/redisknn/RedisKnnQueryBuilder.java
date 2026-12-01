@@ -16,6 +16,7 @@
 
 package org.elasticsearch.plugin.redisknn;
 
+import org.apache.lucene.search.MatchNoDocsQuery;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.util.SetOnce;
 import org.elasticsearch.ElasticsearchException;
@@ -40,29 +41,37 @@ import org.elasticsearch.xcontent.XContentParser;
 import java.io.IOException;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 
 /**
- * User-facing {@code redis_knn} query builder that offloads HNSW vector search to Redis
- * asynchronously on the coordinator node during {@link #doRewrite(QueryRewriteContext)}
- * and rewrites into {@link RedisScoreQueryBuilder} (or {@link MatchNoneQueryBuilder} on empty
- * results or Redis failure when {@code fallback_on_error} is enabled).
- * <p>
- * When fallback occurs (or partial Redis shard degradation happens), RFC 7234 {@code Warning} and
- * {@code X-Redis-Knn-Degraded: true} response headers are attached to the active request's
- * {@code ThreadContext} so the HTTP 200 search response notifies callers that vector search degraded.
+ * User-facing {@code redis_knn} query builder supporting two execution modes:
+ * <ul>
+ *   <li>{@link RedisExecutionMode#COORDINATOR} (default): offloads HNSW vector search to Redis
+ *       asynchronously on the coordinator node during {@link #doRewrite(QueryRewriteContext)} and
+ *       rewrites into {@link RedisScoreQueryBuilder} (or {@link MatchNoneQueryBuilder} on empty
+ *       results or Redis failure when {@code fallback_on_error} is enabled), attaching RFC 7234
+ *       {@code Warning} and {@code X-Redis-Knn-Degraded: true} headers on degradation.</li>
+ *   <li>{@link RedisExecutionMode#SHARD}: skips coordinator Redis I/O and executes 1-hop
+ *       shard-locally inside {@link #doToQuery(SearchExecutionContext)}, sending a single targeted
+ *       {@code FT.SEARCH} per Elasticsearch shard (no cross-shard Redis scatter-gather) with
+ *       support for deterministic shard-to-node/Sentinel routing and {@code {shard_id}} index
+ *       templates.</li>
+ * </ul>
  */
 public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQueryBuilder> {
 
     private static final Logger logger = LogManager.getLogger(RedisKnnQueryBuilder.class);
 
     public static final String NAME = "redis_knn";
+    public static final String SHARD_ID_PLACEHOLDER = "{shard_id}";
 
     public static final int DEFAULT_K = 1000;
     public static final int MIN_K = 1;
@@ -81,15 +90,24 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
 
     private static final class RewriteStripe extends WeakHashMap<QueryRewriteContext, RequestRewriteState> {}
 
+    private static final class ShardExecStripe extends WeakHashMap<SearchExecutionContext, ShardExecutionState> {}
+
     /**
      * Striped per-request rewrite deduplication and fanout guard keyed weakly by {@link QueryRewriteContext}
      * (reclaimed automatically as soon as the search request completes, avoiding single-lock contention).
      */
     private static final RewriteStripe[] REQUEST_REWRITE_STRIPES = new RewriteStripe[REWRITE_STATE_STRIPES];
 
+    /**
+     * Striped per-shard-search deduplication and fanout guard keyed weakly by {@link SearchExecutionContext}
+     * for {@link RedisExecutionMode#SHARD} execution.
+     */
+    private static final ShardExecStripe[] SHARD_EXEC_STRIPES = new ShardExecStripe[REWRITE_STATE_STRIPES];
+
     static {
         for (int i = 0; i < REWRITE_STATE_STRIPES; i++) {
             REQUEST_REWRITE_STRIPES[i] = new RewriteStripe();
+            SHARD_EXEC_STRIPES[i] = new ShardExecStripe();
         }
     }
 
@@ -105,15 +123,37 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
         }
     }
 
+    private static ShardExecutionState getOrCreateShardExecutionState(SearchExecutionContext context) {
+        ShardExecStripe stripe = SHARD_EXEC_STRIPES[System.identityHashCode(context) & (REWRITE_STATE_STRIPES - 1)];
+        synchronized (stripe) {
+            ShardExecutionState existing = stripe.get(context);
+            if (existing == null) {
+                existing = new ShardExecutionState();
+                stripe.put(context, existing);
+            }
+            return existing;
+        }
+    }
+
     private static final class RequestRewriteState {
         private final Map<QueryDedupKey, SetOnce<RewrittenResult>> holders = new HashMap<>();
+        private final Set<QueryDedupKey> shardClauses = new HashSet<>();
+        @Nullable
+        private RedisExecutionMode latchedDefaultMode;
+
+        synchronized RedisExecutionMode resolveDefaultExecutionMode(@Nullable RedisKnnService service) {
+            if (latchedDefaultMode == null) {
+                latchedDefaultMode = service != null ? service.executionMode() : RedisExecutionMode.COORDINATOR;
+            }
+            return latchedDefaultMode;
+        }
 
         synchronized DedupLookup getOrCreate(QueryDedupKey key) {
             SetOnce<RewrittenResult> existing = holders.get(key);
             if (existing != null) {
                 return new DedupLookup(existing, false);
             }
-            if (holders.size() >= MAX_CLAUSES_PER_REQUEST) {
+            if (holders.size() + shardClauses.size() >= MAX_CLAUSES_PER_REQUEST) {
                 throw new IllegalArgumentException(
                     "[" + NAME + "] exceeded maximum distinct clauses per search request [" + MAX_CLAUSES_PER_REQUEST + "]"
                 );
@@ -121,6 +161,44 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
             SetOnce<RewrittenResult> created = new SetOnce<>();
             holders.put(key, created);
             return new DedupLookup(created, true);
+        }
+
+        synchronized void registerShardClause(QueryDedupKey key) {
+            if (shardClauses.contains(key)) {
+                return;
+            }
+            if (holders.size() + shardClauses.size() >= MAX_CLAUSES_PER_REQUEST) {
+                throw new IllegalArgumentException(
+                    "[" + NAME + "] exceeded maximum distinct clauses per search request [" + MAX_CLAUSES_PER_REQUEST + "]"
+                );
+            }
+            shardClauses.add(key);
+        }
+    }
+
+    private static final class ShardExecutionState {
+        private final Map<QueryDedupKey, ShardPartitioner.PartitionedHits> cachedResults = new HashMap<>();
+        private final Set<QueryDedupKey> seenClauses = new HashSet<>();
+
+        @Nullable
+        synchronized ShardPartitioner.PartitionedHits lookupOrReserve(QueryDedupKey key) {
+            ShardPartitioner.PartitionedHits existing = cachedResults.get(key);
+            if (existing != null) {
+                return existing;
+            }
+            if (seenClauses.contains(key) == false) {
+                if (seenClauses.size() >= MAX_CLAUSES_PER_REQUEST) {
+                    throw new IllegalArgumentException(
+                        "[" + NAME + "] exceeded maximum distinct clauses per search request [" + MAX_CLAUSES_PER_REQUEST + "]"
+                    );
+                }
+                seenClauses.add(key);
+            }
+            return null;
+        }
+
+        synchronized void put(QueryDedupKey key, ShardPartitioner.PartitionedHits hits) {
+            cachedResults.put(key, hits);
         }
     }
 
@@ -144,9 +222,10 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
         private final Integer efRuntime;
         @Nullable
         private final RedisHybridPolicy hybridPolicy;
+        private final RedisExecutionMode effectiveExecutionMode;
         private final int hash;
 
-        QueryDedupKey(RedisKnnQueryBuilder qb) {
+        QueryDedupKey(RedisKnnQueryBuilder qb, RedisExecutionMode effectiveExecutionMode) {
             this.index = qb.index;
             this.vectorField = qb.vectorField;
             this.vector = qb.vector;
@@ -159,6 +238,7 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
             this.keyIdPrefix = qb.keyIdPrefix;
             this.efRuntime = qb.efRuntime;
             this.hybridPolicy = qb.hybridPolicy;
+            this.effectiveExecutionMode = effectiveExecutionMode;
             int h = Objects.hash(
                 index,
                 vectorField,
@@ -170,7 +250,8 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
                 fallbackOnError,
                 keyIdPrefix,
                 efRuntime,
-                hybridPolicy
+                hybridPolicy,
+                effectiveExecutionMode
             );
             this.hash = 31 * h + Arrays.hashCode(vector);
         }
@@ -186,6 +267,7 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
             return k == other.k
                 && distanceMetric == other.distanceMetric
                 && hybridPolicy == other.hybridPolicy
+                && effectiveExecutionMode == other.effectiveExecutionMode
                 && Objects.equals(index, other.index)
                 && Objects.equals(vectorField, other.vectorField)
                 && Objects.equals(idField, other.idField)
@@ -215,6 +297,7 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
     public static final ParseField KEY_ID_PREFIX_FIELD = new ParseField("key_id_prefix");
     public static final ParseField EF_RUNTIME_FIELD = new ParseField("ef_runtime");
     public static final ParseField HYBRID_POLICY_FIELD = new ParseField("hybrid_policy");
+    public static final ParseField EXECUTION_MODE_FIELD = new ParseField("execution_mode");
 
     private final String index;
     private final String vectorField;
@@ -233,6 +316,8 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
     private final Integer efRuntime;
     @Nullable
     private final RedisHybridPolicy hybridPolicy;
+    @Nullable
+    private final RedisExecutionMode executionMode;
 
     @Nullable
     private final Supplier<RedisKnnService> serviceSupplier;
@@ -257,6 +342,7 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
             null,
             null,
             null,
+            null,
             true
         );
     }
@@ -271,7 +357,7 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
         String redisFilter,
         DistanceMetric distanceMetric
     ) {
-        this(index, vectorField, vector, idField, k, targetIndex, redisFilter, distanceMetric, null, null, null, null, null, null, true);
+        this(index, vectorField, vector, idField, k, targetIndex, redisFilter, distanceMetric, null, null, null, null, null, null, null, true);
     }
 
     public RedisKnnQueryBuilder(
@@ -294,6 +380,7 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
             targetIndex,
             redisFilter,
             distanceMetric,
+            null,
             null,
             null,
             null,
@@ -326,6 +413,7 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
             redisFilter,
             distanceMetric,
             fallbackOnError,
+            null,
             null,
             null,
             null,
@@ -363,6 +451,43 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
             keyIdPrefix,
             efRuntime,
             hybridPolicy,
+            null,
+            serviceSupplier,
+            null,
+            true
+        );
+    }
+
+    public RedisKnnQueryBuilder(
+        String index,
+        String vectorField,
+        float[] vector,
+        String idField,
+        int k,
+        @Nullable String targetIndex,
+        String redisFilter,
+        DistanceMetric distanceMetric,
+        @Nullable Boolean fallbackOnError,
+        @Nullable String keyIdPrefix,
+        @Nullable Integer efRuntime,
+        @Nullable RedisHybridPolicy hybridPolicy,
+        @Nullable RedisExecutionMode executionMode,
+        @Nullable Supplier<RedisKnnService> serviceSupplier
+    ) {
+        this(
+            index,
+            vectorField,
+            vector,
+            idField,
+            k,
+            targetIndex,
+            redisFilter,
+            distanceMetric,
+            fallbackOnError,
+            keyIdPrefix,
+            efRuntime,
+            hybridPolicy,
+            executionMode,
             serviceSupplier,
             null,
             true
@@ -382,11 +507,17 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
         @Nullable String keyIdPrefix,
         @Nullable Integer efRuntime,
         @Nullable RedisHybridPolicy hybridPolicy,
+        @Nullable RedisExecutionMode executionMode,
         @Nullable Supplier<RedisKnnService> serviceSupplier,
         @Nullable SetOnce<RewrittenResult> rewrittenHolder,
         boolean cloneVector
     ) {
-        validateIdentifier("index", index);
+        validateIndexTemplate(index);
+        if (executionMode == RedisExecutionMode.COORDINATOR && hasShardIdPlaceholder(index)) {
+            throw new IllegalArgumentException(
+                "[" + NAME + "] index placeholder [" + SHARD_ID_PLACEHOLDER + "] requires [execution_mode=shard]"
+            );
+        }
         validateIdentifier("vector_field", vectorField);
         validateIdentifier("id_field", idField);
         if (Resp2Codec.VECTOR_DISTANCE_FIELD.equals(idField)) {
@@ -428,6 +559,7 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
         this.keyIdPrefix = normalizedKeyIdPrefix;
         this.efRuntime = efRuntime;
         this.hybridPolicy = hybridPolicy;
+        this.executionMode = executionMode;
         this.serviceSupplier = serviceSupplier;
         this.rewrittenHolder = rewrittenHolder;
     }
@@ -464,13 +596,19 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
         this.keyIdPrefix = (rawKeyIdPrefix != null && rawKeyIdPrefix.isBlank()) ? null : rawKeyIdPrefix;
         this.efRuntime = in.readOptionalVInt();
         this.hybridPolicy = in.readOptionalWriteable(RedisHybridPolicy::readFrom);
+        this.executionMode = in.readOptionalWriteable(RedisExecutionMode::readFrom);
         this.serviceSupplier = serviceSupplier;
         this.rewrittenHolder = null;
         validateAfterRead();
     }
 
     private void validateAfterRead() {
-        validateIdentifier("index", index);
+        validateIndexTemplate(index);
+        if (executionMode == RedisExecutionMode.COORDINATOR && hasShardIdPlaceholder(index)) {
+            throw new IllegalArgumentException(
+                "[" + NAME + "] index placeholder [" + SHARD_ID_PLACEHOLDER + "] requires [execution_mode=shard]"
+            );
+        }
         validateIdentifier("vector_field", vectorField);
         validateIdentifier("id_field", idField);
         if (Resp2Codec.VECTOR_DISTANCE_FIELD.equals(idField)) {
@@ -526,6 +664,53 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
         }
     }
 
+    static void validateIndexTemplate(String value) {
+        if (value == null || value.isBlank()) {
+            throw new IllegalArgumentException("[" + NAME + "] requires a non-blank [index]");
+        }
+        if (value.length() > MAX_IDENTIFIER_LENGTH) {
+            throw new IllegalArgumentException(
+                "[" + NAME + "] parameter [index] exceeds max length [" + MAX_IDENTIFIER_LENGTH + "]"
+            );
+        }
+        int len = value.length();
+        int i = 0;
+        while (i < len) {
+            char c = value.charAt(i);
+            if (c == '{') {
+                if (value.startsWith(SHARD_ID_PLACEHOLDER, i) == false) {
+                    throw new IllegalArgumentException(
+                        "[" + NAME + "] parameter [index] only supports [" + SHARD_ID_PLACEHOLDER + "] template placeholder"
+                    );
+                }
+                i += SHARD_ID_PLACEHOLDER.length();
+                continue;
+            }
+            if (isAllowedIdentifierChar(c) == false) {
+                throw new IllegalArgumentException(
+                    "[" + NAME + "] parameter [index] contains disallowed character at index [" + i + "]"
+                );
+            }
+            i++;
+        }
+    }
+
+    static boolean hasShardIdPlaceholder(String index) {
+        return index.indexOf('{') >= 0;
+    }
+
+    static String resolveIndexForShard(String indexTemplate, int shardId) {
+        if (shardId < 0) {
+            throw new IllegalArgumentException("[" + NAME + "] shardId must be >= 0, got [" + shardId + "]");
+        }
+        if (hasShardIdPlaceholder(indexTemplate) == false) {
+            return indexTemplate;
+        }
+        String resolved = indexTemplate.replace(SHARD_ID_PLACEHOLDER, Integer.toString(shardId));
+        validateIdentifier("index", resolved);
+        return resolved;
+    }
+
     static void validateIdentifier(String paramName, String value) {
         if (value == null || value.isBlank()) {
             throw new IllegalArgumentException("[" + NAME + "] requires a non-blank [" + paramName + "]");
@@ -536,20 +721,22 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
             );
         }
         for (int i = 0; i < value.length(); i++) {
-            char c = value.charAt(i);
-            boolean allowed = (c >= 'a' && c <= 'z')
-                || (c >= 'A' && c <= 'Z')
-                || (c >= '0' && c <= '9')
-                || c == '_'
-                || c == '-'
-                || c == '.'
-                || c == ':';
-            if (allowed == false) {
+            if (isAllowedIdentifierChar(value.charAt(i)) == false) {
                 throw new IllegalArgumentException(
                     "[" + NAME + "] parameter [" + paramName + "] contains disallowed character at index [" + i + "]"
                 );
             }
         }
+    }
+
+    private static boolean isAllowedIdentifierChar(char c) {
+        return (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9')
+            || c == '_'
+            || c == '-'
+            || c == '.'
+            || c == ':';
     }
 
     /**
@@ -703,6 +890,7 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
         out.writeOptionalString(keyIdPrefix);
         out.writeOptionalVInt(efRuntime);
         out.writeOptionalWriteable(hybridPolicy);
+        out.writeOptionalWriteable(executionMode);
     }
 
     public String index() {
@@ -758,6 +946,11 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
         return hybridPolicy;
     }
 
+    @Nullable
+    public RedisExecutionMode executionMode() {
+        return executionMode;
+    }
+
     @Override
     protected void doXContent(XContentBuilder builder, Params params) throws IOException {
         builder.startObject(NAME);
@@ -783,6 +976,9 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
         if (hybridPolicy != null) {
             builder.field(HYBRID_POLICY_FIELD.getPreferredName(), hybridPolicy.getValue());
         }
+        if (executionMode != null) {
+            builder.field(EXECUTION_MODE_FIELD.getPreferredName(), executionMode.getValue());
+        }
         boostAndQueryNameToXContent(builder);
         builder.endObject();
     }
@@ -805,6 +1001,7 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
         String keyIdPrefix = null;
         Integer efRuntime = null;
         RedisHybridPolicy hybridPolicy = null;
+        RedisExecutionMode executionMode = null;
         float boost = DEFAULT_BOOST;
         String queryName = null;
 
@@ -853,6 +1050,8 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
                     efRuntime = null;
                 } else if (HYBRID_POLICY_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
                     hybridPolicy = null;
+                } else if (EXECUTION_MODE_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
+                    executionMode = null;
                 } else if (NAME_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
                     queryName = null;
                 } else {
@@ -892,6 +1091,8 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
                     efRuntime = parser.intValue();
                 } else if (HYBRID_POLICY_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
                     hybridPolicy = RedisHybridPolicy.fromString(requireStringToken(parser, token, currentFieldName));
+                } else if (EXECUTION_MODE_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
+                    executionMode = RedisExecutionMode.fromString(requireStringToken(parser, token, currentFieldName));
                 } else if (BOOST_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
                     requireNumberToken(parser, token, currentFieldName);
                     boost = parser.floatValue();
@@ -943,6 +1144,7 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
             keyIdPrefix,
             efRuntime,
             hybridPolicy,
+            executionMode,
             serviceSupplier,
             null,
             false
@@ -961,16 +1163,18 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
             return this;
         }
 
-        // Pass 2: async Redis search has been registered; return rewritten query once populated.
+        RedisKnnService resolvedService = serviceSupplier != null ? serviceSupplier.get() : null;
+
+        // Pass 2: async coordinator Redis search was already registered in Pass 1; always finish
+        // rewriting even if redis_knn.execution_mode was dynamically flipped to SHARD in flight.
         if (rewrittenHolder != null) {
             RewrittenResult rewritten = rewrittenHolder.get();
             if (rewritten == null) {
                 return this;
             }
             if (rewritten.degradationWarning() != null) {
-                RedisKnnService service = serviceSupplier != null ? serviceSupplier.get() : null;
-                if (service != null) {
-                    service.recordDegradationWarning(rewritten.degradationWarning());
+                if (resolvedService != null) {
+                    resolvedService.recordDegradationWarning(rewritten.degradationWarning());
                 }
             }
             RedisScoreQueryBuilder scoreQuery = rewritten.scoreQuery();
@@ -980,10 +1184,46 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
             return scoreQuery.shallowCopy();
         }
 
+        RequestRewriteState rewriteState = getOrCreateRewriteState(context);
+        RedisExecutionMode effectiveMode = this.executionMode != null
+            ? this.executionMode
+            : rewriteState.resolveDefaultExecutionMode(resolvedService);
+        if (effectiveMode == RedisExecutionMode.SHARD) {
+            // Enforce per-request distinct clause cap before forwarding to shards.
+            rewriteState.registerShardClause(new QueryDedupKey(this, RedisExecutionMode.SHARD));
+            if (this.executionMode == RedisExecutionMode.SHARD) {
+                return this;
+            }
+            // Stamp explicit SHARD mode so data nodes never disagree if cluster settings are in flux.
+            return new RedisKnnQueryBuilder(
+                index,
+                vectorField,
+                vector,
+                idField,
+                k,
+                targetIndex,
+                redisFilter,
+                distanceMetric,
+                fallbackOnError,
+                keyIdPrefix,
+                efRuntime,
+                hybridPolicy,
+                RedisExecutionMode.SHARD,
+                serviceSupplier,
+                null,
+                false
+            ).boost(boost).queryName(queryName);
+        }
+
+        if (hasShardIdPlaceholder(index)) {
+            throw new IllegalArgumentException(
+                "[" + NAME + "] index placeholder [" + SHARD_ID_PLACEHOLDER + "] requires [execution_mode=shard]"
+            );
+        }
+
         // Pass 1: deduplicate identical clauses within the same QueryRewriteContext and cap total
         // distinct Redis KNN clauses per request before registering the async Redis KNN query.
-        RequestRewriteState rewriteState = getOrCreateRewriteState(context);
-        DedupLookup lookup = rewriteState.getOrCreate(new QueryDedupKey(this));
+        DedupLookup lookup = rewriteState.getOrCreate(new QueryDedupKey(this, RedisExecutionMode.COORDINATOR));
         final SetOnce<RewrittenResult> holder = lookup.holder();
         if (lookup.isNew()) {
             context.registerAsyncAction((client, listener) -> {
@@ -1071,6 +1311,7 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
             keyIdPrefix,
             efRuntime,
             hybridPolicy,
+            RedisExecutionMode.COORDINATOR,
             serviceSupplier,
             holder,
             false
@@ -1101,6 +1342,13 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
             return this.fallbackOnError;
         }
         return service != null ? service.fallbackOnError() : true;
+    }
+
+    private RedisExecutionMode resolveExecutionMode(@Nullable RedisKnnService service) {
+        if (this.executionMode != null) {
+            return this.executionMode;
+        }
+        return service != null ? service.executionMode() : RedisExecutionMode.COORDINATOR;
     }
 
     private void handleError(SetOnce<RewrittenResult> holder, ActionListener<?> listener, boolean allowFallback, Exception cause) {
@@ -1146,11 +1394,128 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
 
     @Override
     protected Query doToQuery(SearchExecutionContext context) {
-        String msg = "[" + NAME + "] query must be rewritten on the coordinator node before shard execution";
-        if (context != null) {
-            throw new QueryShardException(context, msg);
+        if (context == null) {
+            throw new IllegalStateException("[" + NAME + "] SearchExecutionContext must not be null");
         }
-        throw new IllegalStateException(msg);
+        RedisKnnService service = serviceSupplier != null ? serviceSupplier.get() : null;
+        RedisExecutionMode effectiveMode = resolveExecutionMode(service);
+        if (effectiveMode != RedisExecutionMode.SHARD) {
+            throw new QueryShardException(context, "[" + NAME + "] query must be rewritten on the coordinator node before shard execution");
+        }
+        // Shard-mode results depend on external mutable Redis state and transient fallback behavior;
+        // disable Elasticsearch's shard request cache (size=0 / request_cache=true) so stale vector
+        // results or transient fallback degradations are never cached until the next ES shard refresh.
+        context.disableCache();
+
+        String resolvedField = RedisScoreQueryBuilder.resolveLongIdField(context, idField, NAME);
+        if (resolvedField == null) {
+            return new MatchNoDocsQuery("unmapped id_field [" + idField + "]");
+        }
+
+        int shardId = context.getShardId();
+        if (shardId < 0) {
+            throw new QueryShardException(context, "[" + NAME + "] invalid shard id [" + shardId + "] for execution_mode=shard");
+        }
+        String resolvedIndex = resolveIndexForShard(index, shardId);
+        boolean allowFallback = resolveFallbackOnError(service);
+
+        // Defer the Redis network call into RedisShardKnnQuery#rewrite(IndexSearcher) so Elasticsearch's
+        // FetchPhase (which calls doToQuery when parsing _source requests without rewriting) triggers
+        // zero Redis I/O, matching Lucene's KnnFloatVectorQuery lifecycle.
+        return new RedisShardKnnQuery(
+            resolvedField,
+            shardId,
+            resolvedIndex,
+            vectorField,
+            vector,
+            idField,
+            k,
+            redisFilter,
+            distanceMetric,
+            allowFallback,
+            keyIdPrefix,
+            efRuntime,
+            hybridPolicy,
+            () -> executeShardQuery(context, resolvedField, shardId, resolvedIndex)
+        );
+    }
+
+    private Query executeShardQuery(SearchExecutionContext context, String resolvedField, int shardId, String resolvedIndex) {
+        ShardExecutionState execState = getOrCreateShardExecutionState(context);
+        QueryDedupKey dedupKey = new QueryDedupKey(this, RedisExecutionMode.SHARD);
+        ShardPartitioner.PartitionedHits hits = execState.lookupOrReserve(dedupKey);
+        if (hits == null) {
+            RedisKnnService service = serviceSupplier != null ? serviceSupplier.get() : null;
+            boolean allowFallback = resolveFallbackOnError(service);
+            if (service == null) {
+                Exception unavailable = new ElasticsearchException("RedisKnnService unavailable for index [{}]", resolvedIndex);
+                return handleShardError(execState, dedupKey, resolvedIndex, shardId, allowFallback, unavailable);
+            }
+            try {
+                hits = service.searchShardBlocking(
+                    shardId,
+                    resolvedIndex,
+                    vectorField,
+                    vector,
+                    idField,
+                    k,
+                    redisFilter,
+                    distanceMetric,
+                    keyIdPrefix,
+                    efRuntime,
+                    hybridPolicy
+                );
+                execState.put(dedupKey, hits);
+            } catch (Exception ex) {
+                return handleShardError(execState, dedupKey, resolvedIndex, shardId, allowFallback, ex);
+            }
+        }
+
+        if (hits == null || hits.isEmpty()) {
+            return new MatchNoDocsQuery("empty redis_knn shard [" + shardId + "] result");
+        }
+        return RedisSliceQuery.createTrusted(resolvedField, hits.ids(), hits.scores(), 0, hits.ids().length, 1.0f);
+    }
+
+    private Query handleShardError(
+        ShardExecutionState execState,
+        QueryDedupKey dedupKey,
+        String resolvedIndex,
+        int shardId,
+        boolean allowFallback,
+        Exception cause
+    ) {
+        String detail = cause.getMessage() != null ? cause.getMessage() : cause.getClass().getSimpleName();
+        String sanitizedCategory = classifySanitizedError(cause);
+        if (allowFallback) {
+            logger.warn(
+                "Redis KNN shard-local search failed for index [{}], shard [{}], field [{}]; degrading to match_no_docs: {}",
+                resolvedIndex,
+                shardId,
+                vectorField,
+                detail
+            );
+            // Cache fallback EMPTY for identical clauses in the same SearchExecutionContext so
+            // duplicate clauses never cause N-fold blocking timeout amplification on ES search threads.
+            execState.put(dedupKey, ShardPartitioner.PartitionedHits.EMPTY);
+            return new MatchNoDocsQuery("redis_knn shard fallback on error: " + sanitizedCategory);
+        }
+        logger.warn(
+            "Redis KNN shard-local search failed (fallback_on_error=false) for index [{}], shard [{}], field [{}]: {}",
+            resolvedIndex,
+            shardId,
+            vectorField,
+            detail
+        );
+        // Throw sanitized ElasticsearchException (HTTP 500) without raw backend cause to prevent
+        // leaking internal Redis hosts/IPs/ports or misclassifying outages as HTTP 400.
+        throw new ElasticsearchException(
+            "redis_knn failed for index [{}], shard [{}], field [{}]: {}",
+            resolvedIndex,
+            shardId,
+            vectorField,
+            sanitizedCategory
+        );
     }
 
     @Override
@@ -1176,7 +1541,8 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
             && Objects.equals(fallbackOnError, other.fallbackOnError)
             && Objects.equals(keyIdPrefix, other.keyIdPrefix)
             && Objects.equals(efRuntime, other.efRuntime)
-            && hybridPolicy == other.hybridPolicy;
+            && hybridPolicy == other.hybridPolicy
+            && executionMode == other.executionMode;
     }
 
     @Override
@@ -1192,7 +1558,8 @@ public final class RedisKnnQueryBuilder extends AbstractQueryBuilder<RedisKnnQue
             fallbackOnError,
             keyIdPrefix,
             efRuntime,
-            hybridPolicy
+            hybridPolicy,
+            executionMode
         );
         h = 31 * h + Arrays.hashCode(vector);
         return h;

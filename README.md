@@ -12,7 +12,9 @@ An Elasticsearch `SearchPlugin` that offloads HNSW vector search to an external 
   - **Redis Cluster:** Auto-discovers all shards (masters + replicas) via `CLUSTER SLOTS`, issues `READONLY` automatically on replica channels, and probes `MODULE LIST` to auto-detect **Redis 8+ built-in cluster search** (dispatching one round-robin `FT.SEARCH` with automatic failover to prevent $N^2$ amplification, while legacy RediSearch 2.x OSS clusters run parallel plugin-side scatter-gather + `HitGatherer` top-`k` merge). For full plugin-side scatter-gather on Redis 8+ without Redis coordinator hops, run independent standalone or Sentinel-managed shards (`cluster-enabled no`).
   - **Redis Sentinel:** Auto-discovers all monitored shards via `SENTINEL MASTERS` (when neither `sentinel.master` nor `sentinel.masters` is configured) or resolves explicit master(s) via `SENTINEL GET-MASTER-ADDR-BY-NAME` and healthy replicas via `SENTINEL REPLICAS`, with separate optional Sentinel keystore auth and automatic failover refresh.
   - **Static Multi-Master & Standalone:** Direct parallel scatter-gather across a fixed list of independent Redis shards or a single Redis host.
-- **Coordinator Shard Partitioning + `writeVLong` Delta Encoding:** On the coordinator node, vector hits are bucketed by Elasticsearch's exact Murmur3 routing formula (`IndexRouting`) into contiguous per-shard slices and serialized over Elasticsearch binary transport using per-slice `writeVLong` delta encoding.
+- **Dual Execution Modes (`coordinator` & `shard`):**
+  - **`coordinator` (default):** Executes once asynchronously on the Elasticsearch coordinator during query rewrite, coordinates Redis scatter-gather (or 1x round-robin on Redis 8+ Cluster), partitions global top-`k` hits by Murmur3 into per-shard `writeVLong` delta slices (`RedisScoreQueryBuilder`), and performs zero Redis I/O on data nodes.
+  - **`shard` (1-hop shard-local, no Redis scatter-gather):** Skips coordinator Redis I/O and forwards `redis_knn` directly to Elasticsearch data shards (just like native ES `knn` inside `bool.should`). Each shard lazily executes **one** targeted `FT.SEARCH` in `RedisShardKnnQuery#rewrite` (zero Redis calls during `FetchPhase`), supporting both deterministic shard-to-node/Sentinel routing (`shard_id % N`) and `{shard_id}` index templates (`"index": "vec_shard_{shard_id}"`).
 - **Native Lucene BKD Scorer (`RedisSliceQuery`):** On each data shard, only that shard's slice is intersected against the `long` `id_field` BKD tree (`PointValues.intersect`) with binary-search `CELL_OUTSIDE_QUERY` subtree pruning. `Weight.isCacheable` always returns `false` so dynamic per-query vector hits never pollute `IndicesQueryCache`.
 - **Exact Elasticsearch KNN Score Equivalence:** Converts RediSearch `__vec_dist` values into the exact same finite, non-negative scores produced by Elasticsearch / Lucene `VectorSimilarityFunction` (`cosine`, `l2_norm`, `max_inner_product`, `dot_product`).
 - **Graceful Degradation (`fallback_on_error`):** When Redis is unhealthy or times out, Elasticsearch searches continue executing lexical queries normally and emit RFC 7234 `Warning` and `X-Redis-Knn-Degraded: true` headers on the HTTP `200 OK` response so callers know vector search degraded.
@@ -21,7 +23,7 @@ An Elasticsearch `SearchPlugin` that offloads HNSW vector search to an external 
 
 ## Architecture & Elasticsearch Request Flow
 
-The plugin runs in two distinct phases: an **asynchronous coordinator rewrite** (`redis_knn` → `redis_score`) that performs all network I/O to Redis, followed by **purely local shard execution** (`RedisSliceQuery`) with zero outbound network traffic from data nodes.
+In the default **`coordinator` mode**, the plugin runs in two distinct phases: an **asynchronous coordinator rewrite** (`redis_knn` → `redis_score`) that performs all network I/O to Redis, followed by **purely local shard execution** (`RedisSliceQuery`) with zero outbound network traffic from data nodes. (In optional **`shard` mode**, the coordinator skips Redis I/O and each data shard sends a single targeted `FT.SEARCH` lazily inside Lucene `Query#rewrite`.)
 
 ```mermaid
 sequenceDiagram
@@ -110,7 +112,7 @@ build/distributions/redis-knn-9.2.1.zip
 
 ### Install on Every Elasticsearch Node
 
-Install the plugin on all Elasticsearch 9.2.1 coordinator and data nodes (both node roles must have `redis_score` registered for binary transport deserialization; only coordinator nodes ever open outbound Redis connections):
+Install the plugin on all Elasticsearch 9.2.1 coordinator and data nodes (both node roles must have `redis_score` registered for binary transport deserialization; in default `coordinator` mode only coordinator nodes open outbound Redis connections, whereas `shard` mode requires Redis network egress and keystore credentials on data nodes too):
 
 ```bash
 bin/elasticsearch-plugin install file:///path/to/build/distributions/redis-knn-9.2.1.zip
@@ -286,7 +288,8 @@ PUT /_cluster/settings
 | `redis_knn.username` | SecureString | *(none)* | Keystore (reloadable) | Optional Redis 6+ ACL username for data nodes (requires `redis_knn.password`). |
 | `redis_knn.password` | SecureString | *(none)* | Keystore (reloadable) | Optional password for data nodes (`AUTH <user> <pass>` or `AUTH <pass>`). |
 | `redis_knn.timeout` | TimeValue | `50ms` | Dynamic | End-to-end async timeout (`1ms`–`60s`) for Redis discovery + `FT.SEARCH` scatter-gather. |
-| `redis_knn.fallback_on_error` | Boolean | `true` | Dynamic | When `true`, Redis errors degrade `redis_knn` to `match_none` and attach `Warning` + `X-Redis-Knn-Degraded` HTTP headers instead of failing the ES search. |
+| `redis_knn.fallback_on_error` | Boolean | `true` | Dynamic | When `true`, Redis errors degrade `redis_knn` to `match_none` (attaching `Warning` + `X-Redis-Knn-Degraded` HTTP headers in `coordinator` mode) instead of failing the ES search. |
+| `redis_knn.execution_mode` | Enum | `coordinator` | Dynamic | Default execution placement: `coordinator` (async coordinator rewrite + global scatter-gather + Murmur3 partitioning) or `shard` (1-hop shard-local execution sending 1 targeted `FT.SEARCH` per ES shard without Redis scatter-gather). Overridable per query via `execution_mode`. |
 | `redis_knn.max_connections` | Integer | `16` | Static | Upper bound (`1`–`1024`) on worker pool sizing and channels per node. |
 | `redis_knn.channels_per_node` | Integer | `2` | Static | Number of striped persistent multiplexed TCP channels per Redis endpoint (`1`–`32`). |
 | `redis_knn.max_in_flight_per_channel` | Integer | `128` | Static | Maximum pipelined in-flight commands per channel before backpressure (`1`–`4096`). |
@@ -435,19 +438,58 @@ POST /catalog/_search
 }
 ```
 
+### Step 5: Shard-Local 1-Hop `bool.should` (`execution_mode: "shard"`, No Redis Scatter-Gather)
+
+When Redis shards or indices are aligned **1:1 with Elasticsearch shards** (routing each document's vector to its Elasticsearch primary shard via `ShardPartitioner.computeShardId(indexMetadata, docId)` — i.e., `floorMod(murmur3(id), number_of_routing_shards) / (number_of_routing_shards / number_of_shards)`), you can run `redis_knn` directly inside each Elasticsearch shard without any coordinator pre-fetch or cross-shard Redis scatter-gather:
+
+- **1:1 node / Sentinel routing:** ES shard `i` targets only `redis_knn.nodes[i % N]` (or Sentinel shard slot `i % M`, sorted by configured `sentinel.masters` order or natural master-name order from `SENTINEL MASTERS`, with single-shard replica-to-master fallback under `replica_preferred`). With a single local Redis sidecar (`redis_knn.host: "127.0.0.1"`), every shard queries its local sidecar over loopback.
+- **`{shard_id}` index template:** Set `"index": "redis_catalog_shard_{shard_id}"` so ES shard `0` queries `redis_catalog_shard_0`, shard `1` queries `redis_catalog_shard_1`, etc. (combinable with 1:1 node mapping, shared Redis, or local sidecars).
+- **Zero duplicate `FetchPhase` calls:** `RedisKnnQueryBuilder#doToQuery` returns a lazy Lucene `RedisShardKnnQuery` that runs the single targeted Redis `FT.SEARCH` inside `Query#rewrite(IndexSearcher)`, matching Lucene's `KnnFloatVectorQuery` lifecycle so `FetchPhase` makes zero Redis calls.
+
+```http
+POST /catalog/_search
+{
+  "size": 20,
+  "query": {
+    "bool": {
+      "should": [
+        { "match": { "title": "trail running shoes" } },
+        {
+          "redis_knn": {
+            "index": "redis_catalog_shard_{shard_id}",
+            "vector_field": "embedding",
+            "vector": [0.12, -0.04, 0.88],
+            "id_field": "ext_id",
+            "key_id_prefix": "doc:",
+            "k": 100,
+            "execution_mode": "shard",
+            "distance_metric": "cosine",
+            "boost": 2.0
+          }
+        }
+      ],
+      "minimum_should_match": 1
+    }
+  }
+}
+```
+
+> **Mode Trade-offs:** Use **`coordinator` (default)** whenever ES and Redis shard counts differ, when you want 100% non-blocking coordinator I/O and `X-Redis-Knn-Degraded` / `Warning` HTTP response headers, or when using Redis Cluster with CRC16 key distribution. Use **`shard`** when vectors are pre-aligned with ES shards for 1-hop `bool.should` latency and per-shard top-`k` recall; keep `redis_knn.timeout` tight (e.g., `50ms–200ms`) because each shard's Lucene `rewrite` waits synchronously on the ES `search` thread for its single Redis RTT, and note that shard-local `fallback_on_error: true` degrades cleanly to `MatchNoDocsQuery` with a shard warning log (ES does not merge data-shard response headers onto the coordinator HTTP response).
+
 ### `redis_knn` Query Parameters
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
-| `index` | String | Yes | — | RediSearch index name passed to `FT.SEARCH`. |
+| `index` | String | Yes | — | RediSearch index name passed to `FT.SEARCH`. Supports the `{shard_id}` placeholder (e.g. `redis_catalog_{shard_id}`) when `execution_mode` is `shard`. |
 | `vector_field` | String | Yes | — | Vector field name in the RediSearch schema. |
 | `vector` | `float[]` | Yes | — | Query embedding (non-empty array of up to `4096` finite floats, encoded as little-endian IEEE-754 `FLOAT32`). |
 | `id_field` | String | Yes | — | Elasticsearch `long` field holding the non-negative document ID (`ext_id >= 0`), also returned from Redis unless `key_id_prefix` is set. |
 | `key_id_prefix` | String | No | *(none)* | Optional Redis key prefix (e.g., `"doc:"`). When set, sends `RETURN 1 __vec_dist` instead of `RETURN 2 <id_field> __vec_dist` and parses `ext_id` directly from the Redis key suffix, avoiding per-hit Redis hash lookups under the main-thread GIL. |
-| `k` | Integer | No | `1000` | Top-`k` neighbors to retrieve (`1 <= k <= 10000`). |
+| `k` | Integer | No | `1000` | Top-`k` neighbors to retrieve (`1 <= k <= 10000`). Global top-`k` in `coordinator` mode; per-ES-shard top-`k` in `shard` mode. |
 | `ef_runtime` | Integer | No | *(index default)* | Optional per-query RediSearch `EF_RUNTIME` HNSW search width (`1 <= ef_runtime <= 100000`), matching Elasticsearch's per-query `num_candidates`. |
 | `hybrid_policy` | String | No | *(Redis default)* | Optional RediSearch filtered-KNN execution strategy (`batches` or `adhoc_bf`) emitted as `HYBRID_POLICY <policy>` inside the KNN clause. |
-| `target_index` | String | No | *(none)* | Concrete standard ES index or single-target alias for Murmur3 shard partitioning. Requires documents to be indexed with `_id == Long.toString(ext_id)` and default routing (no custom `?routing=`). Automatically falls back to unpartitioned global broadcast if omitted, multi-index, data stream, non-`standard` index mode (`logsdb`/`time_series`/`lookup`), `join` mapping, or custom routing is configured. |
+| `execution_mode` | String | No | *(cluster setting)* | Per-query override of `redis_knn.execution_mode`: `coordinator` (default) or `shard` (1-hop shard-local targeted execution without cross-shard Redis scatter-gather). |
+| `target_index` | String | No | *(none)* | Concrete standard ES index or single-target alias for Murmur3 shard partitioning in `coordinator` mode (ignored in `shard` mode). Requires documents to be indexed with `_id == Long.toString(ext_id)` and default routing (no custom `?routing=`). Automatically falls back to unpartitioned global broadcast if omitted, multi-index, data stream, non-`standard` index mode (`logsdb`/`time_series`/`lookup`), `join` mapping, or custom routing is configured. |
 | `redis_filter` | String | No | `"*"` | Coarse RediSearch pre-filter inserted into `(<redis_filter>)=>[KNN ...]`. |
 | `distance_metric` | String | No | `"cosine"` | Distance-to-score conversion mode (`cosine`, `l2` / `l2_norm` / `euclidean`, `ip` / `max_inner_product`, `dot_product`). |
 | `fallback_on_error` | Boolean | No | *(cluster setting)* | Per-query override of `redis_knn.fallback_on_error`. |
@@ -522,7 +564,7 @@ X-Redis-Knn-Degraded-Reason: redis_knn degraded for index [redis_catalog], field
 }
 ```
 
-> **Security note:** Client-facing degradation headers and strict error responses expose only a sanitized failure category (`redis timeout`, `redis connection error`, `redis protocol error`, `partial shard failure`, `redis_knn service unavailable`, or `redis_knn execution error`) and never include internal Redis hostnames, IPs, ports, or raw backend exception chains. Full diagnostic details are logged at `WARN` level on the coordinator node.
+> **Security note:** Client-facing degradation headers and strict error responses expose only a sanitized failure category (`redis timeout`, `redis connection error`, `redis protocol error`, `partial shard failure`, `redis_knn service unavailable`, or `redis_knn execution error`) and never include internal Redis hostnames, IPs, ports, or raw backend exception chains. Full diagnostic details are logged at `WARN` level on the executing node (coordinator node in `coordinator` mode, or data node in `shard` mode).
 
 ### Scenario B: Partial Redis Cluster Degradation (`allow_partial_results: true`, default)
 

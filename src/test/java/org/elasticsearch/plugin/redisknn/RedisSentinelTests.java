@@ -559,6 +559,194 @@ public class RedisSentinelTests extends ESTestCase {
         }
     }
 
+    public void testShardTargetedSentinelExecutionHonorsDeterministicOrderAndReplicaFallback() throws Exception {
+        ExecutorService executor = Executors.newFixedThreadPool(4);
+        List<MockRedisServer> servers = new ArrayList<>();
+        try {
+            final int numShards = 3;
+            AtomicInteger[] masterCalls = new AtomicInteger[numShards];
+            AtomicInteger[] replicaCalls = new AtomicInteger[numShards];
+            AtomicBoolean failReplica1 = new AtomicBoolean(false);
+            AtomicBoolean shard1Down = new AtomicBoolean(false);
+            int[] masterPorts = new int[numShards];
+            int[] replicaPorts = new int[numShards];
+
+            for (int i = 0; i < numShards; i++) {
+                final int idx = i;
+                masterCalls[i] = new AtomicInteger();
+                replicaCalls[i] = new AtomicInteger();
+                MockRedisServer master = new MockRedisServer(args -> {
+                    masterCalls[idx].incrementAndGet();
+                    return MockRedisServer.encodeFtSearchReply("ext_id", new long[] { 1000L + idx }, new float[] { 0.2f });
+                });
+                MockRedisServer replica = new MockRedisServer(args -> {
+                    if (idx == 1 && failReplica1.get()) {
+                        return MockRedisServer.errorReply("LOADING Redis is loading the dataset in memory");
+                    }
+                    replicaCalls[idx].incrementAndGet();
+                    return MockRedisServer.encodeFtSearchReply("ext_id", new long[] { 2000L + idx }, new float[] { 0.1f });
+                });
+                servers.add(master);
+                servers.add(replica);
+                masterPorts[i] = master.port();
+                replicaPorts[i] = replica.port();
+            }
+
+            // Intentionally return SENTINEL MASTERS out of order (shard-2, shard-0, shard-1) to prove deterministic sorting!
+            MockRedisServer sentinel = new MockRedisServer(args -> {
+                String cmd = new String(args.get(0), StandardCharsets.US_ASCII);
+                String sub = args.size() > 1 ? new String(args.get(1), StandardCharsets.US_ASCII) : "";
+                if ("SENTINEL".equals(cmd) && "MASTERS".equals(sub)) {
+                    String shard1Flags = shard1Down.get() ? "master,s_down" : "master";
+                    return MockRedisServer.encodeSentinelMastersReply(
+                        List.of(
+                            new MockRedisServer.SentinelMasterEntry("shard-2", new RedisEndpoint("127.0.0.1", masterPorts[2]), "master"),
+                            new MockRedisServer.SentinelMasterEntry("shard-0", new RedisEndpoint("127.0.0.1", masterPorts[0]), "master"),
+                            new MockRedisServer.SentinelMasterEntry("shard-1", new RedisEndpoint("127.0.0.1", masterPorts[1]), shard1Flags)
+                        )
+                    );
+                }
+                if ("SENTINEL".equals(cmd) && "REPLICAS".equals(sub)) {
+                    String name = new String(args.get(2), StandardCharsets.UTF_8);
+                    int idx = Integer.parseInt(name.substring("shard-".length()));
+                    return MockRedisServer.encodeSentinelReplicasReply(
+                        List.of(new MockRedisServer.SentinelReplicaInfo(new RedisEndpoint("127.0.0.1", replicaPorts[idx]), "slave", "ok"))
+                    );
+                }
+                return MockRedisServer.errorReply("ERR unexpected command");
+            });
+            servers.add(sentinel);
+
+            try (
+                AsyncRedisKnnClient client = new AsyncRedisKnnClient(
+                    executor,
+                    null,
+                    "127.0.0.1",
+                    6379,
+                    List.of(),
+                    null,
+                    null,
+                    TimeValue.timeValueSeconds(3),
+                    4,
+                    2,
+                    128,
+                    false,
+                    TimeValue.timeValueMillis(200),
+                    true, // allowPartialResults=true so shard-0 and shard-2 stay healthy when shard-1 is down
+                    RedisReadFrom.REPLICA_PREFERRED,
+                    true,
+                    "",
+                    List.of(),
+                    List.of("127.0.0.1:" + sentinel.port()),
+                    null,
+                    null
+                )
+            ) {
+                // 1. Targeted shard 0 queries ONLY shard-0 replica (zero scatter-gather!)
+                RedisHitList hit0 = searchShardSync(client, 0, "vec_idx", 5);
+                assertArrayEquals(new long[] { 2000L }, hit0.ids());
+                assertThat(replicaCalls[0].get(), equalTo(1));
+                assertThat(replicaCalls[1].get(), equalTo(0));
+                assertThat(replicaCalls[2].get(), equalTo(0));
+                assertThat(masterCalls[0].get() + masterCalls[1].get() + masterCalls[2].get(), equalTo(0));
+
+                // 2. Targeted shard 2 queries ONLY shard-2 replica
+                RedisHitList hit2 = searchShardSync(client, 2, "vec_idx", 5);
+                assertArrayEquals(new long[] { 2002L }, hit2.ids());
+                assertThat(replicaCalls[2].get(), equalTo(1));
+                assertThat(replicaCalls[1].get(), equalTo(0));
+
+                // 3. When shard-1 replica fails, REPLICA_PREFERRED falls back strictly to shard-1 master (never touching shard 0 or 2)
+                failReplica1.set(true);
+                RedisHitList hit1Fallback = searchShardSync(client, 1, "vec_idx", 5);
+                assertArrayEquals(new long[] { 1001L }, hit1Fallback.ids());
+                assertThat(masterCalls[1].get(), equalTo(1));
+                assertThat(masterCalls[0].get(), equalTo(0));
+                assertThat(masterCalls[2].get(), equalTo(0));
+
+                // 4. When shard-1 goes s_down in Sentinel, shard-2 STILL maps to shard-2 (no index shift!) and shard-1 fails cleanly
+                failReplica1.set(false);
+                shard1Down.set(true);
+                Thread.sleep(600L);
+                RedisHitList stillShard2 = searchShardSync(client, 2, "vec_idx", 5);
+                assertArrayEquals(new long[] { 2002L }, stillShard2.ids());
+                expectShardSearchFailure(client, 1, "vec_idx", 5);
+            }
+        } finally {
+            closeAll(servers);
+            terminate(executor);
+        }
+    }
+
+    private static RedisHitList searchShardSync(AsyncRedisKnnClient client, int shardId, String index, int k) throws Exception {
+        CountDownLatch latch = new CountDownLatch(1);
+        AtomicReference<RedisHitList> result = new AtomicReference<>();
+        AtomicReference<Exception> error = new AtomicReference<>();
+        client.searchKnnForShard(
+            shardId,
+            index,
+            "emb",
+            new float[] { 0.1f, 0.2f },
+            "ext_id",
+            k,
+            "*",
+            DistanceMetric.COSINE,
+            null,
+            null,
+            null,
+            new ActionListener<>() {
+                @Override
+                public void onResponse(RedisHitList hits) {
+                    result.set(hits);
+                    latch.countDown();
+                }
+
+                @Override
+                public void onFailure(Exception e) {
+                    error.set(e);
+                    latch.countDown();
+                }
+            }
+        );
+        assertTrue("timed out waiting for shard search callback", latch.await(5, TimeUnit.SECONDS));
+        if (error.get() != null) {
+            throw error.get();
+        }
+        return result.get();
+    }
+
+    private static void expectShardSearchFailure(AsyncRedisKnnClient client, int shardId, String index, int k) throws Exception {
+        CountDownLatch latch = new CountDownLatch(1);
+        AtomicReference<Exception> error = new AtomicReference<>();
+        client.searchKnnForShard(
+            shardId,
+            index,
+            "emb",
+            new float[] { 0.1f, 0.2f },
+            "ext_id",
+            k,
+            "*",
+            DistanceMetric.COSINE,
+            null,
+            null,
+            null,
+            new ActionListener<>() {
+                @Override
+                public void onResponse(RedisHitList hits) {
+                    latch.countDown();
+                }
+
+                @Override
+                public void onFailure(Exception e) {
+                    error.set(e);
+                    latch.countDown();
+                }
+            }
+        );
+        assertTrue("timed out waiting for shard failure callback", latch.await(5, TimeUnit.SECONDS));
+        assertNotNull("expected shard search failure", error.get());
+    }
+
     private static RedisHitList searchSync(AsyncRedisKnnClient client, int k) throws Exception {
         CountDownLatch latch = new CountDownLatch(1);
         AtomicReference<RedisHitList> result = new AtomicReference<>();

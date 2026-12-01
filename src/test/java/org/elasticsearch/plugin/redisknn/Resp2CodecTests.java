@@ -655,6 +655,40 @@ public class Resp2CodecTests extends ESTestCase {
             Resp2Codec.isModuleListPermissionDenied(new Resp2Codec.RedisProtocolException("Redis returned error: LOADING")),
             equalTo(false)
         );
+
+        // 4. Deterministic natural master-name sorting for SENTINEL MASTERS and start-slot sorting for CLUSTER SLOTS
+        byte[] shuffledMastersReply = MockRedisServer.encodeSentinelMastersReply(
+            List.of(
+                new MockRedisServer.SentinelMasterEntry("shard-10", new RedisEndpoint("10.0.3.10", 6379), "master"),
+                new MockRedisServer.SentinelMasterEntry("shard-2", new RedisEndpoint("10.0.3.2", 6379), "master"),
+                new MockRedisServer.SentinelMasterEntry("shard-1", new RedisEndpoint("10.0.3.1", 6379), "master,o_down"),
+                new MockRedisServer.SentinelMasterEntry("shard-0", new RedisEndpoint("10.0.3.0", 6379), "master")
+            )
+        );
+        dec.reset();
+        dec.append(shuffledMastersReply, 0, shuffledMastersReply.length);
+        Resp2Codec.SentinelMastersResult naturalSorted = Resp2Codec.parseSentinelMastersResponse(dec.tryDecode(), "127.0.0.1");
+        assertThat(
+            naturalSorted.orderedSlots().stream().map(Resp2Codec.SentinelMasterSlot::name).toList(),
+            equalTo(List.of("shard-0", "shard-1", "shard-2", "shard-10"))
+        );
+        assertNull("unhealthy shard-1 slot must keep null placeholder", naturalSorted.orderedSlots().get(1).endpoint());
+        assertThat(
+            naturalSorted.healthyMasters().stream().map(Resp2Codec.SentinelMasterInfo::name).toList(),
+            equalTo(List.of("shard-0", "shard-2", "shard-10"))
+        );
+
+        String unsortedSlots = "*3\r\n"
+            + "*3\r\n:10923\r\n:16383\r\n*2\r\n$9\r\n10.0.0.30\r\n:7003\r\n"
+            + "*3\r\n:0\r\n:5460\r\n*2\r\n$9\r\n10.0.0.10\r\n:7001\r\n"
+            + "*3\r\n:5461\r\n:10922\r\n*2\r\n$9\r\n10.0.0.20\r\n:7002\r\n";
+        dec.reset();
+        byte[] unsortedBytes = unsortedSlots.getBytes(StandardCharsets.UTF_8);
+        dec.append(unsortedBytes, 0, unsortedBytes.length);
+        List<ClusterShard> sortedClusterShards = Resp2Codec.parseClusterSlotsResponse(dec.tryDecode(), "127.0.0.1");
+        assertThat(sortedClusterShards.get(0).master(), equalTo(new RedisEndpoint("10.0.0.10", 7001)));
+        assertThat(sortedClusterShards.get(1).master(), equalTo(new RedisEndpoint("10.0.0.20", 7002)));
+        assertThat(sortedClusterShards.get(2).master(), equalTo(new RedisEndpoint("10.0.0.30", 7003)));
     }
 
     private static Object trickleDecodeFtSearch(String resp, Resp2Codec.FtSearchDecodeSpec spec) throws Exception {
